@@ -185,6 +185,11 @@ impl AppState {
         &self.0.config
     }
 
+    /// Identifiant de cette instance (label `enginex.owner` de ses conteneurs).
+    pub fn sandbox_owner(&self) -> &str {
+        self.0.sandboxes.instance()
+    }
+
     pub fn supervisor(&self) -> &Supervisor {
         &self.0.supervisor
     }

@@ -358,10 +358,13 @@ async fn code_session_in_a_real_docker_sandbox() {
     // Suppression : aucun conteneur d'aide restant.
     let r = e.send("DELETE", &format!("/api/sessions/{sid}"), json!({})).await;
     assert_eq!(r.status, 200, "{}", r.text);
-    let filters = r#"{"label":["enginex.helper=1"]}"#;
+    // dockergate n'accepte la liste que filtrée par `enginex.owner`.
+    assert!(!e.state.sandbox_owner().is_empty());
+    let filters =
+        json!({"label": ["enginex.helper=1", format!("enginex.owner={}", e.state.sandbox_owner())]}).to_string();
     let left: Value = reqwest::Client::new()
         .get(format!("{PROXY}/containers/json"))
-        .query(&[("all", "1"), ("filters", filters)])
+        .query(&[("all", "1"), ("filters", filters.as_str())])
         .send()
         .await
         .unwrap()
@@ -394,10 +397,13 @@ async fn copy_session_in_a_real_docker_sandbox() {
     assert_eq!(r.body["result"], "merged", "{}", r.text);
     assert_eq!(std::fs::read_to_string(topic.join("un.txt")).unwrap(), "un\n");
     e.send("DELETE", &format!("/api/sessions/{sid}"), json!({})).await;
-    let filters = r#"{"label":["enginex.helper=1"]}"#;
+    // dockergate n'accepte la liste que filtrée par `enginex.owner`.
+    assert!(!e.state.sandbox_owner().is_empty());
+    let filters =
+        json!({"label": ["enginex.helper=1", format!("enginex.owner={}", e.state.sandbox_owner())]}).to_string();
     let left: Value = reqwest::Client::new()
         .get(format!("{PROXY}/containers/json"))
-        .query(&[("all", "1"), ("filters", filters)])
+        .query(&[("all", "1"), ("filters", filters.as_str())])
         .send()
         .await
         .unwrap()
