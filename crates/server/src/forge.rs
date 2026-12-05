@@ -39,10 +39,16 @@ pub struct Remote {
     pub push_url: String,
     pub display: String,
     pub token: Option<String>,
+    /// `GITEA_URL` en http sans `GITEA_INSECURE` : le jeton est retenu
+    /// (il partirait en clair sur le réseau).
+    pub clear_text: bool,
     pub api: Option<String>,
     pub owner: String,
     pub name: String,
 }
+
+const CLEAR_TEXT: &str = "GITEA_URL est en http : le jeton partirait en clair sur le réseau. Passez GITEA_URL en https, \
+                          ou ajoutez la clé GITEA_INSECURE=1 pour l'accepter (réseau local de confiance)";
 
 struct Parsed {
     scheme: String,
@@ -161,6 +167,7 @@ pub async fn resolve(state: &AppState, project_id: i64, url: &str, local_ok: boo
             push_url: url.to_string(),
             display: url.to_string(),
             token: None,
+            clear_text: false,
             api: None,
             owner: String::new(),
             name: String::new(),
@@ -176,6 +183,7 @@ pub async fn resolve(state: &AppState, project_id: i64, url: &str, local_ok: boo
         display: push_url.clone(),
         push_url,
         token: None,
+        clear_text: false,
         api: None,
         owner,
         name,
@@ -207,7 +215,14 @@ pub async fn resolve(state: &AppState, project_id: i64, url: &str, local_ok: boo
             format!("{}://{}/{prefix}", g.scheme, g.host)
         };
         r.api = Some(format!("{base}/api/v1"));
-        r.token = secrets.get("GITEA_TOKEN").cloned();
+        let insecure = secrets
+            .get("GITEA_INSECURE")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        if g.scheme == "https" || insecure {
+            r.token = secrets.get("GITEA_TOKEN").cloned();
+        } else {
+            r.clear_text = secrets.contains_key("GITEA_TOKEN");
+        }
     }
     Ok(r)
 }
@@ -237,6 +252,9 @@ async fn call(
     accept_diff: bool,
 ) -> Result<(u16, String), ApiError> {
     let (kind, api) = need_api(r)?;
+    if method != Method::GET && r.clear_text {
+        return Err(ApiError::Git("no_token", CLEAR_TEXT.into()));
+    }
     if method != Method::GET && r.token.is_none() {
         let key = if kind == Kind::Github {
             "GITHUB_TOKEN"

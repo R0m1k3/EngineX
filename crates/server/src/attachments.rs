@@ -109,8 +109,10 @@ fn image_type(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-fn send_file(path: &std::path::Path, ctype: &'static str) -> Result<Response, ApiError> {
-    let bytes = std::fs::read(path).map_err(|_| ApiError::NotFound)?;
+/// Lit `name` dans `dir` sans suivre de lien : le dossier peut être écrit par
+/// la sandbox, un lien y viserait un fichier d'EngineX.
+fn send_file(dir: &std::path::Path, name: &str, ctype: &'static str) -> Result<Response, ApiError> {
+    let bytes = crate::files::read_beneath(dir, name, BODY_LIMIT).ok_or(ApiError::NotFound)?;
     Ok((
         [
             (header::CONTENT_TYPE, ctype),
@@ -128,6 +130,8 @@ pub async fn serve(
     if !valid_name(&name) {
         return Err(ApiError::NotFound);
     }
-    let p = dir(&state, &id).join(&name);
-    send_file(&p, image_type(&p).ok_or(ApiError::NotFound)?)
+    // L'identifiant vient de l'adresse : une session connue, rien d'autre.
+    sessions::row(&state, &id).await?;
+    let ctype = image_type(std::path::Path::new(&name)).ok_or(ApiError::NotFound)?;
+    send_file(&dir(&state, &id), &name, ctype)
 }

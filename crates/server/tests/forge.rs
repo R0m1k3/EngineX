@@ -159,6 +159,14 @@ async fn gitea_pull_requests_and_missing_token() {
         .await;
     assert_eq!(c.body["error"], "no_token", "{}", c.text);
     put_secret(&e, "GITEA_TOKEN", "tea_jeton").await;
+    // Gitea en http : le jeton n'est pas envoyé en clair, et la raison est dite.
+    let c = e
+        .send("POST", "/api/git/repos/1/pulls/7/comments", json!({"body": "x"}))
+        .await;
+    assert_eq!(c.body["error"], "no_token", "{}", c.text);
+    assert!(c.text.contains("en clair"), "{}", c.text);
+    assert!(!format!("{:?}", seen.0.lock().unwrap()).contains("tea_jeton"), "jeton parti en clair");
+    put_secret(&e, "GITEA_INSECURE", "1").await;
     let d = e.get("/api/git/repos/1/pulls/7").await;
     assert!(d.body["diff"].as_str().unwrap().contains("+deux"), "{}", d.text);
     let m = e.send("POST", "/api/git/repos/1/pulls/7/merge", json!({})).await;
