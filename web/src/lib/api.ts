@@ -66,6 +66,21 @@ export interface SystemInfo {
 }
 
 export const authState = () => request<AuthState>('GET', '/api/auth/state');
+
+/**
+ * La session tient-elle encore ? Sinon l'écran de connexion est demandé.
+ * Serveur injoignable : `true` (à réessayer).
+ */
+export async function sessionAlive(): Promise<boolean> {
+  try {
+    const st = await authState();
+    if (st.authenticated) return true;
+    onUnauthorized();
+    return false;
+  } catch {
+    return true;
+  }
+}
 export const setup = (code: string, password: string) => request('POST', '/api/auth/setup', { code, password });
 export const login = (password: string) => request('POST', '/api/auth/login', { password });
 export const logout = () => request('POST', '/api/auth/logout');
@@ -411,7 +426,13 @@ export function jobError(code: string | null): string {
 
 /** Message affichable pour un code d'erreur de l'API. */
 export function message(e: unknown): string {
-  if (!(e instanceof ApiError)) return 'Serveur injoignable.';
+  if (!(e instanceof ApiError)) {
+    // `fetch` échoue par un TypeError quand le réseau ou le serveur manque ;
+    // tout le reste est une erreur de l'interface, à ne pas maquiller.
+    if (e instanceof TypeError && /fetch|network|load failed/i.test(e.message)) return 'Serveur injoignable.';
+    console.error(e);
+    return `Erreur de l’interface : ${e instanceof Error ? e.message : String(e)}`;
+  }
   switch (e.code) {
     case 'bad_setup_code':
       return 'Code incorrect (voir docker logs enginex).';

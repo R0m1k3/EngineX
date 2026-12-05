@@ -3,11 +3,11 @@
 Application locale qui pilote un agent de code. Elle fait tourner des modèles GGUF avec llama.cpp sur GPU NVIDIA, et
 Codex CLI sert d'agent dans une sandbox par session. Un seul utilisateur, tout reste sur la machine.
 
-**État : étape 5 (mémoire).** EngineX fait tourner les modèles GGUF : recherche et téléchargement sur Hugging Face,
-presets réglés d'après la page du modèle, mise à jour de llama.cpp. Il sert une API compatible OpenAI pour Codex, et la
-page Sessions permet de travailler avec Codex dans une sandbox Docker, avec instantanés, vérification automatique,
-terminal et fichiers. Codex garde une mémoire en trois niveaux et retrouve les discussions passées. Les tâches, les
-crons et les agents arrivent aux étapes suivantes.
+EngineX fait tourner les modèles GGUF : recherche et téléchargement sur Hugging Face, presets réglés d'après la page du
+modèle, mise à jour de llama.cpp. Il sert une API compatible OpenAI pour Codex, et la page Sessions permet de travailler
+avec Codex dans une sandbox Docker, avec instantanés, vérification automatique, terminal et fichiers. Codex garde une
+mémoire en trois niveaux et retrouve les discussions passées. S'y ajoutent les tâches, les crons, les agents, les pages
+Fichiers et Git, l'aperçu des applis, le navigateur et le Tester de modèles.
 
 ## Installation (Portainer ou compose de l'Unraid)
 
@@ -414,6 +414,8 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | `ENGINEX_SANDBOX_API_URL` | `http://enginex:8090/v1` | adresse d'EngineX vue depuis une sandbox |
 | `ENGINEX_SANDBOX_MEMORY` | `8g` | mémoire maximale d'une sandbox (sans swap en plus) |
 | `ENGINEX_SANDBOX_CPUS` | cœurs − 2 | cœurs d'une sandbox (`0` : sans limite) |
+| `ENGINEX_SNAPSHOT_TURNS` | `30` | tours dont les instantanés sont gardés par session, pour « Revenir ici » (`0` : tous) ; l'instantané « tests verts » est toujours gardé |
+| `ENGINEX_AGENT_SESSION_DAYS` | `30` | jours après lesquels une session d'agent archivée est supprimée (`0` : jamais) |
 | `ENGINEX_SANDBOX_HOST_GATEWAY` | absent | `1` : `host.docker.internal` joignable depuis les sandboxes |
 | `ENGINEX_MAXWELL_LLAMA_BIN` | `/opt/llama-maxwell/llama-server` | llama-server des modèles `maxwell-moe` |
 | `ENGINEX_RECORD_DIR` | absent | enregistre les échanges avec Codex (test de contrat) |

@@ -390,7 +390,11 @@ async fn startup_cleanup_only_touches_this_instance() {
         .await
         .unwrap();
     enginex_server::sandboxes::boot(&e.state).await.unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    // Le signal est parti : on attend la fin du processus, sans pause fixe.
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while ours.try_wait().unwrap().is_none() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(ours.try_wait().unwrap().is_some(), "sandbox de l'instance gardée");
     assert!(
         theirs.try_wait().unwrap().is_none(),

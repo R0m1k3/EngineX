@@ -236,14 +236,9 @@ async fn new_session(state: &AppState, headers: &HeaderMap) -> Result<HeaderValu
 /// le cookie `__Host-` compte (voir `set_cookie`).
 fn cookie_tokens(headers: &HeaderMap, secure: bool) -> Vec<String> {
     let name = if secure { COOKIE_HTTPS } else { COOKIE };
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|kv| kv.trim().split_once('='))
-        .filter(|(k, v)| *k == name && !v.is_empty())
-        .map(|(_, v)| v.to_string())
+    crate::preview::cookie_pairs(headers)
+        .filter(|(k, v)| k == name && !v.is_empty())
+        .map(|(_, v)| v)
         .take(COOKIE_TRIES)
         .collect()
 }

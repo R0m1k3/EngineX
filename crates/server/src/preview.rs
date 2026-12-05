@@ -288,7 +288,8 @@ async fn enter(State(state): State<AppState>, Query(q): Query<EnterQuery>) -> Re
     r
 }
 
-fn cookie_pairs(h: &HeaderMap) -> impl Iterator<Item = (String, String)> + '_ {
+/// Paires `nom=valeur` de tous les en-têtes `Cookie` (aussi pour `auth`).
+pub(crate) fn cookie_pairs(h: &HeaderMap) -> impl Iterator<Item = (String, String)> + '_ {
     h.get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())

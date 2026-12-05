@@ -19,12 +19,23 @@ pub fn fake_bin() -> PathBuf {
 }
 
 /// Un port libre sur 127.0.0.1.
+/// Jamais deux fois le même dans un binaire de test (un port rendu par le
+/// noyau peut être redonné au test voisin avant d'être écouté).
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::Mutex;
+    static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    loop {
+        let p = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if !given.contains(&p) {
+            given.push(p);
+            return p;
+        }
+    }
 }
 
 /// Script shell qui lance le faux binaire avec des variables imposées
