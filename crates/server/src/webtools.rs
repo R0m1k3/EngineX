@@ -8,7 +8,7 @@
 //! même contrôle.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::SocketAddr,
     time::Duration,
 };
 
@@ -26,43 +26,7 @@ pub const READ_MAX_CHARS: usize = 100_000;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) EngineX/web_read";
 
-/// Adresse joignable depuis Internet (ni privée, ni locale, ni réservée).
-pub fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => public_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return public_v4(v4);
-            }
-            let s = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (s[0] & 0xffc0) == 0xfe80 // lien-local fe80::/10
-                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
-                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 : vise une IPv4 quelconque
-                || s[0] == 0 // ::/16 (compatibles IPv4, réservées)
-                || v6 == Ipv6Addr::UNSPECIFIED)
-        }
-    }
-}
-
-fn public_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || o[0] == 0
-        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
-        || (o[0] == 198 && (o[1] & 0xfe) == 18) // bancs d'essai 198.18.0.0/15
-        || o[0] >= 240)
-}
+pub use enginex_browser::net::is_public;
 
 /// Une adresse sûre pour `url` (première adresse résolue, toutes contrôlées).
 async fn resolve(url: &Url, allow_private: bool) -> Result<SocketAddr, String> {
@@ -276,30 +240,6 @@ pub async fn search(state: &AppState, query: &str, count: usize) -> Result<Vec<H
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn public_addresses() {
-        for bad in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.17.0.2",
-            "192.168.1.10",
-            "169.254.169.254",
-            "100.64.0.1",
-            "0.0.0.0",
-            "255.255.255.255",
-            "::1",
-            "fd00::1",
-            "fe80::1",
-            "::ffff:192.168.1.1",
-            "64:ff9b::a00:1",
-        ] {
-            assert!(!is_public(bad.parse().unwrap()), "{bad} devrait être refusée");
-        }
-        for ok in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
-            assert!(is_public(ok.parse().unwrap()), "{ok} devrait passer");
-        }
-    }
 
     #[test]
     fn cutting_and_squeezing() {

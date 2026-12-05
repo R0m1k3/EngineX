@@ -11,6 +11,7 @@
 
 pub mod grid;
 pub mod js;
+pub mod net;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -350,6 +351,8 @@ pub struct Session {
     pub events: broadcast::Sender<Value>,
     /// Origine et pages servies sans réseau (`Fetch.requestPaused`).
     local: Arc<Mutex<Option<(String, LocalFiles)>>>,
+    /// Ce que l'onglet a le droit de joindre (toutes ses requêtes y passent).
+    guard: Arc<net::Guard>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -392,8 +395,14 @@ fn http() -> reqwest::Client {
 }
 
 impl Session {
-    /// Nouvel onglet sur le navigateur `endpoint` (déjà résolu en IP).
+    /// Nouvel onglet sur le navigateur `endpoint` (déjà résolu en IP), qui
+    /// ne joint que les adresses publiques.
     pub async fn attach(endpoint: &str) -> Result<Arc<Session>, String> {
+        Self::attach_with(endpoint, Arc::new(net::Guard::default())).await
+    }
+
+    /// Comme [`Session::attach`], avec la garde réseau donnée.
+    pub async fn attach_with(endpoint: &str, guard: Arc<net::Guard>) -> Result<Arc<Session>, String> {
         let t: Value = http()
             .put(format!("{endpoint}/json/new?about:blank"))
             .send()
@@ -435,7 +444,7 @@ impl Session {
         let k2 = console.clone();
         let (p2, n2, c2, e2) = (pending.clone(), net.clone(), closed.clone(), events.clone());
         let local: Arc<Mutex<Option<(String, LocalFiles)>>> = Default::default();
-        let (l2, o2) = (local.clone(), out.clone());
+        let (l2, o2, g2) = (local.clone(), out.clone(), guard.clone());
         // Identifiants des réponses envoyées par la boucle de lecture : hors
         // de la plage des appels (`next`), leurs réponses sont ignorées.
         // Chrome exige un entier 32 bits (sinon la commande est perdue).
@@ -482,21 +491,35 @@ impl Session {
                     Some("Fetch.requestPaused") => {
                         let p = &m["params"];
                         let rid = p["requestId"].clone();
-                        let url = p["request"]["url"].as_str().unwrap_or("");
+                        let url = p["request"]["url"].as_str().unwrap_or("").to_string();
                         let handler = lock(&l2).clone();
                         let id = reader_ids.fetch_add(1, Ordering::SeqCst);
-                        let msg = match handler.and_then(|(o, f)| url.strip_prefix(&o).map(|rest| f(rest))) {
-                            Some((code, ctype, body)) => json!({"id": id, "method": "Fetch.fulfillRequest", "params": {
+                        if let Some((code, ctype, body)) =
+                            handler.and_then(|(o, f)| url.strip_prefix(&o).map(|rest| f(rest)))
+                        {
+                            let msg = json!({"id": id, "method": "Fetch.fulfillRequest", "params": {
                                 "requestId": rid, "responseCode": code,
                                 "responseHeaders": [
                                     {"name": "Content-Type", "value": ctype},
                                     {"name": "Cache-Control", "value": "no-store"},
                                 ],
                                 "body": base64::engine::general_purpose::STANDARD.encode(body),
-                            }}),
-                            None => json!({"id": id, "method": "Fetch.continueRequest", "params": {"requestId": rid}}),
-                        };
-                        let _ = o2.send(msg.to_string());
+                            }});
+                            let _ = o2.send(msg.to_string());
+                            continue;
+                        }
+                        // La résolution du nom ne doit pas retenir la lecture.
+                        let (g, o) = (g2.clone(), o2.clone());
+                        tokio::spawn(async move {
+                            let msg = if g.permits(&url).await {
+                                json!({"id": id, "method": "Fetch.continueRequest", "params": {"requestId": rid}})
+                            } else {
+                                tracing::info!("navigateur : requête refusée (adresse privée ou interdite)");
+                                json!({"id": id, "method": "Fetch.failRequest", "params": {
+                                    "requestId": rid, "errorReason": "BlockedByClient"}})
+                            };
+                            let _ = o.send(msg.to_string());
+                        });
                     }
                     Some(method @ ("Runtime.exceptionThrown" | "Runtime.consoleAPICalled" | "Log.entryAdded")) => {
                         if let Some(line) = console_line(method, &m["params"]) {
@@ -527,6 +550,7 @@ impl Session {
             tasks: Mutex::new(vec![writer, reader]),
             events,
             local,
+            guard,
         });
         for m in [
             "Page.enable",
@@ -553,6 +577,18 @@ impl Session {
                     Some(json!({ "userAgent": ua.replace("HeadlessChrome", "Chrome") })),
                 )
                 .await;
+        }
+        // Toutes les requêtes de l'onglet passent par la garde, redirections
+        // comprises. Sans elle l'onglet ne doit pas servir.
+        if let Err(e) = s
+            .call(
+                "Fetch.enable",
+                Some(json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})),
+            )
+            .await
+        {
+            s.close().await;
+            return Err(format!("garde réseau du navigateur impossible à poser : {e}"));
         }
         let _ = s
             .call(
@@ -609,13 +645,14 @@ impl Session {
     /// `files`, sans réseau : le navigateur n'a pas à joindre EngineX.
     pub async fn serve_local(&self, origin: &str, files: LocalFiles) -> Result<(), String> {
         let origin = origin.trim_end_matches('/').to_string();
-        *lock(&self.local) = Some((origin.clone(), files));
-        self.call(
-            "Fetch.enable",
-            Some(json!({"patterns": [{"urlPattern": format!("{origin}/*"), "requestStage": "Request"}]})),
-        )
-        .await
-        .map(|_| ())
+        // L'interception est déjà posée sur toutes les requêtes (`attach`).
+        *lock(&self.local) = Some((origin, files));
+        Ok(())
+    }
+
+    /// Ouvre à cet onglet une origine privée (le sas vers l'app de sa session).
+    pub fn allow_origin(&self, origin: &str) {
+        self.guard.allow_origin(origin);
     }
 
     /// Commande CDP sans attendre (accusés du screencast).
@@ -786,6 +823,11 @@ impl Session {
             .flatten()
             .map(|v| v.to_string())
             .unwrap_or_default();
+        if error_text.contains("ERR_BLOCKED_BY_CLIENT") {
+            return Err(format!(
+                "adresse refusée ({url}) : le navigateur n'ouvre que les pages d'Internet et l'app de ta sandbox (http://localhost:<port>) ; les adresses privées ou locales sont interdites"
+            ));
+        }
         let failed = loc.contains("chrome-error") || (!error_text.is_empty() && error_text != "net::ERR_ABORTED");
         if failed {
             let reason = if error_text.is_empty() {
@@ -1045,6 +1087,8 @@ pub struct Browser {
     tabs: tokio::sync::Mutex<HashMap<String, Arc<Session>>>,
     /// Sessions où Michael a pris la main.
     taken: Mutex<HashSet<String>>,
+    /// Adresses privées permises (tests, dev local) : sinon refusées.
+    allow_private: bool,
 }
 
 fn int_arg(args: &Map<String, Value>, k: &str) -> Option<i64> {
@@ -1061,6 +1105,12 @@ impl Browser {
             url,
             ..Default::default()
         }
+    }
+
+    /// Laisse les onglets joindre les adresses privées (tests seulement).
+    pub fn allow_private(mut self, on: bool) -> Self {
+        self.allow_private = on;
+        self
     }
 
     pub fn enabled(&self) -> bool {
@@ -1111,7 +1161,7 @@ impl Browser {
             tabs.remove(sid);
         }
         let ep = resolve(url).await?;
-        let s = Session::attach(&ep).await?;
+        let s = Session::attach_with(&ep, Arc::new(net::Guard::new(self.allow_private))).await?;
         tabs.insert(sid.to_string(), s.clone());
         Ok(s)
     }

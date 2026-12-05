@@ -316,3 +316,71 @@ async fn real_chromium_serves_local_pages() {
     assert_eq!(v, Some(json!("rgb(1, 2, 3)|1")));
     s.close().await;
 }
+
+/// Petit serveur HTTP d'essai : `/vers/<port>` redirige vers ce port, le
+/// reste rend `corps`.
+async fn tiny_http(corps: &'static str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let out = match path.strip_prefix("/vers/") {
+                    Some(p) => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{p}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    None => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corps}",
+                        corps.len()
+                    ),
+                };
+                let _ = s.write_all(out.as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Vrai Chromium : une adresse privée est refusée, le sas ouvert à l'onglet
+/// passe, et une redirection de ce sas vers une autre adresse privée (le sas
+/// d'une autre session) est refusée aussi.
+#[tokio::test]
+#[ignore = "lancé par la CI avec un vrai Chromium (ENGINEX_TEST_BROWSER)"]
+async fn real_chromium_refuses_private_addresses() {
+    let url = std::env::var("ENGINEX_TEST_BROWSER").expect("ENGINEX_TEST_BROWSER");
+    let ep = resolve(&url).await.unwrap();
+    let mine = tiny_http("<p id=p>mon app</p>").await;
+    let other = tiny_http("<p id=p>secret d'une autre session</p>").await;
+    let s = Session::attach(&ep).await.unwrap();
+
+    let e = s.navigate(&format!("http://127.0.0.1:{other}/")).await.unwrap_err();
+    assert!(e.contains("adresse refusée"), "{e}");
+    let e = s.navigate(&format!("http://localhost:{other}/")).await.unwrap_err();
+    assert!(e.contains("adresse refusée"), "{e}");
+
+    s.allow_origin(&format!("http://127.0.0.1:{mine}"));
+    s.navigate(&format!("http://127.0.0.1:{mine}/")).await.unwrap();
+    let v = s.eval("document.getElementById('p').textContent").await.unwrap();
+    assert_eq!(v, Some(json!("mon app")));
+
+    let e = s
+        .navigate(&format!("http://127.0.0.1:{mine}/vers/{other}"))
+        .await
+        .unwrap_err();
+    assert!(e.contains("adresse refusée"), "{e}");
+    // Une requête lancée par la page elle-même est refusée de la même façon.
+    s.navigate(&format!("http://127.0.0.1:{mine}/")).await.unwrap();
+    let v = s
+        .eval(&format!(
+            "fetch('http://127.0.0.1:{other}/', {{mode: 'no-cors'}}).then(() => 'passé', () => 'refusé')"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(v, Some(json!("refusé")));
+    s.close().await;
+}

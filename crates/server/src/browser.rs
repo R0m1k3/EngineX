@@ -113,6 +113,12 @@ pub async fn call(state: &AppState, session_id: &str, name: &str, args: &Value) 
     {
         match appgate::open_app(state, session_id, port).await {
             Ok(origin) => {
+                // Le sas est une adresse privée : ouverte à l'onglet de
+                // cette session seulement (celui d'une autre reste refusé).
+                match b.get(session_id).await {
+                    Ok(tab) => tab.allow_origin(&origin),
+                    Err(e) => return Some((vec![json!({"type": "text", "text": format!("[erreur] {e}")})], true)),
+                }
                 args.insert("url".into(), json!(format!("{origin}{path}")));
                 opened_app = true;
             }

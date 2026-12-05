@@ -118,7 +118,7 @@ impl AppState {
             ready_timeout: READY_TIMEOUT,
             load_limit: LOAD_LIMIT,
         });
-        let browser = enginex_browser::Browser::new(config.web.browser_url.clone());
+        let browser = enginex_browser::Browser::new(config.web.browser_url.clone()).allow_private(config.web.allow_private);
         Self(Arc::new(Inner {
             hf: Hf::new(http.clone(), &config.hf_base),
             registry: Registry::new(http.clone(), &config.registry),
