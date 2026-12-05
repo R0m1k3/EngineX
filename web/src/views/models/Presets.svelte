@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../../lib/poll';
   import { onDestroy } from 'svelte';
   import Layers from '@lucide/svelte/icons/layers';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
@@ -122,10 +123,8 @@
     picked = true;
   }
 
-  load();
   // Relu régulièrement : une activation ou une suppression finit en fond.
-  const timer = setInterval(load, 3000);
-  onDestroy(() => clearInterval(timer));
+  onDestroy(poll(load, 3000));
 </script>
 
 {#if error}<div class="err"><Note tone="danger">{error}</Note></div>{/if}

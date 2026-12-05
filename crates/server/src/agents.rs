@@ -1039,6 +1039,36 @@ async fn archive_old(state: &AppState, agent: i64) {
             .await;
         bridge::hub(state, &sid).stop_conn(state, "session archivée").await;
     }
+    purge_archived(state).await;
+}
+
+/// Supprime les sessions d'agents archivées depuis plus de
+/// `ENGINEX_AGENT_SESSION_DAYS` jours (30 par défaut, 0 : jamais) : fil,
+/// dossier de travail et instantanés. Le départ reste dans le journal de
+/// l'agent, sans lien vers la session.
+pub async fn purge_archived(state: &AppState) {
+    let days = i64::from(state.config().sandbox.agent_session_days);
+    if days == 0 {
+        return;
+    }
+    let dead: Vec<String> = sqlx::query_scalar(
+        "SELECT s.id FROM chat_sessions s WHERE s.archived = 1 AND s.updated_at < ? AND s.id IN \
+         (SELECT session_id FROM agent_runs WHERE session_id IS NOT NULL AND status <> 'running')",
+    )
+    .bind(now() - days * 86_400)
+    .fetch_all(state.db())
+    .await
+    .unwrap_or_default();
+    for sid in dead {
+        if let Err(e) = crate::sessions::remove(state, &sid).await {
+            tracing::warn!("purge de la session d'agent {sid} : {e:?}");
+            continue;
+        }
+        let _ = sqlx::query("UPDATE agent_runs SET session_id = NULL WHERE session_id = ?")
+            .bind(&sid)
+            .execute(state.db())
+            .await;
+    }
 }
 
 #[cfg(test)]

@@ -176,9 +176,55 @@ pub async fn read_gpus(bin: &Path) -> Result<Vec<Gpu>, String> {
     Ok(parse_nvidia_smi(&out))
 }
 
-/// `llama-server --help` (sortie standard et erreur).
+/// Relevé GPU gardé `GPU_TTL` : l'interface interroge l'état du moteur
+/// toutes les quelques secondes, génération comprise, et plusieurs onglets
+/// ou vues le font en même temps. Un seul `nvidia-smi` à la fois.
+pub async fn read_gpus_cached(bin: &Path) -> Result<Vec<Gpu>, String> {
+    type Slot = Option<(std::path::PathBuf, std::time::Instant, Result<Vec<Gpu>, String>)>;
+    static CACHE: tokio::sync::Mutex<Slot> = tokio::sync::Mutex::const_new(None);
+    let mut slot = CACHE.lock().await;
+    if let Some((b, at, res)) = slot.as_ref()
+        && b == bin
+        && at.elapsed() < GPU_TTL
+    {
+        return res.clone();
+    }
+    let res = read_gpus(bin).await;
+    *slot = Some((bin.to_path_buf(), std::time::Instant::now(), res.clone()));
+    res
+}
+
+const GPU_TTL: Duration = Duration::from_secs(2);
+
+/// `llama-server --help` (sortie standard et erreur). L'aide d'un binaire ne
+/// change pas tant que le fichier ne change pas : elle est gardée par
+/// (chemin, date, taille). Un échec n'est pas gardé.
 pub async fn help(bin: &Path) -> Result<String, String> {
-    run(bin, &["--help"], true, lib_dir(bin)).await.map(|(_, out)| out)
+    type Key = (std::path::PathBuf, Option<std::time::SystemTime>, u64);
+    static CACHE: std::sync::Mutex<Vec<(Key, String)>> = std::sync::Mutex::new(Vec::new());
+    let key: Option<Key> = std::fs::metadata(bin)
+        .ok()
+        .map(|m| (bin.to_path_buf(), m.modified().ok(), m.len()));
+    if let Some(k) = &key
+        && let Some((_, out)) = CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(c, _)| c == k)
+    {
+        return Ok(out.clone());
+    }
+    let (_, out) = run(bin, &["--help"], true, lib_dir(bin)).await?;
+    if let Some(k) = key {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        // Une entrée par chemin ; quelques moteurs installés au plus.
+        cache.retain(|(c, _)| c.0 != k.0);
+        if cache.len() >= 16 {
+            cache.remove(0);
+        }
+        cache.push((k, out.clone()));
+    }
+    Ok(out)
 }
 
 /// L'aide propose-t-elle le placement automatique (`--fit` et `--fit-target`) ?

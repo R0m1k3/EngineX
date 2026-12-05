@@ -556,6 +556,14 @@ pub async fn patch(
 }
 
 pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, ApiError> {
+    remove(&state, &id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Supprime une session : aperçu, onglet, sandbox, instantanés, lignes et
+/// dossier.
+pub(crate) async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
+    let (state, id) = (state.clone(), id.to_string());
     let r = row(&state, &id).await?;
     state.0.previews.forget_session(&id);
     state.0.browser.close(&id).await;
@@ -566,12 +574,12 @@ pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<String>)
     if let Ok(f) = snapshots::folder(&state, &r).await {
         if r.copy_branch.is_some() || r.work_dir.is_some() {
             _guard = Some(snapshots::lock(&state, &f).await);
-            let _ = std::fs::remove_dir_all(&f.snap);
+            let _ = tokio::fs::remove_dir_all(&f.snap).await;
             // Dossier propre : supprimé avec son contenu (la copie, elle, est
             // sous le dossier de la session, supprimé plus bas).
             if r.work_dir.is_some()
                 && f.work.exists()
-                && let Err(e) = std::fs::remove_dir_all(&f.work)
+                && let Err(e) = tokio::fs::remove_dir_all(&f.work).await
             {
                 tracing::warn!("suppression de {} : {e}", f.work.display());
             }
@@ -587,11 +595,11 @@ pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<String>)
         .await?;
     let dir = sandboxes::session_dir(&state, &id);
     if dir.exists()
-        && let Err(e) = std::fs::remove_dir_all(&dir)
+        && let Err(e) = tokio::fs::remove_dir_all(&dir).await
     {
         tracing::warn!("suppression de {} : {e}", dir.display());
     }
-    Ok(Json(json!({ "ok": true })))
+    Ok(())
 }
 
 #[derive(Deserialize)]

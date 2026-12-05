@@ -158,6 +158,34 @@ async fn run_opens_a_new_session_and_counts_tokens() {
     assert_eq!(n["link"], format!("#sessions/{sid}"));
     // Le tour d'agent ne poste pas en plus une note « réponse prête ».
     assert!(!f.to_string().contains("réponse prête"));
+
+    // Purge : une session d'agent archivée depuis moins de 30 jours reste,
+    // au-delà elle est supprimée et le départ garde sa trace sans le lien.
+    let age = |days: i64| {
+        let (e, sid) = (&e, sid.to_string());
+        async move {
+            sqlx::query("UPDATE chat_sessions SET archived = 1, updated_at = unixepoch() - ? WHERE id = ?")
+                .bind(days * 86_400)
+                .bind(&sid)
+                .execute(e.state.db())
+                .await
+                .unwrap();
+        }
+    };
+    age(10).await;
+    enginex_server::agents::purge_archived(&e.state).await;
+    assert_eq!(e.get(&format!("/api/sessions/{sid}")).await.status, StatusCode::OK);
+    age(31).await;
+    enginex_server::agents::purge_archived(&e.state).await;
+    assert_eq!(
+        e.get(&format!("/api/sessions/{sid}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let after = runs(&e, id).await;
+    assert!(
+        after.iter().any(|r| r["status"] == "ok" && r["session_id"].is_null()),
+        "{after:?}"
+    );
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../../lib/poll';
   import { octets, stamp } from '../../lib/ui/format';
   import { onDestroy } from 'svelte';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -68,9 +69,7 @@
   // Même build que l'image ou qu'une version installée : rien à installer.
   let newer = $derived(!!v?.latest && !v.installed.some((i) => i.tag === v?.latest?.tag || i.build === v?.latest?.build));
 
-  load();
-  const timer = setInterval(load, 1500);
-  onDestroy(() => clearInterval(timer));
+  onDestroy(poll(load, 1500));
 </script>
 
 {#if error}<div class="err"><Note tone="danger">{error}</Note></div>{/if}

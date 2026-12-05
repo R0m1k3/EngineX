@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../../lib/poll';
   // Bandeau du moteur, en haut de la page Modèles : état, preset chargé, débit, cartes, journaux.
   import { onDestroy } from 'svelte';
   import ScrollText from '@lucide/svelte/icons/scroll-text';
@@ -93,9 +94,7 @@
     (info?.gpus ?? []).map((g) => ({ label: `CUDA${g.index}`, sub: g.name, total_mib: g.total_mib, used_mib: g.used_mib })),
   );
 
-  load();
-  const timer = setInterval(load, 2000);
-  onDestroy(() => clearInterval(timer));
+  onDestroy(poll(load, 2000));
 </script>
 
 <section class="eng" aria-label="Moteur">

@@ -15,7 +15,7 @@ use std::{
 use enginex_codex::{Client, Incoming, Recorder, types};
 use enginex_sandbox::{Handle, Progress};
 use serde_json::{Map, Value, json};
-use tokio::sync::{broadcast, mpsc::UnboundedReceiver};
+use tokio::sync::{broadcast, mpsc::Receiver};
 
 use crate::{
     error::ApiError,
@@ -207,6 +207,30 @@ fn rid_of(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
         v => v.to_string(),
+    }
+}
+
+/// Texte en cours gardé par élément pour l'instantané d'un client qui se
+/// (re)connecte : au-delà, seule la fin est gardée (commande très bavarde).
+const PARTIAL_MAX: usize = 512 * 1024;
+
+/// Ajoute `delta` au texte en cours, sur place (pas de recopie du texte déjà
+/// reçu à chaque morceau).
+fn append_partial(p: &mut Map<String, Value>, field: &str, delta: &str) {
+    match p.get_mut(field) {
+        Some(Value::String(s)) => {
+            s.push_str(delta);
+            if s.len() > PARTIAL_MAX {
+                let mut cut = s.len() - PARTIAL_MAX / 2;
+                while !s.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                s.replace_range(..cut, "[…]\n");
+            }
+        }
+        _ => {
+            p.insert(field.into(), Value::String(delta.to_string()));
+        }
     }
 }
 
@@ -1191,6 +1215,10 @@ impl Hub {
             sandboxes::stop(state, &self.id).await;
             self.close_terminals(state, "redémarrage de la sandbox");
         }
+        // Un arrêt demandé pendant ce démarrage (session supprimée,
+        // archivée) change `generation` : vu à la fin, la sandbox née entre
+        // temps est retirée au lieu de rester orpheline avec sa clé.
+        let born = self.st.lock().expect("verrou").generation;
         let session = sessions::row(state, &self.id).await.map_err(|e| format!("{e:?}"))?;
         let topic = workspace::topic(state, session.topic_id)
             .await
@@ -1301,8 +1329,11 @@ impl Hub {
         } else {
             thread_id
         };
-        let generation = {
+        let generation = 'set: {
             let mut st = self.st.lock().expect("verrou");
+            if st.generation != born {
+                break 'set None;
+            }
             st.generation += 1;
             st.conn = Some(Conn {
                 client: client.clone(),
@@ -1314,7 +1345,12 @@ impl Hub {
             st.last_activity = Instant::now();
             st.last_read.clear();
             st.conn_memory_sha = Some(memory_sha);
-            st.generation
+            Some(st.generation)
+        };
+        let Some(generation) = generation else {
+            client.close();
+            sandboxes::stop(state, &self.id).await;
+            return Err("sandbox arrêtée pendant son démarrage".into());
         };
         let detail =
             lost_context.then(|| "Codex a perdu le contexte de ce fil : nouveau fil (l'historique reste)".into());
@@ -1367,7 +1403,7 @@ impl Hub {
         }
     }
 
-    async fn read_loop(self: Arc<Self>, state: AppState, mut rx: UnboundedReceiver<Incoming>, generation: u64) {
+    async fn read_loop(self: Arc<Self>, state: AppState, mut rx: Receiver<Incoming>, generation: u64) {
         while let Some(m) = rx.recv().await {
             if self.st.lock().expect("verrou").generation != generation {
                 return;
@@ -1466,9 +1502,7 @@ impl Hub {
                     .or_default()
                     .push(&masker, &delta);
                 if !out.is_empty() {
-                    let p = t.partial.entry(item_id).or_default();
-                    let prev = p.get(field).and_then(Value::as_str).unwrap_or("").to_string();
-                    p.insert(field.into(), json!(prev + &out));
+                    append_partial(t.partial.entry(item_id).or_default(), field, &out);
                 }
                 out
             };

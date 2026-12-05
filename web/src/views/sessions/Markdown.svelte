@@ -46,8 +46,28 @@
   import { toast } from '../../lib/ui/toast.svelte';
 
   let { text }: { text: string } = $props();
-  // Texte du modèle : rendu Markdown, puis nettoyé (aucun script, aucun gestionnaire).
-  let html = $derived(DOMPurify.sanitize(md.parse(text ?? '', { async: false }) as string));
+
+  // Texte du modèle : rendu Markdown, puis nettoyé (aucun script, aucun
+  // gestionnaire). Rendu bloc par bloc (paragraphe, liste, bloc de code…) :
+  // pendant qu'une réponse arrive, seul le dernier bloc change, les blocs
+  // finis ne sont ni recalculés ni remplacés dans la page (une sélection de
+  // texte y tient, et une longue réponse ne coûte plus son rendu entier à
+  // chaque lot de jetons).
+  type Block = { key: string; html: string };
+  let previous: Block[] = [];
+  let blocks = $derived.by(() => {
+    const tokens = md.lexer(text ?? '');
+    // Une définition de lien (`[a]: url`) peut changer un bloc déjà rendu.
+    const links = Object.keys(tokens.links ?? {}).length;
+    const next: Block[] = [];
+    tokens.forEach((tok, i) => {
+      const key = `${links}\u0000${tok.raw}`;
+      const old = previous[i];
+      next.push(old?.key === key ? old : { key, html: DOMPurify.sanitize(md.parser([tok]) as string) });
+    });
+    previous = next;
+    return next;
+  });
 
   async function onClick(e: MouseEvent) {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-copy]');
@@ -63,7 +83,7 @@
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="md" onclick={onClick}>{@html html}</div>
+<div class="md" onclick={onClick}>{#each blocks as b, i (i)}{@html b.html}{/each}</div>
 
 <style>
   .md { overflow-wrap: anywhere; }

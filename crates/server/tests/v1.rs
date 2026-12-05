@@ -433,6 +433,53 @@ async fn waiting_during_activation_and_disconnect() {
     assert!(e.state.last_done_ms() > before);
 }
 
+/// Client parti pendant la lecture du prompt (llama-server n'a encore rien
+/// répondu) : la requête est lâchée tout de suite, la porte rendue, sans
+/// attendre la fin de la lecture.
+#[tokio::test]
+async fn disconnect_while_the_prompt_is_read_frees_the_engine() {
+    let e = env_with("FAKE_PROMPT_MS=6000").await;
+    let id = make_active_preset(&e).await;
+    let key = new_key(&e, "test").await;
+    let r = e.send("POST", &format!("/api/presets/{id}/activate"), json!({})).await;
+    assert_eq!(r.body["started"], true, "{}", r.text);
+    job_done(&e, "activate").await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header(header::HOST, "enginex:8090")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(request("long prompt").to_string()))
+        .unwrap();
+    let res = e.router.clone().oneshot(req).await.unwrap();
+    let mut body = res.into_body();
+    // Un maintien arrive pendant la lecture : Codex ne croit pas le flux mort.
+    let mut seen = String::new();
+    while seen.matches("response.in_progress").count() < 2 {
+        let f = tokio::time::timeout(Duration::from_secs(3), body.frame())
+            .await
+            .expect("aucun maintien pendant la lecture du prompt")
+            .unwrap()
+            .unwrap();
+        seen.push_str(&String::from_utf8_lossy(f.data_ref().unwrap()));
+    }
+    assert!(
+        e.state.serve_gate().try_write().is_err(),
+        "porte tenue pendant la lecture"
+    );
+    drop(body);
+    let freed = std::time::Instant::now();
+    while e.state.serve_gate().try_write().is_err() {
+        assert!(
+            freed.elapsed() < Duration::from_secs(2),
+            "porte encore tenue après le départ du client"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn gate_holds_loads_until_requests_end() {
     let tmp = tempfile::tempdir().unwrap();

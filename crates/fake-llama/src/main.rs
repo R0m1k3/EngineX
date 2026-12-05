@@ -20,7 +20,9 @@
 //! - `FAKE_CHAT_LOG` : fichier où chaque corps reçu est ajouté (une ligne JSON) ;
 //! - `FAKE_CTX_LIMIT` : corps plus long (en caractères) → 400
 //!   `exceed_context_size_error` ;
-//! - `FAKE_CHUNK_DELAY_MS` (défaut 0) : pause entre deux morceaux du flux.
+//! - `FAKE_CHUNK_DELAY_MS` (défaut 0) : pause entre deux morceaux du flux ;
+//! - `FAKE_PROMPT_MS` (défaut 0) : attente avant toute réponse de
+//!   `/v1/chat/completions` (lecture d'un long prompt).
 //!
 //! Sous-commandes :
 //! - `capture --port P --log F` : reçoit `POST /v1/responses`, ajoute le corps
@@ -198,7 +200,11 @@ async fn main() {
             "/v1/chat/completions",
             post(move |body: Bytes| {
                 let chat = chat.clone();
-                async move { chat.handle(body) }
+                async move {
+                    // Lecture du prompt : rien n'est répondu avant.
+                    tokio::time::sleep(Duration::from_millis(env_u64("FAKE_PROMPT_MS", 0))).await;
+                    chat.handle(body)
+                }
             }),
         );
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("port");

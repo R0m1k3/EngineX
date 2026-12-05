@@ -87,6 +87,13 @@ pub struct SandboxConfig {
     /// Cœurs d'une sandbox (`ENGINEX_SANDBOX_CPUS`, `0` : pas de limite).
     /// Défaut : les cœurs de la machine moins 2, gardés pour llama-server.
     pub cpus: f64,
+    /// Tours dont les instantanés (avant / après) sont gardés par session
+    /// (`ENGINEX_SNAPSHOT_TURNS`, `0` : tous). L'instantané « tests verts »
+    /// est toujours gardé.
+    pub snapshot_turns: u32,
+    /// Jours après lesquels une session d'agent archivée est supprimée
+    /// (`ENGINEX_AGENT_SESSION_DAYS`, `0` : jamais).
+    pub agent_session_days: u32,
     /// Variables ajoutées à chaque sandbox (tests ; vide en production).
     pub extra_env: Vec<(String, String)>,
     /// `ENGINEX_RECORD_DIR` : enregistre les échanges du pont (contrat).
@@ -106,6 +113,8 @@ impl Default for SandboxConfig {
             host_gateway: false,
             memory: 8 << 30,
             cpus: default_sandbox_cpus(),
+            snapshot_turns: 30,
+            agent_session_days: 30,
             extra_env: Vec::new(),
             record_dir: None,
         }
@@ -319,6 +328,8 @@ fn sandbox_from_env() -> anyhow::Result<SandboxConfig> {
                 })?,
             None => d.cpus,
         },
+        snapshot_turns: count("ENGINEX_SNAPSHOT_TURNS", d.snapshot_turns)?,
+        agent_session_days: count("ENGINEX_AGENT_SESSION_DAYS", d.agent_session_days)?,
         extra_env: Vec::new(),
         record_dir: var("ENGINEX_RECORD_DIR").map(PathBuf::from),
     })
@@ -356,4 +367,15 @@ fn check_writable(dir: &Path) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Variable entière positive (`0` permis) ; absente : `default`.
+fn count(name: &str, default: u32) -> anyhow::Result<u32> {
+    match std::env::var(name).ok().filter(|v| !v.is_empty()) {
+        Some(v) => v
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("{name} invalide ({v}) : nombre entier, 0 = sans limite")),
+        None => Ok(default),
+    }
 }

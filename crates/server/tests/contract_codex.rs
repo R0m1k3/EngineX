@@ -142,7 +142,7 @@ use common::{Env, make_active_vision_preset};
 use enginex_codex::{Client, Incoming, Recorder, record::shape_of, types};
 use enginex_sandbox::{Mounts, Spec, local::Local};
 use serde_json::json;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 fn contract_file(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -233,7 +233,7 @@ async fn as_env(scenario: &str, fake_env: &str, vision: bool) -> AsEnv {
 }
 
 impl AsEnv {
-    async fn launch(&self) -> (Client, UnboundedReceiver<Incoming>) {
+    async fn launch(&self) -> (Client, Receiver<Incoming>) {
         let h = self.local.start(&self.spec).await.unwrap();
         let http = reqwest::Client::new();
         let mut ready = false;
@@ -282,7 +282,7 @@ impl AsEnv {
 /// Lit jusqu'à `turn/completed` ; `on_request` répond aux requêtes du serveur.
 async fn until_turn_completed(
     c: &Client,
-    rx: &mut UnboundedReceiver<Incoming>,
+    rx: &mut Receiver<Incoming>,
     mut on_request: impl FnMut(&str, &Value) -> Value,
     mut on_notif: impl FnMut(&str, &Value),
 ) -> (Value, Vec<String>) {

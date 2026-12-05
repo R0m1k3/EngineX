@@ -635,7 +635,25 @@ async fn relay_served(
         Err(e) => return send(tx, tr.fail("server_error", &e.message), outcome).await,
     };
     log.sampling = sampling::describe(&body);
-    let res = match state.0.http.post(chat_url(state)).json(&body).send().await {
+    // llama-server ne répond qu'une fois le prompt lu (65k à froid : plus
+    // d'une minute). Pendant ce temps : keepalive vers le client, et s'il
+    // part, la requête est lâchée (llama-server arrête alors sa lecture et la
+    // relance de Codex n'attend pas derrière).
+    let keepalive = state.config().timings.keepalive;
+    let req = state.0.http.post(chat_url(state)).json(&body).send();
+    tokio::pin!(req);
+    let res = loop {
+        tokio::select! {
+            r = &mut req => break r,
+            _ = tx.closed() => return false,
+            _ = tokio::time::sleep(keepalive) => {
+                if tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err() {
+                    return false;
+                }
+            }
+        }
+    };
+    let res = match res {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("llama-server injoignable : {e}");
@@ -661,7 +679,6 @@ async fn relay_served(
         tracing::warn!("llama-server HTTP {status} : {msg}");
         return send(tx, tr.fail(code, &msg), outcome).await;
     }
-    let keepalive = state.config().timings.keepalive;
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut done = false;

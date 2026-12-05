@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../lib/poll';
   import { onDestroy } from 'svelte';
   import {
     benchCases, benchRuns, benchRun, startBench, stopBench, deleteBench, benchCompare, message,
@@ -53,9 +54,9 @@
     }
   }
   refresh();
-  const timer = setInterval(() => { if (active || current?.status === 'running') refresh(); }, 3000);
+  const stopPoll = poll(() => { if (active || current?.status === 'running') refresh(); }, 3000);
   const clock = setInterval(() => { if (live) nowS = Math.floor(Date.now() / 1000); }, 1000);
-  onDestroy(() => { clearInterval(timer); clearInterval(clock); });
+  onDestroy(() => { stopPoll(); clearInterval(clock); });
 
   async function launch(keys?: string[]) {
     busy = true;

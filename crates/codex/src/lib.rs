@@ -62,13 +62,16 @@ pub struct Client {
     recorder: Option<Arc<Recorder>>,
 }
 
+/// Messages de l'app-server en attente de traitement.
+const INCOMING_CAP: usize = 1024;
+
 /// Se connecte à `url` (`ws://…`) avec le jeton `token`.
 pub async fn connect(
     url: &str,
     token: &str,
     timeout: Duration,
     recorder: Option<Arc<Recorder>>,
-) -> Result<(Client, mpsc::UnboundedReceiver<Incoming>), Error> {
+) -> Result<(Client, mpsc::Receiver<Incoming>), Error> {
     let mut req = url.into_client_request().map_err(|e| Error::Connect(e.to_string()))?;
     let auth = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|e| Error::Connect(e.to_string()))?;
     req.headers_mut().insert("authorization", auth);
@@ -78,7 +81,9 @@ pub async fn connect(
         .map_err(|e| Error::Connect(e.to_string()))?;
     let (mut sink, mut stream) = ws.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<Incoming>();
+    // Borné : si EngineX traite moins vite que l'app-server n'émet (commande
+    // très bavarde), la lecture du WebSocket attend au lieu d'empiler en mémoire.
+    let (in_tx, in_rx) = mpsc::channel::<Incoming>(INCOMING_CAP);
     let pending: Pending = Arc::default();
 
     tokio::spawn(async move {
@@ -118,7 +123,7 @@ pub async fn connect(
                     if let Some(r) = &rec {
                         r.server_message(&v);
                     }
-                    if in_tx.send(Incoming::Request { id, method, params }).is_err() {
+                    if in_tx.send(Incoming::Request { id, method, params }).await.is_err() {
                         break;
                     }
                 }
@@ -127,7 +132,7 @@ pub async fn connect(
                     if let Some(r) = &rec {
                         r.server_message(&v);
                     }
-                    if in_tx.send(Incoming::Notification { method, params }).is_err() {
+                    if in_tx.send(Incoming::Notification { method, params }).await.is_err() {
                         break;
                     }
                 }

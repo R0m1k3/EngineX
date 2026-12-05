@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../../lib/poll';
   import { octets } from '../../lib/ui/format';
   import { onDestroy } from 'svelte';
   import DownloadIcon from '@lucide/svelte/icons/download';
@@ -53,9 +54,7 @@
     return s > 3600 ? `${(s / 3600).toFixed(1).replace('.', ',')} h` : s > 60 ? `${Math.ceil(s / 60)} min` : `${Math.ceil(s)} s`;
   }
 
-  load();
-  const timer = setInterval(load, 1000);
-  onDestroy(() => clearInterval(timer));
+  onDestroy(poll(load, 1000));
 </script>
 
 <div class="dl">

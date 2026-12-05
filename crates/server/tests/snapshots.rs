@@ -318,6 +318,64 @@ async fn refs_are_dropped_with_the_session() {
     assert!(refs(&f).is_empty(), "{}", refs(&f));
 }
 
+/// Seuls les instantanés des derniers tours restent (30 par défaut) ;
+/// « tests verts » n'est jamais purgé.
+#[tokio::test]
+async fn old_turn_snapshots_are_pruned() {
+    let (e, _fake) = env_sessions(&[]).await;
+    let f = folder(&e, "purge");
+    let snap_ref = |name: String| {
+        let (e, f) = (&e, &f);
+        async move {
+            snapshots::snapshot(
+                &e.state,
+                f,
+                "x",
+                SnapOpts {
+                    ref_name: Some(name),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    snap_ref(snapshots::green_ref(&f.session_id)).await;
+    for i in 0..33 {
+        write(&f, "a.txt", format!("{i}"));
+        snap_ref(snapshots::pre_ref(&f.session_id, &format!("vieux{i:02}"))).await;
+        snap_ref(snapshots::post_ref(&f.session_id, &format!("vieux{i:02}"))).await;
+    }
+    // Les dates des commits sont à la seconde : le dernier tour est plus récent.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    write(&f, "a.txt", "dernier");
+    snap_ref(snapshots::pre_ref(&f.session_id, "dernier")).await;
+    snap_ref(snapshots::post_ref(&f.session_id, "dernier")).await;
+
+    snapshots::prune(&e.state, &f).await.unwrap();
+    let out = std::process::Command::new("git")
+        .args([
+            "--git-dir",
+            &f.snap.display().to_string(),
+            "for-each-ref",
+            "--format=%(refname)",
+        ])
+        .output()
+        .unwrap();
+    let refs = String::from_utf8_lossy(&out.stdout).to_string();
+    let turns: std::collections::BTreeSet<&str> = refs
+        .lines()
+        .filter_map(|r| r.strip_suffix("-pre").or_else(|| r.strip_suffix("-post")))
+        .collect();
+    assert_eq!(turns.len(), 30, "{refs}");
+    assert_eq!(refs.lines().count(), 61, "30 tours (2 refs) + green : {refs}");
+    assert!(refs.contains("/green"), "{refs}");
+    assert!(
+        refs.contains("/dernier-pre") && refs.contains("/dernier-post"),
+        "{refs}"
+    );
+}
+
 #[test]
 fn rel_paths() {
     for ok in ["a", "a/b.txt", ".enginex/verify.toml", "dir/.gitignore"] {

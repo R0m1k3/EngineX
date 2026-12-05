@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../lib/poll';
   import { onDestroy } from 'svelte';
   import {
     engine, presets, queueState, board, crons, agents, feed, sessions, projects, interruptTurn, message,
@@ -89,13 +90,12 @@
   const onMq = (e: MediaQueryListEvent) => (phone = e.matches);
   mq.addEventListener('change', onMq);
 
-  load();
   // Chemins « projet / topic » des sessions (lus une fois).
   projects().then((p) => (tree = p)).catch(() => {});
-  const t = setInterval(load, 5000);
+  const stopPoll = poll(load, 5000);
   const close = openEvents('/api/feed/events', { feed: (d) => d.item && (notes = [d.item, ...notes].slice(0, 6)) });
   onDestroy(() => {
-    clearInterval(t);
+    stopPoll();
     close();
     mq.removeEventListener('change', onMq);
   });

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../lib/poll';
   import { dec1, gb, octets } from '../lib/ui/format';
   import { onDestroy } from 'svelte';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -62,9 +63,7 @@
     return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} j ${Math.floor((m % 1440) / 60)} h`;
   };
 
-  load();
-  const timer = setInterval(() => load(), 10_000);
-  onDestroy(() => clearInterval(timer));
+  onDestroy(poll(() => load(), 10_000));
 </script>
 
 <Page title="Système">

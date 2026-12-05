@@ -146,7 +146,29 @@ g diff --no-color --no-ext-diff --no-textconv --no-renames --ignore-submodules=a
 
 const SET_REF: &str = concat!(prelude!(), "g update-ref \"$REF\" \"$SHA\"\n");
 
-const GC: &str = concat!(prelude!(), "g gc --auto --quiet\n");
+/// Après un tour : ne garde que les instantanés (`-pre`, `-post`) des
+/// `$KEEP` derniers tours de la session (les autres refs, dont `green`, ne
+/// sont pas touchées), puis compacte. `KEEP=0` : tout est gardé.
+const GC: &str = concat!(
+    prelude!(),
+    r#"if [ "${KEEP:-0}" -gt 0 ]; then
+  n=0
+  seen=
+  g for-each-ref --sort=-creatordate --format='%(refname)' "refs/enginex/$SID/" \
+    | sed -n -e 's/-pre$//p' -e 's/-post$//p' | while IFS= read -r t; do
+      case " $seen " in *" $t "*) continue ;; esac
+      n=$((n + 1))
+      if [ "$n" -le "$KEEP" ]; then
+        seen="$seen $t"
+      else
+        g update-ref -d "$t-pre" 2> /dev/null || true
+        g update-ref -d "$t-post" 2> /dev/null || true
+      fi
+    done
+fi
+g gc --auto --quiet
+"#
+);
 
 const DROP_REFS: &str = concat!(
     prelude!(),
@@ -509,19 +531,30 @@ pub async fn set_ref(state: &AppState, f: &Folder, name: &str, sha: &str) -> any
     Ok(())
 }
 
-/// `git gc --auto` en tâche de fond.
+/// Purge des vieux instantanés et `git gc --auto`, en tâche de fond.
 pub fn gc_later(state: &AppState, f: &Folder) {
     let (state, f) = (state.clone(), f.clone());
     tokio::spawn(async move {
-        let g = lock(&state, &f).await;
-        // Session supprimée entre-temps : rien à compacter (ni à recréer).
-        if !f.snap.join("HEAD").exists() {
-            return;
-        }
-        if let Err(e) = run(&state, &g, &f, GC, vec![]).await {
+        if let Err(e) = prune(&state, &f).await {
             tracing::debug!("git gc : {e}");
         }
     });
+}
+
+/// Ne garde que les instantanés des derniers tours de la session
+/// (`ENGINEX_SNAPSHOT_TURNS`) et compacte le dépôt fantôme.
+pub async fn prune(state: &AppState, f: &Folder) -> anyhow::Result<()> {
+    let g = lock(state, f).await;
+    // Session supprimée entre-temps : rien à compacter (ni à recréer).
+    if !f.snap.join("HEAD").exists() {
+        return Ok(());
+    }
+    let env = vec![
+        ("SID", f.session_id.clone()),
+        ("KEEP", state.config().sandbox.snapshot_turns.to_string()),
+    ];
+    run(state, &g, f, GC, env).await?;
+    Ok(())
 }
 
 /// Supprime les refs d'une session (et compacte).

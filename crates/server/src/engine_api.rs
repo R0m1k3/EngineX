@@ -392,7 +392,10 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         Origin::Image if fallback => "secours",
         Origin::Image => "image",
     };
-    let gpus = probe::read_gpus(&state.config().nvidia_smi).await.unwrap_or_default();
+    let gpus = probe::read_gpus_cached(&state.config().nvidia_smi)
+        .await
+        .unwrap_or_default();
+    let help = probe::help(&bin).await.ok();
     let probe = state
         .0
         .probe
@@ -405,7 +408,7 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .bind(if origin == "active" { tag.as_str() } else { IMAGE_TAG })
         .fetch_optional(&state.0.db)
         .await?;
-    let has_fit = probe::help(&bin).await.is_ok_and(|h| probe::has_fit(&h));
+    let has_fit = help.as_deref().is_some_and(probe::has_fit);
     let others = state.0.vram_others.lock().expect("vram").clone();
     Ok(Json(json!({
         "state": st,
@@ -418,8 +421,8 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         "has_fit": has_fit,
         "vram_others": others.as_ref().map(|(_, v)| v.clone()),
         "measured_at": others.map(|(t, _)| t),
-        "caps": probe::help(&bin).await.ok().map(|h| {
-            let c = probe::caps(&h);
+        "caps": help.as_deref().map(|h| {
+            let c = probe::caps(h);
             json!({"fit": c.fit, "spec": c.spec, "moe": c.moe, "budget": c.budget})
         }),
         "last_gen": state.0.last_gen.lock().expect("stats").clone(),
