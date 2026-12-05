@@ -161,3 +161,49 @@ async fn restart_replaces_previous() {
     assert_eq!(st.preset_id(), Some(8));
     s.stop(false).await;
 }
+
+/// Un plantage des heures après le chargement n'est pas un refus du
+/// décodage spéculatif : pas de relance silencieuse « sans ».
+#[tokio::test]
+async fn crash_after_ready_does_not_fall_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let s = sup(dir.path(), port, Duration::from_secs(10));
+    let bin = common::wrapper(&dir.path().join("crash-spec"), "FAKE_LOAD_MS=0 FAKE_CRASH_MS=1500");
+    let mut sp = spec(bin, port);
+    sp.fallback_argv = Some(sp.argv.clone());
+    s.start(sp).await.unwrap();
+    until(&s, |st| matches!(st, EngineState::Ready { .. })).await;
+    until(&s, |st| matches!(st, EngineState::Failed { .. })).await;
+    assert_eq!(s.fell_back(), None);
+}
+
+/// Une ligne de journal non UTF-8 n'arrête pas la lecture des suivantes.
+#[tokio::test]
+async fn non_utf8_log_lines_do_not_stop_the_pump() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let s = sup(dir.path(), port, Duration::from_secs(10));
+    let tmp = dir.path().join("bavard.tmp");
+    let bin = dir.path().join("bavard");
+    std::fs::write(
+        &tmp,
+        "#!/bin/sh\nprintf 'avant\\n\\377\\376 octets\\napres\\n'\nexec sleep 5\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, &bin).unwrap();
+    s.start(spec(bin, port)).await.unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let logs = s.logs(50);
+        if logs.iter().any(|l| l == "apres") {
+            assert!(logs.iter().any(|l| l.ends_with(" octets")), "{logs:?}");
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "ligne d'après jamais lue : {logs:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    s.stop(false).await;
+}

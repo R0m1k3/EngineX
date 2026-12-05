@@ -188,6 +188,16 @@ fn errors() {
     let e = to_chat(&req(r), &ctx()).unwrap_err();
     assert_eq!(e.code(), "no_vision");
     assert_eq!(e.to_string(), "Le modèle actif ne lit pas les images");
+    // Image dans l'historique seulement : le fil continue, l'image est omise.
+    let r = base(json!([
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "regarde"}, {"type": "input_image", "image_url": "data:x"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "vu"}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "et maintenant ?"}]}
+    ]));
+    let chat = to_chat(&req(r), &ctx()).unwrap();
+    let text = chat.body["messages"].to_string();
+    assert!(text.contains("[image omise") && !text.contains("image_url"), "{text}");
     let e = enginex_oai::parse_and_translate(b"{not json", &ctx()).unwrap_err();
     assert_eq!(e.code(), "invalid_request_error");
 }

@@ -15,8 +15,9 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
-    backup_before(&pool, data_dir, 6, "enginex.db.pre-0006").await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    backup_before_pending(&pool, data_dir, &migrator).await?;
+    migrator.run(&pool).await?;
     // Page Tester : un run interrompu par un arrêt du serveur ne reprend pas.
     sqlx::query("UPDATE bench_cases SET status = 'failed', reason = 'serveur redémarré' WHERE status = 'running'")
         .execute(&pool)
@@ -34,10 +35,19 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 
-/// Copie cohérente de la base (WAL compris) avant d'appliquer la migration
-/// `version` sur une base existante : une image plus ancienne refuse une base
-/// qui contient une migration inconnue, cette copie permet d'y revenir.
-async fn backup_before(pool: &SqlitePool, data_dir: &Path, version: i64, name: &str) -> anyhow::Result<()> {
+/// Copies gardées (`enginex.db.pre-NNNN`) : les plus récentes.
+const BACKUPS_KEPT: usize = 3;
+
+/// Copie cohérente de la base (WAL compris) avant d'appliquer des migrations
+/// sur une base existante : `enginex.db.pre-NNNN`, NNNN = première migration
+/// en attente. Une image plus ancienne refuse une base qui contient une
+/// migration inconnue (mise à jour automatique ratée) : cette copie permet d'y
+/// revenir.
+async fn backup_before_pending(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    migrator: &sqlx::migrate::Migrator,
+) -> anyhow::Result<()> {
     let has_table: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'")
             .fetch_one(pool)
@@ -45,18 +55,35 @@ async fn backup_before(pool: &SqlitePool, data_dir: &Path, version: i64, name: &
     if has_table == 0 {
         return Ok(());
     }
-    let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?")
-        .bind(version)
-        .fetch_one(pool)
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+        .fetch_all(pool)
         .await?;
-    let dest = data_dir.join(name);
-    if applied > 0 || dest.exists() {
+    let Some(first) = migrator
+        .iter()
+        .map(|m| m.version)
+        .filter(|v| !applied.contains(v))
+        .min()
+    else {
+        return Ok(());
+    };
+    let dest = data_dir.join(format!("enginex.db.pre-{first:04}"));
+    if dest.exists() {
         return Ok(());
     }
     sqlx::query("VACUUM INTO ?")
         .bind(dest.display().to_string())
         .execute(pool)
         .await?;
-    tracing::info!("copie de la base avant la migration {version} : {}", dest.display());
+    tracing::info!("copie de la base avant la migration {first} : {}", dest.display());
+    // Les plus anciennes copies sont retirées.
+    let mut copies: Vec<_> = std::fs::read_dir(data_dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("enginex.db.pre-"))
+        .map(|e| e.path())
+        .collect();
+    copies.sort();
+    for old in copies.iter().rev().skip(BACKUPS_KEPT) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok(())
 }

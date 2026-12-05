@@ -14,6 +14,8 @@
   import Button from '../lib/ui/Button.svelte';
   import Input from '../lib/ui/Input.svelte';
   import { toast } from '../lib/ui/toast.svelte';
+  import { confirmDialog } from '../lib/ui/dialog.svelte';
+  import { hasUnsaved } from '../lib/unsaved';
   import { page as pageDef } from './shell/pages';
 
   // Pages moins courantes chargées à la demande (premier affichage plus léger).
@@ -39,9 +41,38 @@
   // Routage par l'ancre : #sessions/<id>, #models/presets, #settings/engine...
   const read = () => location.hash.replace(/^#/, '') || 'dashboard';
   let route = $state(read());
-  const onHash = () => (route = read());
+  // Changer de page avec un texte non enregistré (Fichiers, Mémoire) : on
+  // revient d'abord à l'adresse d'avant, puis on demande.
+  let asking = false;
+  const onHash = async () => {
+    const next = read();
+    if (asking || next === route) return;
+    if (next.split('/')[0] === route.split('/')[0] || !hasUnsaved()) {
+      route = next;
+      return;
+    }
+    asking = true;
+    history.replaceState(null, '', `#${route}`);
+    const ok = await confirmDialog('Des modifications ne sont pas enregistrées.', {
+      title: 'Abandonner les modifications ?',
+      confirm: 'Abandonner',
+      cancel: 'Continuer à modifier',
+      danger: true,
+    });
+    asking = false;
+    if (!ok) return;
+    history.pushState(null, '', `#${next}`);
+    route = next;
+  };
+  const onUnload = (e: BeforeUnloadEvent) => {
+    if (hasUnsaved()) e.preventDefault();
+  };
   window.addEventListener('hashchange', onHash);
-  onDestroy(() => window.removeEventListener('hashchange', onHash));
+  window.addEventListener('beforeunload', onUnload);
+  onDestroy(() => {
+    window.removeEventListener('hashchange', onHash);
+    window.removeEventListener('beforeunload', onUnload);
+  });
   let page = $derived(route.split('/')[0]);
   let sub = $derived(route.split('/')[1] ?? '');
   // Toute ancre inconnue ouvre Sessions (dernier cas du routage plus bas).

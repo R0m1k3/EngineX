@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { guardUnsaved } from '../lib/unsaved';
+  import { onDestroy } from 'svelte';
   import { dec1, octets } from '../lib/ui/format';
   import {
     ApiError,
@@ -133,27 +135,35 @@
     doc = { kind: 'loading' };
     try {
       const r = await wsText(path);
+      // Un autre fichier a été ouvert entre-temps : ce texte n'est plus le bon.
+      if (selected !== path) return;
       doc = r.binary ? { kind: 'binary' } : { kind, text: r.text, version: r.version, readonly: r.readonly, truncated: r.truncated };
     } catch (e) {
-      doc = { kind: 'error', text: message(e) };
+      if (selected === path) doc = { kind: 'error', text: message(e) };
     }
   }
 
   async function save(force = false) {
     if (!doc || doc.readonly || !editor || saving) return;
     const text = editor.current();
+    // Le fichier visé est celui affiché maintenant, même si un autre est
+    // ouvert avant la réponse.
+    const target = selected;
+    const shown = doc;
     saving = true;
     try {
-      let version = doc.version;
-      if (force) version = (await wsText(selected)).version;
-      const r = await wsSave(selected, text, version);
-      doc.version = r.version;
-      doc.text = text;
-      dirty = false;
-      conflict = false;
-      toast(`${base(selected)} enregistré.`, 'ok', 2000);
+      let version = shown.version;
+      if (force) version = (await wsText(target)).version;
+      const r = await wsSave(target, text, version);
+      shown.version = r.version;
+      shown.text = text;
+      if (selected === target) {
+        dirty = false;
+        conflict = false;
+      }
+      toast(`${base(target)} enregistré.`, 'ok', 2000);
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'file_changed') conflict = true;
+      if (e instanceof ApiError && e.code === 'file_changed') conflict = selected === target;
       else toast(message(e), 'error');
     } finally {
       saving = false;
@@ -282,14 +292,11 @@
     if (t.length) location.href = wsZipUrl(t);
   }
 
-  function beforeUnload(e: BeforeUnloadEvent) {
-    if (dirty) e.preventDefault();
-  }
+  onDestroy(guardUnsaved(() => dirty));
 
   refresh();
 </script>
 
-<svelte:window onbeforeunload={beforeUnload} />
 
 {#snippet level(path: string, depth: number)}
   {#each dirs[path]?.entries ?? [] as e (e.name)}

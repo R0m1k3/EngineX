@@ -38,8 +38,9 @@ pub struct Live {
 
 #[derive(Default)]
 pub struct Sandboxes {
-    backend: OnceLock<Result<Arc<Backend>, String>>,
-    host_data: OnceLock<Result<PathBuf, String>>,
+    /// Remplacé si Docker n'était pas joignable au démarrage (`retry_backend`).
+    backend: std::sync::RwLock<Option<Result<Arc<Backend>, String>>>,
+    host_data: std::sync::RwLock<Option<Result<PathBuf, String>>>,
     instance: OnceLock<String>,
     /// Contrôle du dossier de l'hôte (`None` : pas encore fait).
     host_check: tokio::sync::Mutex<Option<Result<(), String>>>,
@@ -48,10 +49,18 @@ pub struct Sandboxes {
 
 impl Sandboxes {
     pub fn backend(&self) -> Result<Arc<Backend>, ApiError> {
-        match self.backend.get() {
+        match self.backend.read().expect("verrou").as_ref() {
             Some(Ok(b)) => Ok(b.clone()),
             _ => Err(ApiError::SandboxUnavailable),
         }
+    }
+
+    fn backend_state(&self) -> Option<Result<Arc<Backend>, String>> {
+        self.backend.read().expect("verrou").clone()
+    }
+
+    fn host_data(&self) -> Option<Result<PathBuf, String>> {
+        self.host_data.read().expect("verrou").clone()
     }
 
     pub fn instance(&self) -> &str {
@@ -90,69 +99,19 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
         }
     };
     let _ = sb.instance.set(instance.clone());
-    let cfg = &state.config().sandbox;
-    let backend: Result<Arc<Backend>, String> = match cfg.backend {
-        SandboxBackend::Local => {
-            tracing::warn!(
-                "sandboxes en processus local ({}) : AUCUNE isolation, réservé au développement",
-                cfg.codex_bin.display()
-            );
-            let _ = sb.host_data.set(Ok(state.config().data_dir.clone()));
-            Ok(Arc::new(Backend::Local(Local::new(
-                cfg.codex_bin.clone(),
-                state.config().data_dir.join("sandboxes-local"),
-            ))))
-        }
-        SandboxBackend::Docker => match docker::client(&cfg.docker_host) {
-            Err(e) => Err(format!("Docker injoignable ({}) : {e}", cfg.docker_host)),
-            Ok(client) => {
-                let data_dir = state.config().data_dir.clone();
-                let host = match &cfg.host_data {
-                    Some(p) => Ok(p.clone()),
-                    None => docker::discover_host_data(&client, &data_dir)
-                        .await
-                        .map_err(|e| e.to_string()),
-                };
-                let _ = sb.host_data.set(host.clone());
-                match host {
-                    Ok(host_data) => Ok(Arc::new(Backend::Docker(docker::Docker::new(
-                        client,
-                        DockerOpts {
-                            image: cfg.devbox_image.clone(),
-                            network: cfg.network.clone(),
-                            host_gateway: cfg.host_gateway,
-                            memory: cfg.memory,
-                            cpus: cfg.cpus,
-                            data_dir,
-                            host_data,
-                        },
-                    )))),
-                    Err(e) => Err(format!("Docker injoignable ou dossier /data introuvable : {e}")),
-                }
-            }
-        },
-    };
+    let backend = make_backend(state).await;
     if let Err(e) = &backend {
         tracing::error!("sessions désactivées : {e}");
+        // Docker pas encore là (EngineX démarré avant le relais, au
+        // redémarrage de la machine) : réessayé jusqu'à ce qu'il réponde.
+        if state.config().sandbox.backend == SandboxBackend::Docker {
+            let st = state.clone();
+            tokio::spawn(async move { retry_backend(st).await });
+        }
     }
-    let _ = sb.backend.set(backend);
+    *sb.backend.write().expect("verrou") = Some(backend);
     // Nettoyage : sandboxes de cette instance, clés internes, tours en cours.
-    if let Ok(b) = sb.backend() {
-        match b.list_owned(&instance).await {
-            Ok(list) => {
-                for o in list {
-                    tracing::info!("sandbox {} laissée par un arrêt brutal : supprimée", o.session_id);
-                    if let Err(e) = b.stop(&o.session_id).await {
-                        tracing::warn!("suppression de la sandbox {} : {e}", o.session_id);
-                    }
-                }
-            }
-            Err(e) => tracing::warn!("liste des sandboxes : {e}"),
-        }
-        if let Err(e) = b.remove_helpers(&instance).await {
-            tracing::warn!("conteneurs d'aide restants : {e}");
-        }
-    }
+    clean_leftovers(state).await;
     sqlx::query("DELETE FROM api_keys WHERE internal = 1")
         .execute(state.db())
         .await?;
@@ -170,13 +129,104 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
     rebuild_masker(state).await;
     let st = state.clone();
     tokio::spawn(async move { idle_loop(st).await });
-    if let (Some(every), Ok(b)) = (state.config().timings.sandbox.pull_every, sb.backend())
-        && matches!(*b, Backend::Docker(_))
+    if let Some(every) = state.config().timings.sandbox.pull_every
+        && state.config().sandbox.backend == SandboxBackend::Docker
     {
         let st = state.clone();
         tokio::spawn(async move { pull_loop(st, every).await });
     }
     Ok(())
+}
+
+/// Attente entre deux essais du backend Docker absent au démarrage.
+const BACKEND_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Construit le backend et découvre le dossier de l'hôte.
+async fn make_backend(state: &AppState) -> Result<Arc<Backend>, String> {
+    let sb = &state.0.sandboxes;
+    let cfg = &state.config().sandbox;
+    match cfg.backend {
+        SandboxBackend::Local => {
+            tracing::warn!(
+                "sandboxes en processus local ({}) : AUCUNE isolation, réservé au développement",
+                cfg.codex_bin.display()
+            );
+            *sb.host_data.write().expect("verrou") = Some(Ok(state.config().data_dir.clone()));
+            Ok(Arc::new(Backend::Local(Local::new(
+                cfg.codex_bin.clone(),
+                state.config().data_dir.join("sandboxes-local"),
+            ))))
+        }
+        SandboxBackend::Docker => match docker::client(&cfg.docker_host) {
+            Err(e) => Err(format!("Docker injoignable ({}) : {e}", cfg.docker_host)),
+            Ok(client) => {
+                let data_dir = state.config().data_dir.clone();
+                let host = match &cfg.host_data {
+                    Some(p) => Ok(p.clone()),
+                    None => docker::discover_host_data(&client, &data_dir)
+                        .await
+                        .map_err(|e| e.to_string()),
+                };
+                *sb.host_data.write().expect("verrou") = Some(host.clone());
+                match host {
+                    Ok(host_data) => Ok(Arc::new(Backend::Docker(docker::Docker::new(
+                        client,
+                        DockerOpts {
+                            image: cfg.devbox_image.clone(),
+                            network: cfg.network.clone(),
+                            host_gateway: cfg.host_gateway,
+                            memory: cfg.memory,
+                            cpus: cfg.cpus,
+                            data_dir,
+                            host_data,
+                        },
+                    )))),
+                    Err(e) => Err(format!("Docker injoignable ou dossier /data introuvable : {e}")),
+                }
+            }
+        },
+    }
+}
+
+/// Réessaie le backend Docker jusqu'à ce qu'il réponde, puis nettoie ce
+/// qu'un arrêt brutal a laissé (comme au démarrage).
+async fn retry_backend(state: AppState) {
+    loop {
+        tokio::time::sleep(BACKEND_RETRY).await;
+        match make_backend(&state).await {
+            Ok(b) => {
+                tracing::info!("Docker joignable : sessions activées");
+                *state.0.sandboxes.backend.write().expect("verrou") = Some(Ok(b));
+                clean_leftovers(&state).await;
+                return;
+            }
+            Err(e) => {
+                tracing::debug!("Docker toujours injoignable : {e}");
+                *state.0.sandboxes.backend.write().expect("verrou") = Some(Err(e));
+            }
+        }
+    }
+}
+
+/// Sandboxes et conteneurs d'aide de cette instance laissés par un arrêt brutal.
+async fn clean_leftovers(state: &AppState) {
+    let sb = &state.0.sandboxes;
+    let instance = sb.instance().to_string();
+    let Ok(b) = sb.backend() else { return };
+    match b.list_owned(&instance).await {
+        Ok(list) => {
+            for o in list {
+                tracing::info!("sandbox {} laissée par un arrêt brutal : supprimée", o.session_id);
+                if let Err(e) = b.stop(&o.session_id).await {
+                    tracing::warn!("suppression de la sandbox {} : {e}", o.session_id);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("liste des sandboxes : {e}"),
+    }
+    if let Err(e) = b.remove_helpers(&instance).await {
+        tracing::warn!("conteneurs d'aide restants : {e}");
+    }
 }
 
 /// Reconstruit le masker : valeurs du coffre + valeurs injectées dans les
@@ -259,7 +309,7 @@ async fn check_host_data(state: &AppState, backend: &Backend) -> anyhow::Result<
     let r = if String::from_utf8_lossy(&out.stdout).trim() == token {
         Ok(())
     } else {
-        let host = match state.0.sandboxes.host_data.get() {
+        let host = match state.0.sandboxes.host_data() {
             Some(Ok(p)) => p.display().to_string(),
             _ => "?".into(),
         };
@@ -516,15 +566,16 @@ pub async fn pull(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 pub async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let sb = &state.0.sandboxes;
     let cfg = &state.config().sandbox;
-    let (host_path, mut host_error) = match sb.host_data.get() {
+    let (host_path, mut host_error) = match sb.host_data() {
         Some(Ok(p)) => (Some(p.display().to_string()), None),
-        Some(Err(e)) => (None, Some(e.clone())),
+        Some(Err(e)) => (None, Some(e)),
         None => (None, None),
     };
     if let Some(Some(Err(e))) = sb.host_check.try_lock().ok().map(|g| g.clone()) {
         host_error = Some(e);
     }
-    let (docker, image_present, codex) = match sb.backend.get() {
+    let backend = sb.backend_state();
+    let (docker, image_present, codex) = match &backend {
         Some(Ok(b)) => match &**b {
             Backend::Docker(d) => {
                 let s = d.status().await;

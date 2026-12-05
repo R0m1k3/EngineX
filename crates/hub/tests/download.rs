@@ -21,6 +21,7 @@ use enginex_hub::{
     download::{DownloadError, enough_space, fetch_with, free_bytes},
     hf::FileSpec,
 };
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +67,33 @@ async fn file(Path(mode): Path<String>, State(s): State<Srv>, headers: HeaderMap
                 Err(std::io::Error::other("coupure")),
             ]);
             (StatusCode::OK, Body::from_stream(stream)).into_response()
+        }
+        // Première requête : la moitié, puis plus rien (coupure TCP muette).
+        "stall" if n == 0 => {
+            let half = body[..body.len() / 2].to_vec();
+            let stream =
+                futures_util::stream::iter(vec![Ok::<_, std::io::Error>(half)]).chain(futures_util::stream::pending());
+            (StatusCode::OK, Body::from_stream(stream)).into_response()
+        }
+        // Chaque requête avance de 30 000 octets puis coupe.
+        "drip" if body.len() > 30_000 => {
+            // La coupure attend que les octets soient partis.
+            let first = body[..30_000].to_vec();
+            let stream = futures_util::stream::unfold(Some(first), |st| async move {
+                match st {
+                    Some(b) => Some((Ok::<_, std::io::Error>(b), None)),
+                    None => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        Some((Err(std::io::Error::other("coupure")), None))
+                    }
+                }
+            });
+            let code = if from > 0 {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            (code, Body::from_stream(stream)).into_response()
         }
         "slow" => {
             let stream = futures_util::stream::unfold(0usize, |i| async move {
@@ -141,6 +169,44 @@ async fn restarts_when_range_ignored() {
     let (r, got, _) = get_file("no-range", sha(&data())).await;
     assert_eq!(r, Ok(()));
     assert_eq!(got, data());
+}
+
+/// Le serveur n'envoie plus rien sans fermer : l'essai est abandonné après
+/// le délai de lecture et repris là où il en était.
+#[tokio::test]
+async fn stalled_stream_is_resumed() {
+    let (base, s) = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("m.gguf.part");
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        enginex_hub::download::fetch_stall(
+            &reqwest::Client::new(),
+            &format!("{base}/f/stall"),
+            &part,
+            &spec(sha(&s.data)),
+            &CancellationToken::new(),
+            &|_| {},
+            &DELAYS,
+            Duration::from_millis(300),
+        ),
+    )
+    .await
+    .expect("téléchargement bloqué");
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(std::fs::read(&part).unwrap(), *s.data);
+    assert_eq!(s.hits.load(Ordering::SeqCst), 2);
+}
+
+/// Dix coupures, mais le fichier avance à chaque essai : les reprises ne
+/// sont pas comptées contre lui (3 essais permis sans progrès).
+#[tokio::test]
+async fn retries_are_reset_by_progress() {
+    let d = data();
+    let (r, got, hits) = get_file("drip", sha(&d)).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(got, d);
+    assert_eq!(hits, 10);
 }
 
 #[tokio::test]

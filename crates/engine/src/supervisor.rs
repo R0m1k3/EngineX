@@ -206,9 +206,20 @@ impl Supervisor {
         if let Some(dir) = probe::lib_dir(&spec.bin) {
             cmd.env("LD_LIBRARY_PATH", dir);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("lancement de {} : {e}", spec.bin.display()))?;
+        // « Text file busy » : le binaire vient d'être écrit (mise à jour du
+        // moteur) et un autre processus en tient encore un descripteur
+        // ouvert le temps de son propre lancement. Bref : réessayé.
+        let mut tries = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(c) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 10 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(format!("lancement de {} : {e}", spec.bin.display())),
+            }
+        };
         let pid = child.id().ok_or("pid introuvable")?;
         let env: String = spec.env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
         self.log_line(format!("[enginex] {env}{} {}", spec.bin.display(), spec.argv.join(" ")));
@@ -325,7 +336,10 @@ impl Supervisor {
                 }
                 self.0.running.lock().await.take();
                 let last_lines = self.logs(20);
-                if let Some(fb) = spec.fallback_argv.take() {
+                // Repli « sans spéculatif » seulement si le moteur n'a jamais
+                // été prêt : un plantage en service (CUDA, mémoire) n'accuse
+                // pas le spéculatif et ne relance rien en silence.
+                if !ready && let Some(fb) = spec.fallback_argv.take() {
                     let why = spec_failure(&self.logs(200)).unwrap_or_else(|| failure_cause(&last_lines));
                     self.log_line(format!(
                         "[enginex] échec avec décodage spéculatif ({why}) : relance sans"
@@ -433,10 +447,22 @@ impl Supervisor {
     fn pump(&self, r: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
         let me = self.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(r).lines();
+            let mut r = BufReader::new(r);
             let path = me.0.cfg.log_path.clone();
             let mut file = open_log(&path).await;
-            while let Ok(Some(line)) = lines.next_line().await {
+            // Lu en octets : une ligne non UTF-8 ne doit pas arrêter la
+            // lecture (tube fermé = llama-server tué par SIGPIPE).
+            let mut raw = Vec::new();
+            loop {
+                raw.clear();
+                match r.read_until(b'\n', &mut raw).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                while raw.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                    raw.pop();
+                }
+                let line = String::from_utf8_lossy(&raw).into_owned();
                 if let Some(f) = file.as_mut() {
                     let _ = f.write_all(format!("{line}\n").as_bytes()).await;
                     if f.metadata().await.is_ok_and(|m| m.len() > LOG_MAX) {

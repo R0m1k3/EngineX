@@ -136,6 +136,9 @@ impl TranslateError {
 const SYSTEM_PREFIX: &str = "[Consigne système]\n";
 
 /// Parties d'un message `user` : texte ou image.
+/// Mis à la place d'une image de l'historique pour un modèle sans vision.
+pub const OMITTED_IMAGE: &str = "[image omise : le modèle actif ne lit pas les images]";
+
 #[derive(Clone)]
 enum Part {
     Text(String),
@@ -214,9 +217,7 @@ impl<'a> Builder<'a> {
                             out.push(Part::Text(t.to_string()));
                         }
                         "input_image" => {
-                            if !self.ctx.vision {
-                                return Err(TranslateError::NoVision);
-                            }
+                            // Sans vision : tranché à la fin (`vision_gate`).
                             match image_url(p) {
                                 Some(url) => out.push(Part::Image(url)),
                                 None => self.drop("part:input_image(file_id)".into()),
@@ -439,6 +440,33 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Modèle sans vision : une image dans le dernier message est refusée
+    /// (`no_vision`), celles de l'historique sont remplacées par un texte.
+    /// Sans cela un fil qui a vu une image restait bloqué pour de bon après
+    /// le passage à un preset sans mmproj.
+    fn vision_gate(&mut self) -> Result<(), TranslateError> {
+        self.flush_tool_images();
+        if self.ctx.vision {
+            return Ok(());
+        }
+        let last = self.msgs.len().saturating_sub(1);
+        for (i, m) in self.msgs.iter_mut().enumerate() {
+            let Msg::User(parts) = m else { continue };
+            if !parts.iter().any(|p| matches!(p, Part::Image(_))) {
+                continue;
+            }
+            if i == last {
+                return Err(TranslateError::NoVision);
+            }
+            for p in parts.iter_mut() {
+                if matches!(p, Part::Image(_)) {
+                    *p = Part::Text(OMITTED_IMAGE.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn messages(&mut self) -> Vec<Value> {
         self.flush_tool_images();
         let mut out = Vec::with_capacity(self.msgs.len() + 1);
@@ -577,6 +605,7 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
         }
     }
     b.lighten();
+    b.vision_gate()?;
     let messages = b.messages();
     let mut body = Map::new();
     body.insert("model".into(), json!(ctx.model_name));

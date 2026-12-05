@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { guardUnsaved } from '../lib/unsaved';
+  import { onDestroy } from 'svelte';
   import { octets, stamp } from '../lib/ui/format';
   import History from '@lucide/svelte/icons/history';
   import Save from '@lucide/svelte/icons/save';
@@ -43,6 +45,7 @@
   let limit = $derived(current?.[file].limit ?? (file === 'memory' ? 16384 : 4096));
   let size = $derived(bytes(content));
   let dirty = $derived(content !== loaded);
+  onDestroy(guardUnsaved(() => dirty));
   let label = $derived(
     !path ? 'Global' : path.includes('/') ? `Topic ${path.split('/')[1]} (projet ${path.split('/')[0]})` : `Projet ${path}`,
   );

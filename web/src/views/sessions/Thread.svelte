@@ -93,8 +93,12 @@
     try {
       const d = await sessionDetail(id);
       session = d.session;
-      history = d.items;
-      more = d.more;
+      // Les « messages plus anciens » déjà affichés restent : le serveur ne
+      // renvoie que la dernière page, on garde ce qui la précède.
+      const first = d.items[0]?.seq;
+      const kept = first === undefined ? [] : history.filter((i) => i.seq < first);
+      history = [...kept, ...d.items];
+      if (!kept.length) more = d.more;
       turns = Object.fromEntries(d.turns.map((t) => [t.id, t]));
       green = d.green_turn;
     } catch (e) {
