@@ -184,7 +184,10 @@ fn tool(name: &str, description: &str, props: Value, required: &[&str]) -> Value
 fn all_tools(state: &AppState, bench: bool) -> Vec<Value> {
     let mut t = tools();
     if bench {
-        t.retain(|x| !memory::MEMORY_TOOLS.iter().any(|n| x["name"] == *n));
+        t.retain(|x| {
+            let name = x["name"].as_str().unwrap_or("");
+            !memory::MEMORY_TOOLS.contains(&name) && !memory::BENCH_OFF_TOOLS.contains(&name)
+        });
     }
     if state.0.browser.enabled() {
         t.extend(crate::browser::tools());
@@ -442,6 +445,29 @@ fn truncate(s: &str, max: usize) -> String {
     t
 }
 
+/// Demande l'accord de Michael (carte dans la session) ; `else_do` dit au
+/// modèle quoi faire s'il ne l'a pas.
+async fn consent(
+    state: &AppState,
+    hub: &bridge::Hub,
+    key: &str,
+    reason: &str,
+    detail: &str,
+    else_do: &str,
+) -> Result<(), String> {
+    match hub.consent(state, key, reason, detail).await {
+        bridge::Consent::Yes => Ok(()),
+        bridge::Consent::No => Err(format!("refusé par Michael : rien n'a été fait. N'insiste pas ; {else_do}.")),
+        bridge::Consent::Pending => Err(format!(
+            "[attente] cette action sort du projet de la session : l'accord de Michael est demandé, il n'a pas encore \
+             répondu et rien n'a été fait. Continue le reste du travail ; tu pourras rappeler l'outil plus tard. Sinon, {else_do}."
+        )),
+        bridge::Consent::Absent => Err(format!(
+            "cette action sort du projet de la session et demande l'accord de Michael, absent pendant ce tour : {else_do}."
+        )),
+    }
+}
+
 async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Result<String, String> {
     let hub = bridge::hub(state, &who.session_id);
     let level = level_of(args);
@@ -454,6 +480,24 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
             hub.set_last_read(&mem_rel, &out.after_sha);
         }
     };
+    // Hors du projet de la session : avec l'accord de Michael seulement.
+    if level == Level::Global && matches!(name, "mem_add" | "mem_replace" | "mem_write") {
+        let what = args["text"]
+            .as_str()
+            .or_else(|| args["new"].as_str())
+            .or_else(|| args["content"].as_str())
+            .unwrap_or("");
+        let detail = truncate(&state.masker().mask(what), 600);
+        consent(
+            state,
+            &hub,
+            "mem:global",
+            "EX veut écrire dans la mémoire globale (lue par tous les projets)",
+            &detail,
+            "note le fait au niveau du projet ou du topic (level=project ou topic) s'il doit être gardé",
+        )
+        .await?;
+    }
     match name {
         "mem_read" => {
             let file = File::parse(args["file"].as_str().unwrap_or("memory")).unwrap_or(File::Memory);
@@ -697,7 +741,22 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
             if message.is_empty() || message.chars().count() > 8000 {
                 return Err("message vide ou trop long (8000 caractères)".into());
             }
-            crate::agents::send_from_session(state, &who.session_id, args["name"].as_str().unwrap_or(""), message).await
+            let name = args["name"].as_str().unwrap_or("");
+            // Un agent d'un autre projet tourne avec les secrets de ce projet.
+            if let Some((aid, aname, pid)) = crate::agents::project_of(state, name).await
+                && pid != who.project_id
+            {
+                consent(
+                    state,
+                    &hub,
+                    &format!("agent:{aid}"),
+                    &format!("EX veut confier un travail à l'agent « {aname} », qui appartient à un autre projet"),
+                    &truncate(&state.masker().mask(message), 600),
+                    "fais le travail toi-même ou confie-le à un agent de ce projet",
+                )
+                .await?;
+            }
+            crate::agents::send_from_session(state, &who.session_id, name, message).await
         }
         _ => Err(format!("outil inconnu : {name}")),
     }

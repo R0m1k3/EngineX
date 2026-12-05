@@ -334,6 +334,7 @@ pub fn test_timings() -> Timings {
             ready_wait: Duration::from_secs(5),
             rpc_timeout: Duration::from_secs(5),
             idle_tick: Duration::from_millis(100),
+            consent_wait: Duration::from_millis(400),
             idle_override: None,
             pull_every: None,
             memory_turn_timeout: Duration::from_secs(600),

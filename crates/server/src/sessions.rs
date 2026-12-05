@@ -749,7 +749,14 @@ pub async fn answer(
         (None, Some(a @ Value::Object(_))) => json!({ "answers": a }),
         _ => return Err(ApiError::BadRequest),
     };
-    bridge::hub(&state, &id).answer(&rid, result)?;
+    let stop = result["decision"] == "cancel" && rid.starts_with("ex-");
+    let hub = bridge::hub(&state, &id);
+    hub.answer(&rid, result)?;
+    // « Arrêter le tour » sur une demande d'accord d'EngineX : Codex n'en
+    // sait rien, c'est à nous d'interrompre.
+    if stop {
+        let _ = hub.interrupt().await;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

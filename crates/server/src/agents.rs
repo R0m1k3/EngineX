@@ -105,6 +105,13 @@ async fn by_name(state: &AppState, name: &str) -> Result<Option<AgentRow>, sqlx:
         .await
 }
 
+/// `(id, nom, projet)` de l'agent `name` (son topic donne le projet).
+pub async fn project_of(state: &AppState, name: &str) -> Option<(i64, String, i64)> {
+    let a = by_name(state, name).await.ok()??;
+    let t = workspace::topic(state, a.topic_id).await.ok()?;
+    Some((a.id, a.name, t.project_id))
+}
+
 /// Notifications du fil qui lancent l'agent.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]

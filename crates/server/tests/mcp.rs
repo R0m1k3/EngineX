@@ -423,6 +423,9 @@ async fn a_bench_session_has_no_memory_tools() {
         .await
         .unwrap();
     let list = names(&rpc(&e, &key, "tools/list", json!({})).await);
+    for t in enginex_server::memory::BENCH_OFF_TOOLS {
+        assert!(!list.contains(&t.to_string()), "{t} offert à une session Tester");
+    }
     for t in enginex_server::memory::MEMORY_TOOLS {
         assert!(!list.contains(&t.to_string()), "{t} : {list:?}");
     }
@@ -443,4 +446,72 @@ async fn a_bench_session_has_no_memory_tools() {
     )
     .await;
     assert!(v.get("error").is_some(), "{v}");
+}
+
+/// La mémoire globale est lue par tous les projets : une session n'y écrit
+/// qu'avec l'accord de Michael (carte d'approbation), demandé à chaque fois
+/// sauf « pour la session ».
+#[tokio::test]
+async fn global_memory_needs_consent() {
+    let e = env().await;
+    let sid = new_session(&e, "auto").await;
+    let key = sandbox_key(&e, &sid).await;
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    let pending = || {
+        let snap = hub.snapshot(json!({}));
+        snap["requests"].as_array().cloned().unwrap_or_default()
+    };
+    let add = |text: &'static str| tool(&e, &key, "mem_add", json!({"level": "global", "text": text}));
+    let global = || async { tool(&e, &key, "mem_read", json!({"level": "global"})).await.0 };
+
+    // Sans réponse : rien n'est écrit, la carte reste.
+    let (t, err) = add("préférence un").await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    assert!(!global().await.contains("préférence un"));
+    let reqs = pending();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(reqs[0]["method"], "enginex/consent");
+    assert!(reqs[0]["params"]["command"].as_str().unwrap().contains("préférence un"));
+    let rid = reqs[0]["rid"].as_str().unwrap().to_string();
+
+    // Refus : l'appel suivant le dit, et rien n'est écrit.
+    let r = e
+        .send("POST", &format!("/api/sessions/{sid}/requests/{rid}"), json!({"decision": "decline"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let (t, err) = add("préférence un").await;
+    assert!(err && t.contains("refusé par Michael"), "{t}");
+    assert!(pending().is_empty());
+
+    // Accord donné pendant l'attente de l'outil : l'écriture passe, une fois.
+    let (st, sid2) = (e.state.clone(), sid.clone());
+    let accept = tokio::spawn(async move {
+        let hub = enginex_server::bridge::hub(&st, &sid2);
+        for _ in 0..100 {
+            let snap = hub.snapshot(json!({}));
+            if let Some(rid) = snap["requests"][0]["rid"].as_str() {
+                hub.answer(rid, json!({"decision": "accept"})).unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("pas de demande d'accord");
+    });
+    let (t, err) = add("préférence deux").await;
+    accept.await.unwrap();
+    assert!(!err && t.starts_with("noté"), "{t}");
+    assert!(global().await.contains("préférence deux"));
+    let (t, err) = add("préférence trois").await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+
+    // « Pour la session » : plus de question ensuite.
+    let rid = pending()[0]["rid"].as_str().unwrap().to_string();
+    hub.answer(&rid, json!({"decision": "acceptForSession"})).unwrap();
+    let (t, err) = add("préférence trois").await;
+    assert!(!err, "{t}");
+    let (t, err) = add("préférence quatre").await;
+    assert!(!err, "{t}");
+    // Le projet et le topic de la session ne demandent rien.
+    let (t, err) = tool(&e, &key, "mem_add", json!({"level": "project", "text": "fait du projet"})).await;
+    assert!(!err, "{t}");
 }

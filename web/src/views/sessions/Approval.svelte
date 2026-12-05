@@ -38,7 +38,9 @@
       ? 'EX veut lancer une commande'
       : req.method === 'item/fileChange/requestApproval'
         ? 'EX veut modifier des fichiers'
-        : 'EX pose une question',
+        : req.method === 'enginex/consent'
+          ? 'EX veut agir hors du projet de cette session'
+          : 'EX pose une question',
   );
   const size = $derived(screen.phone ? 'lg' : 'md');
 </script>

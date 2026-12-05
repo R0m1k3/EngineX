@@ -41,6 +41,9 @@ pub struct SandboxTimings {
     pub pull_every: Option<Duration>,
     /// Durée maximale du tour de mémoire de fin de session.
     pub memory_turn_timeout: Duration,
+    /// Attente de l'accord de Michael par un outil MCP avant de rendre la
+    /// main au modèle (sous le délai d'outil de Codex).
+    pub consent_wait: Duration,
 }
 
 impl Default for SandboxTimings {
@@ -52,6 +55,7 @@ impl Default for SandboxTimings {
             idle_override: None,
             pull_every: Some(Duration::from_secs(6 * 3600)),
             memory_turn_timeout: Duration::from_secs(600),
+            consent_wait: Duration::from_secs(45),
         }
     }
 }

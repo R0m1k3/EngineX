@@ -71,6 +71,23 @@ struct PendingReq {
     id: Value,
     method: String,
     params: Value,
+    /// Demande d'EngineX lui-même (pas de Codex) : la clé de l'accord
+    /// attendu ([`Hub::consent`]).
+    local: Option<String>,
+}
+
+/// Méthode des demandes d'accord d'EngineX (carte d'approbation de l'UI).
+pub const CONSENT_METHOD: &str = "enginex/consent";
+
+/// Réponse de Michael à une demande d'accord d'un outil MCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consent {
+    Yes,
+    No,
+    /// Pas encore répondu : la carte reste affichée.
+    Pending,
+    /// Personne devant l'écran (tour de mémoire).
+    Absent,
 }
 
 /// Vérification en cours (`verify.rs`).
@@ -108,6 +125,10 @@ struct HubState {
     generation: u64,
     turn: Option<TurnState>,
     requests: Vec<PendingReq>,
+    /// Accords donnés « pour la session » (clé de l'action).
+    grants: std::collections::HashSet<String>,
+    /// Réponses aux demandes d'accord pas encore consommées par l'outil.
+    consents: HashMap<String, bool>,
     last_activity: Instant,
     /// Empreinte de chaque fichier mémoire lu ou écrit par la session (outils
     /// MCP), depuis l'ouverture de la connexion : `mem_write` l'exige à jour.
@@ -155,6 +176,8 @@ pub fn hub(state: &AppState, session_id: &str) -> Arc<Hub> {
                     generation: 0,
                     turn: None,
                     requests: Vec::new(),
+                    grants: Default::default(),
+                    consents: HashMap::new(),
                     last_activity: Instant::now(),
                     last_read: HashMap::new(),
                     conn_memory_sha: None,
@@ -1033,7 +1056,62 @@ impl Hub {
         Err(ApiError::Busy)
     }
 
-    /// Réponse de l'UI à une requête de Codex.
+    /// Accord de Michael pour une action qui sort du projet de la session
+    /// (outils MCP). Affiche la carte d'approbation et attend un moment ;
+    /// sans réponse, rend `Pending` et laisse la carte : la réponse servira
+    /// au prochain appel du même outil.
+    pub async fn consent(&self, state: &AppState, key: &str, reason: &str, detail: &str) -> Consent {
+        let taken = |st: &mut HubState| {
+            if st.grants.contains(key) {
+                return Some(Consent::Yes);
+            }
+            st.consents.remove(key).map(|ok| if ok { Consent::Yes } else { Consent::No })
+        };
+        let ask = {
+            let mut st = self.st.lock().expect("verrou");
+            if let Some(c) = taken(&mut st) {
+                return c;
+            }
+            if st.turn.as_ref().is_some_and(|t| t.origin == "memory") {
+                return Consent::Absent;
+            }
+            if st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
+                None
+            } else {
+                let rid = format!("ex-{}", uuid::Uuid::new_v4().simple());
+                let params = json!({"reason": reason, "command": detail});
+                st.requests.push(PendingReq {
+                    rid: rid.clone(),
+                    id: Value::Null,
+                    method: CONSENT_METHOD.into(),
+                    params: params.clone(),
+                    local: Some(key.to_string()),
+                });
+                st.last_activity = Instant::now();
+                Some((rid, params))
+            }
+        };
+        if let Some((rid, params)) = ask {
+            crate::feed::waiting_answer(state, &self.id, CONSENT_METHOD);
+            self.emit("request", json!({"rid": rid, "method": CONSENT_METHOD, "params": params}));
+        }
+        let until = Instant::now() + state.config().timings.sandbox.consent_wait;
+        while Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut st = self.st.lock().expect("verrou");
+            if let Some(c) = taken(&mut st) {
+                return c;
+            }
+            // Tour fini ou interrompu entre-temps : la carte est partie.
+            if !st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
+                return Consent::No;
+            }
+        }
+        Consent::Pending
+    }
+
+    /// Réponse de l'UI à une requête de Codex (ou à une demande d'accord
+    /// d'EngineX).
     pub fn answer(&self, rid: &str, result: Value) -> Result<(), ApiError> {
         let (client, id) = {
             let mut st = self.st.lock().expect("verrou");
@@ -1042,6 +1120,25 @@ impl Hub {
                 .iter()
                 .position(|r| r.rid == rid)
                 .ok_or(ApiError::NotFound)?;
+            if st.requests[pos].local.is_some() {
+                let r = st.requests.remove(pos);
+                let key = r.local.unwrap_or_default();
+                match result["decision"].as_str() {
+                    Some("acceptForSession") => {
+                        st.grants.insert(key);
+                    }
+                    Some("accept") => {
+                        st.consents.insert(key, true);
+                    }
+                    _ => {
+                        st.consents.insert(key, false);
+                    }
+                }
+                st.last_activity = Instant::now();
+                drop(st);
+                self.emit("request_resolved", json!({ "rid": rid }));
+                return Ok(());
+            }
             let client = st.conn.as_ref().map(|c| c.client.clone()).ok_or(ApiError::NotFound)?;
             let r = st.requests.remove(pos);
             st.last_activity = Instant::now();
@@ -1333,6 +1430,7 @@ impl Hub {
                 id,
                 method: method.clone(),
                 params: params.clone(),
+                local: None,
             });
             st.last_activity = Instant::now();
         }
