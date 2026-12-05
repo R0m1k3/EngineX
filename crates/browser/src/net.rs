@@ -190,7 +190,12 @@ mod tests {
         ] {
             assert!(!g.permits(bad).await, "{bad} devrait être refusée");
         }
-        for ok in ["https://1.1.1.1/", "data:text/html,<p>x", "about:blank", "blob:https://x/1"] {
+        for ok in [
+            "https://1.1.1.1/",
+            "data:text/html,<p>x",
+            "about:blank",
+            "blob:https://x/1",
+        ] {
             assert!(g.permits(ok).await, "{ok} devrait passer");
         }
     }

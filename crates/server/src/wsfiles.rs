@@ -659,20 +659,28 @@ pub(crate) async fn delete_beneath(dir: std::path::PathBuf, paths: Vec<String>) 
 
 /// Ajoute `name` (sous `dirfd`) à l'archive sous le nom `arc`, sans suivre
 /// de lien (les liens sont ignorés) ; `.git` sauté si `skip_git`.
+/// Réglages et reste à lire d'une archive en cours.
+struct ZipRun {
+    opts: zip::write::SimpleFileOptions,
+    skip_git: bool,
+    /// Octets encore permis (`ZIP_MAX_BYTES` au départ).
+    budget: u64,
+}
+
 fn zip_add(
     z: &mut zip::ZipWriter<File>,
     dirfd: &OwnedFd,
     name: &CString,
     arc: &str,
-    opts: zip::write::SimpleFileOptions,
-    skip_git: bool,
+    run: &mut ZipRun,
     depth: usize,
-    budget: &mut u64,
 ) -> std::io::Result<()> {
     if depth > MAX_DEPTH {
-        return Err(too_much("arborescence trop profonde pour une archive (plus de 256 niveaux)"));
+        return Err(too_much(
+            "arborescence trop profonde pour une archive (plus de 256 niveaux)",
+        ));
     }
-    if skip_git && name.as_bytes() == b".git" {
+    if run.skip_git && name.as_bytes() == b".git" {
         return Ok(());
     }
     // SAFETY: descripteur valide, nom C valide.
@@ -697,21 +705,23 @@ fn zip_add(
     let f = File::from(owned.try_clone()?);
     let m = f.metadata()?;
     if m.is_dir() {
-        z.add_directory(format!("{arc}/"), opts)
+        z.add_directory(format!("{arc}/"), run.opts)
             .map_err(std::io::Error::other)?;
         for child in names_in(&owned)? {
             let cn = child.to_string_lossy().into_owned();
-            zip_add(z, &owned, &child, &format!("{arc}/{cn}"), opts, skip_git, depth + 1, budget)?;
+            zip_add(z, &owned, &child, &format!("{arc}/{cn}"), run, depth + 1)?;
         }
     } else if m.is_file() {
-        z.start_file(arc, opts).map_err(std::io::Error::other)?;
+        z.start_file(arc, run.opts).map_err(std::io::Error::other)?;
         use std::io::Read;
         // Un octet de plus que le reste permis : le dépassement se voit.
-        let n = std::io::copy(&mut (&f).take(*budget + 1), z)?;
-        if n > *budget {
-            return Err(too_much("archive trop grosse (plus de 16 Gio à lire) : choisissez moins de fichiers"));
+        let n = std::io::copy(&mut (&f).take(run.budget + 1), z)?;
+        if n > run.budget {
+            return Err(too_much(
+                "archive trop grosse (plus de 16 Gio à lire) : choisissez moins de fichiers",
+            ));
         }
-        *budget -= n;
+        run.budget -= n;
     }
     Ok(())
 }
@@ -735,19 +745,23 @@ pub(crate) async fn zip_beneath(
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .large_file(true);
-        let mut budget = ZIP_MAX_BYTES;
+        let mut run = ZipRun {
+            opts,
+            skip_git,
+            budget: ZIP_MAX_BYTES,
+        };
         if paths.is_empty() {
             // La racine est ouverte en O_PATH : la relire pour lister.
             let top = open_beneath(&root, "", libc::O_RDONLY | libc::O_DIRECTORY).map_err(io_err)?;
             for child in names_in(&top).map_err(io_err)? {
                 let arc = child.to_string_lossy().into_owned();
-                zip_add(&mut z, &top, &child, &arc, opts, skip_git, 0, &mut budget).map_err(io_err)?;
+                zip_add(&mut z, &top, &child, &arc, &mut run, 0).map_err(io_err)?;
             }
         }
         for p in &paths {
             let (pfd, name) = parent_fd(&root, p).map_err(io_err)?;
             let arc = split(p).1.to_string();
-            zip_add(&mut z, &pfd, &name, &arc, opts, skip_git, 0, &mut budget).map_err(io_err)?;
+            zip_add(&mut z, &pfd, &name, &arc, &mut run, 0).map_err(io_err)?;
         }
         z.finish().map_err(|e| ApiError::Internal(e.into()))?;
         Ok(tmp)

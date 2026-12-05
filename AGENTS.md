@@ -28,7 +28,9 @@ UI Svelte 5 (`web/`, embarquée dans le binaire), image Docker basée sur `ghcr.
 - Opérations sur le moteur : `begin_job` d'abord, porte de service (`serve_gate`) ensuite, jamais l'inverse.
 - Code repris d'un autre projet : le noter dans `NOTICE.md`.
 - Sandboxes : la spec du conteneur n'est construite que par `enginex_sandbox::spec::container_spec` (fonction pure,
-  instantané testé) ; aucun autre montage, port ou capacité. Le proxy Docker ne donne ni `exec` ni volumes.
+  instantané testé) ; aucun autre montage, port ou capacité. Le relais Docker (`crates/dockergate`) relit chaque
+  création et refuse tout ce qui sort de cette spec : un réglage ajouté à la spec doit l'être aussi à sa liste
+  (`policy::HOST_KEYS`, testée sur les mêmes instantanés), sinon les sandboxes ne démarrent plus.
 - Secrets du coffre : ils ne sortent que par `vault::env_for` (environnement d'une sandbox) et `vault::all_values`
   (masquage). Tout texte venant de Codex passe par le masqueur avant d'être stocké, diffusé ou envoyé au modèle.
 - Notifications et requêtes de Codex : seules celles de `enginex_codex::types::WHITELIST` et `SERVER_REQUESTS` sont

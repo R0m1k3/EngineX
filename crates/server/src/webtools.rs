@@ -7,10 +7,7 @@
 //! sur l'adresse contrôlée ; les redirections sont suivies à la main avec le
 //! même contrôle.
 
-use std::{
-    net::SocketAddr,
-    time::Duration,
-};
+use std::{net::SocketAddr, time::Duration};
 
 use futures_util::StreamExt;
 use reqwest::{Url, header};

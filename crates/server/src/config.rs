@@ -314,7 +314,9 @@ fn sandbox_from_env() -> anyhow::Result<SandboxConfig> {
                 .parse::<f64>()
                 .ok()
                 .filter(|c| c.is_finite() && *c >= 0.0)
-                .ok_or_else(|| anyhow::anyhow!("ENGINEX_SANDBOX_CPUS invalide ({v}) : nombre de cœurs, 0 = sans limite"))?,
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ENGINEX_SANDBOX_CPUS invalide ({v}) : nombre de cœurs, 0 = sans limite")
+                })?,
             None => d.cpus,
         },
         extra_env: Vec::new(),

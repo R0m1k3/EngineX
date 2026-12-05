@@ -454,8 +454,17 @@ async fn forwarded_headers_only_from_the_declared_proxy() {
     )
     .await;
     assert_eq!(ok.status, StatusCode::OK);
-    let sc = ok.headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
-    assert!(sc.starts_with("__Host-enginex_session=") && sc.contains("; Secure"), "{sc}");
+    let sc = ok
+        .headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        sc.starts_with("__Host-enginex_session=") && sc.contains("; Secure"),
+        "{sc}"
+    );
     assert_eq!(ok.headers["strict-transport-security"], "max-age=15552000");
     let cookie = cookie_of(&ok);
     let me = call(&proxy, "GET", "/api/auth/state", None, Some(&cookie), &https).await;

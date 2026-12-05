@@ -1,0 +1,22 @@
+# Avis de sécurité (RustSec) sur les dépendances réellement compilées.
+# `cargo deny check advisories` ; lancé en CI à chaque poussée.
+# Chaque exception dit pourquoi EngineX n'est pas exposé et quand la retirer.
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    # SQLite embarqué (sqlx 0.8 → libsqlite3-sys 0.30) : seul un processus qui
+    # ouvre une base écrite par un tiers moins sûr est exposé. EngineX n'ouvre
+    # que <data>/enginex.db, que les sandboxes ne peuvent pas monter (spec +
+    # dockergate). À retirer en passant à sqlx 0.9 (libsqlite3-sys >= 0.39).
+    { id = "RUSTSEC-2026-0459", reason = "base jamais écrite par une sandbox ; corrigé par sqlx 0.9" },
+    # Écarts de temps dans crypto-bigint 0.5 (signature VAPID des notifications
+    # push, via web-push-native 0.5 → jwt-simple). Pas de version corrigée en
+    # amont de web-push-native ; la signature n'est pas déclenchable à volonté
+    # par un tiers.
+    { id = "RUSTSEC-2026-0387", reason = "signature VAPID seulement ; pas de correctif amont dans web-push-native" },
+    # chrono et chrono-tz ne sont plus maintenus (pas une faille). croner en
+    # dépend aussi : à remplacer ensemble (jiff) dans un chantier à part.
+    { id = "RUSTSEC-2026-0543", reason = "non maintenu, pas de faille connue ; remplacement à planifier" },
+    { id = "RUSTSEC-2026-0555", reason = "non maintenu, pas de faille connue ; remplacement à planifier" },
+]

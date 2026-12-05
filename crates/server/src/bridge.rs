@@ -1065,7 +1065,9 @@ impl Hub {
             if st.grants.contains(key) {
                 return Some(Consent::Yes);
             }
-            st.consents.remove(key).map(|ok| if ok { Consent::Yes } else { Consent::No })
+            st.consents
+                .remove(key)
+                .map(|ok| if ok { Consent::Yes } else { Consent::No })
         };
         let ask = {
             let mut st = self.st.lock().expect("verrou");
@@ -1093,7 +1095,10 @@ impl Hub {
         };
         if let Some((rid, params)) = ask {
             crate::feed::waiting_answer(state, &self.id, CONSENT_METHOD);
-            self.emit("request", json!({"rid": rid, "method": CONSENT_METHOD, "params": params}));
+            self.emit(
+                "request",
+                json!({"rid": rid, "method": CONSENT_METHOD, "params": params}),
+            );
         }
         let until = Instant::now() + state.config().timings.sandbox.consent_wait;
         while Instant::now() < until {

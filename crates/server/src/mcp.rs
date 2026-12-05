@@ -457,7 +457,9 @@ async fn consent(
 ) -> Result<(), String> {
     match hub.consent(state, key, reason, detail).await {
         bridge::Consent::Yes => Ok(()),
-        bridge::Consent::No => Err(format!("refusé par Michael : rien n'a été fait. N'insiste pas ; {else_do}.")),
+        bridge::Consent::No => Err(format!(
+            "refusé par Michael : rien n'a été fait. N'insiste pas ; {else_do}."
+        )),
         bridge::Consent::Pending => Err(format!(
             "[attente] cette action sort du projet de la session : l'accord de Michael est demandé, il n'a pas encore \
              répondu et rien n'a été fait. Continue le reste du travail ; tu pourras rappeler l'outil plus tard. Sinon, {else_do}."

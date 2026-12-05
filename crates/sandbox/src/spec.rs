@@ -106,7 +106,7 @@ pub fn container_spec(spec: &Spec, opts: &DockerOpts) -> anyhow::Result<Containe
 }
 
 fn nano_cpus(cpus: f64) -> Option<i64> {
-    (cpus > 0.0).then(|| (cpus * 1e9) as i64)
+    (cpus > 0.0).then_some((cpus * 1e9) as i64)
 }
 
 /// Fichiers ouverts par conteneur, bornés (le défaut de Docker dépend de l'hôte).

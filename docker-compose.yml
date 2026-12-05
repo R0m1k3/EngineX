@@ -1,10 +1,18 @@
 # Stack EngineX (Portainer ou compose de l'Unraid).
 # Premier démarrage : le code de configuration est dans `docker logs enginex`.
+# Journaux bornés : sur Unraid ils vont dans docker.img, de taille fixe.
+x-journaux: &journaux
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   enginex:
     image: ghcr.io/r0m1k3/enginex:latest
     container_name: enginex
     restart: unless-stopped
+    logging: *journaux
     init: true
     # Laisse le temps d'arrêter llama-server (15 s au plus) avant SIGKILL.
     stop_grace_period: 30s
@@ -15,8 +23,11 @@ services:
       # Port de l'hôte réglable (ENGINEX_PREVIEW_HOST_PORT), 8091 par défaut.
       - "${ENGINEX_PREVIEW_HOST_PORT:-8091}:8091"
     environment:
-      # true seulement derrière un reverse proxy (voir README).
-      ENGINEX_TRUST_PROXY: "false"
+      # Adresse(s) du reverse proxy, vues d'EngineX (ex. 172.18.0.1 ou
+      # 192.168.1.5, plages a.b.c.d/n permises) : ses en-têtes X-Forwarded-*
+      # sont alors crus (cookie Secure, HSTS, vraie adresse du client). Vide
+      # sans reverse proxy (voir README).
+      ENGINEX_TRUSTED_PROXIES: "${ENGINEX_TRUSTED_PROXIES:-}"
       # Sandboxes de session : Docker par le proxy ci-dessous, image devbox.
       ENGINEX_SANDBOX: docker
       ENGINEX_DOCKER_HOST: tcp://docker-proxy:2375
@@ -24,6 +35,8 @@ services:
       ENGINEX_SANDBOX_NETWORK: enginex-sandbox
       ENGINEX_SANDBOX_API_URL: http://enginex:8090/v1
       ENGINEX_SANDBOX_MEMORY: 8g
+      # Cœurs d'une sandbox ; vide : ceux de la machine moins 2 (gardés pour le modèle).
+      ENGINEX_SANDBOX_CPUS: "${ENGINEX_SANDBOX_CPUS:-}"
       # Recherche web de Codex (outil web_search).
       ENGINEX_SEARXNG_URL: http://searxng:8080
       # Port d'aperçu vu par le navigateur (le même que ci-dessus).
@@ -55,21 +68,36 @@ services:
     labels:
       - com.centurylinklabs.watchtower.enable=true
 
-  # Accès Docker restreint pour EngineX (créer, démarrer, supprimer les
-  # sandboxes, tirer l'image) : pas d'exec, de volumes ni de réseaux. Sur un
-  # réseau interne que les sandboxes ne joignent pas.
+  # Relais filtrant devant le socket Docker (`enginex dockergate`, même image
+  # qu'EngineX) : lui seul monte le socket. Il ne laisse passer que les appels
+  # qu'EngineX fait (créer, démarrer, supprimer ses sandboxes, tirer la devbox)
+  # et relit chaque création : ni conteneur privilégié, ni capacité ajoutée,
+  # ni montage hors du dossier de données, ni autre image, ni autre réseau.
+  # Sur un réseau interne que les sandboxes ne joignent pas. root : le socket
+  # Docker de l'hôte n'est lisible que par root.
   docker-proxy:
-    image: tecnativa/docker-socket-proxy:latest
+    image: ghcr.io/r0m1k3/enginex:latest
     container_name: enginex-docker-proxy
     restart: unless-stopped
+    user: "0:0"
+    command: ["dockergate"]
     environment:
-      CONTAINERS: 1
-      IMAGES: 1
-      POST: 1
+      # Mêmes valeurs que le service enginex.
+      ENGINEX_DEVBOX_IMAGE: ghcr.io/r0m1k3/enginex-devbox:latest
+      ENGINEX_SANDBOX_NETWORK: enginex-sandbox
+      # Dossier de données vu par l'hôte ; vide : lu dans les montages du
+      # conteneur `enginex`.
+      ENGINEX_HOST_DATA: "${ENGINEX_HOST_DATA:-}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:2375/_ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/run/docker.sock:/var/run/docker.sock
     networks:
       - enginex-docker
+    logging: *journaux
     labels:
       - com.centurylinklabs.watchtower.enable=true
 
@@ -80,6 +108,7 @@ services:
     image: docker.io/searxng/searxng:latest
     container_name: enginex-searxng
     restart: unless-stopped
+    logging: *journaux
     configs:
       - source: searxng-settings
         target: /etc/searxng/settings.yml
@@ -94,6 +123,7 @@ services:
     image: docker.io/chromedp/headless-shell:latest
     container_name: enginex-browser
     restart: unless-stopped
+    logging: *journaux
     shm_size: 1gb
     command: ["--user-data-dir=/profile", "--lang=fr-FR", "--window-size=1280,800"]
     volumes:

@@ -8,7 +8,29 @@ on:
   schedule:
     - cron: '0 5 * * *'
 
+# Une poussée plus récente sur la même branche remplace l'exécution en cours
+# (sauf sur main : une publication commencée va au bout).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
+  # Avis de sécurité sur les dépendances (Rust : deny.toml ; npm : paquets
+  # livrés). À part : un avis publié demain rougit ce job sans bloquer l'image.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm audit --omit=dev
+        working-directory: web
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -51,8 +73,9 @@ jobs:
       - id: contract
         run: scripts/contract-codex.sh
 
-  # Bout en bout Docker : vraie devbox (Codex validé par `contract`), vrai
-  # docker-socket-proxy, EngineX dans le processus du test, faux llama-server.
+  # Bout en bout Docker : vraie devbox (Codex validé par `contract`), relais
+  # Docker filtrant de la stack, EngineX dans le processus du test, faux
+  # llama-server.
   sandbox-e2e:
     needs: contract
     runs-on: ubuntu-latest
@@ -71,13 +94,15 @@ jobs:
           build-args: CODEX_VERSION=${{ needs.contract.outputs.codex_version }}
           cache-from: type=gha,scope=devbox
           cache-to: type=gha,scope=devbox,mode=max
-      - name: Réseau et proxy Docker
+      # Le relais filtrant de la stack (`enginex dockergate`) à la place d'un
+      # accès direct : le test passe par les mêmes contrôles qu'en production.
+      - name: Réseau et relais Docker
         run: |
           docker network create enginex-sandbox-test
-          docker run -d --name proxy -p 127.0.0.1:23750:2375 \
-            -e CONTAINERS=1 -e IMAGES=1 -e POST=1 \
-            -v /var/run/docker.sock:/var/run/docker.sock:ro \
-            tecnativa/docker-socket-proxy:latest
+          cargo build -p enginex-server
+          ENGINEX_GATE_BIND=127.0.0.1:23750 ENGINEX_HOST_DATA=/tmp ENGINEX_DEVBOX_IMAGE=enginex-devbox:ci \
+            ENGINEX_SANDBOX_NETWORK=enginex-sandbox-test \
+            nohup target/debug/enginex dockergate > /tmp/dockergate.log 2>&1 &
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:23750/_ping && break; sleep 1; done
       - name: Navigateur (vrai Chromium de la stack)
         run: |
@@ -103,7 +128,7 @@ jobs:
         if: failure()
         run: |
           docker ps -a
-          docker logs proxy 2>&1 | tail -50
+          tail -80 /tmp/dockergate.log
           docker logs browser 2>&1 | tail -30
           for c in $(docker ps -aq --filter label=enginex.session); do docker logs "$c" 2>&1 | tail -50; done
           for c in $(docker ps -aq --filter label=enginex.helper); do docker logs "$c" 2>&1 | tail -50; done

@@ -214,10 +214,21 @@ son arrêt : un secret ajouté, modifié ou supprimé compte au démarrage suiva
 
 ### Accès à Docker
 
-EngineX passe par le service `docker-proxy` de la stack (tecnativa/docker-socket-proxy) au lieu du socket Docker. Le
-proxy n'autorise que les conteneurs et les images : pas d'`exec`, de volumes ni de réseaux. Il est sur un réseau
-interne que les sandboxes ne voient pas. Les sandboxes ont accès à Internet et joignent EngineX par
-`http://enginex:8090/v1`. Elles tournent en uid 1000, sans privilèges ni capacités, avec 8 Go de mémoire au plus.
+EngineX ne monte pas le socket Docker. Il passe par le service `docker-proxy` de la stack : un relais filtrant
+(`enginex dockergate`, la même image lancée avec une autre commande), seul à monter le socket. Un simple proxy qui
+laisse créer des conteneurs vaut root sur l'hôte (un conteneur privilégié ou qui monte `/` suffit) ; ce relais relit
+donc chaque demande :
+- seuls passent les appels qu'EngineX fait : créer, démarrer, arrêter, supprimer, inspecter ses conteneurs
+  (`enginex-sbx-*`, `enginex-helper-*`), lire leurs journaux, tirer l'image de la devbox. Pas d'`exec`, de volumes, de
+  réseaux, ni d'accès aux autres conteneurs de l'hôte ;
+- une création de conteneur est refusée si elle sort de la spec des sandboxes : privilégié, capacité ajoutée,
+  périphérique, réseau ou pid de l'hôte, montage hors d'un sous-dossier de `/data`, autre image, autre réseau,
+  utilisateur root.
+
+Le relais est sur un réseau interne que les sandboxes ne voient pas. Les sandboxes ont accès à Internet (et au réseau
+local) et joignent EngineX par `http://enginex:8090/v1`. Elles tournent en uid 1000, sans privilèges ni capacités,
+avec 8 Go de mémoire au plus, sans swap, et sur les cœurs de la machine moins 2 (`ENGINEX_SANDBOX_CPUS`) pour qu'un
+build ne prenne pas le processeur au modèle. Les sessions d'un même projet partagent le dossier `/cache`.
 
 Docker attend des chemins de l'hôte. EngineX lit donc le montage de son propre conteneur pour savoir où se trouve
 `/data` sur l'hôte. Si la détection échoue, donnez ce chemin avec `ENGINEX_HOST_DATA`.
@@ -367,8 +378,14 @@ douteux.
 
 EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors du réseau local, passez par un VPN
 (Tailscale, WireGuard) ou par un reverse proxy HTTPS. Avec un reverse proxy :
-- mettez `ENGINEX_TRUST_PROXY: "true"` dans la stack. Sinon tout le monde partage l'IP du proxy, et 5 erreurs de
-  n'importe qui bloquent la connexion 15 minutes ;
+- donnez l'adresse du proxy, telle qu'EngineX la voit, dans `ENGINEX_TRUSTED_PROXIES` (par exemple `192.168.1.5`, ou
+  la passerelle Docker `172.18.0.1` si le proxy est sur la même machine ; plusieurs valeurs séparées par des
+  virgules, plages `a.b.c.d/n` permises). L'adresse se lit dans `docker logs enginex` après un essai de connexion
+  raté, ou avec `docker network inspect`. Sans elle, tout le monde partage l'IP du proxy (5 erreurs de n'importe qui
+  bloquent la connexion 15 minutes) et le cookie de session n'est pas marqué `Secure`. Avec elle, les en-têtes
+  `X-Forwarded-*` ne sont crus que de cette adresse, le cookie devient `__Host-enginex_session` (`Secure`) et les
+  réponses portent `Strict-Transport-Security`. L'ancien `ENGINEX_TRUST_PROXY: "true"` marche encore, mais croit toute
+  adresse privée, sandboxes comprises ;
 - gardez l'en-tête `Host` d'origine (c'est le cas par défaut avec Caddy, Nginx Proxy Manager et Traefik) ou envoyez
   `X-Forwarded-Host`. Sinon les requêtes du navigateur sont refusées (`forbidden_origin`).
 
@@ -377,7 +394,8 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `ENGINEX_DATA` | `/data` | base SQLite (`enginex.db`), clé du coffre (`master.key`), dossiers des topics et des sessions |
-| `ENGINEX_TRUST_PROXY` | `false` | lire `X-Forwarded-For/Proto/Host` (derrière un reverse proxy uniquement) |
+| `ENGINEX_TRUSTED_PROXIES` | vide | adresses du reverse proxy (`a.b.c.d`, `a.b.c.d/n`, séparées par des virgules) dont `X-Forwarded-For/Proto/Host` sont lus |
+| `ENGINEX_TRUST_PROXY` | `false` | ancien réglage : `true` croit `X-Forwarded-*` de toute adresse privée (préférez `ENGINEX_TRUSTED_PROXIES`) |
 | `ENGINEX_LLAMA_BIN` | absent | impose le binaire llama-server (tests, dépannage) ; absent : moteur choisi dans Paramètres → Moteur, sinon `/app/llama-server` |
 | `ENGINEX_MODELS` | `/models` | dossier des modèles GGUF |
 | `ENGINEX_LLAMA_PORT` | `8081` | port local de llama-server (127.0.0.1) |
@@ -387,11 +405,18 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | `ENGINEX_OCI_REGISTRY` | `https://ghcr.io` | registre des images llama.cpp (tests) |
 | `ENGINEX_BIND` | `0.0.0.0:8090` | adresse d'écoute (développement ; l'image écoute sur 8090) |
 | `ENGINEX_SANDBOX` | `docker` | `docker`, ou `local` (développement : Codex lancé en processus, sans isolation) |
-| `ENGINEX_DOCKER_HOST` | `tcp://docker-proxy:2375` | accès à Docker (le proxy de la stack) |
+| `ENGINEX_DOCKER_HOST` | `tcp://docker-proxy:2375` | accès à Docker (le relais filtrant de la stack) |
+| `ENGINEX_GATE_BIND` | `0.0.0.0:2375` | relais Docker (`enginex dockergate`) : adresse d'écoute |
+| `ENGINEX_GATE_SOCKET` | `/var/run/docker.sock` | relais Docker : socket de l'hôte |
+| `ENGINEX_GATE_APP` | `enginex` | relais Docker : nom du conteneur d'EngineX (pour trouver `/data` sur l'hôte) |
 | `ENGINEX_DEVBOX_IMAGE` | `ghcr.io/r0m1k3/enginex-devbox:latest` | image des sandboxes |
 | `ENGINEX_SANDBOX_NETWORK` | `enginex-sandbox` | réseau Docker des sandboxes |
 | `ENGINEX_SANDBOX_API_URL` | `http://enginex:8090/v1` | adresse d'EngineX vue depuis une sandbox |
-| `ENGINEX_SANDBOX_MEMORY` | `8g` | mémoire maximale d'une sandbox |
+| `ENGINEX_SANDBOX_MEMORY` | `8g` | mémoire maximale d'une sandbox (sans swap en plus) |
+| `ENGINEX_SANDBOX_CPUS` | cœurs − 2 | cœurs d'une sandbox (`0` : sans limite) |
+| `ENGINEX_SANDBOX_HOST_GATEWAY` | absent | `1` : `host.docker.internal` joignable depuis les sandboxes |
+| `ENGINEX_MAXWELL_LLAMA_BIN` | `/opt/llama-maxwell/llama-server` | llama-server des modèles `maxwell-moe` |
+| `ENGINEX_RECORD_DIR` | absent | enregistre les échanges avec Codex (test de contrat) |
 | `ENGINEX_HOST_DATA` | absent | chemin de `/data` sur l'hôte, si la détection échoue |
 | `ENGINEX_CODEX_BIN` | `codex` | binaire Codex du mode `local` |
 | `ENGINEX_SEARXNG_URL` | `http://searxng:8080` | SearXNG de la stack (outil `web_search`) |

@@ -156,7 +156,11 @@ mod tests {
         assert!(parse_list("10.0.0.0/33").is_err() && parse_list("proxy").is_err());
         assert!(parse_list(" ").unwrap().is_empty());
         assert!(Cidr::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
-        assert!(!Cidr::parse("0.0.0.0/0").unwrap().contains("2001:db8::1".parse().unwrap()));
+        assert!(
+            !Cidr::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
     }
 
     #[test]
@@ -185,7 +189,10 @@ mod tests {
             limiter_key("2001:db8:1:3::1".into())
         );
         let peer: SocketAddr = "[::ffff:10.0.0.5]:1".parse().unwrap();
-        assert_eq!(limiter_key(client_ip(&peer, Some("203.0.113.7"), &private)), "203.0.113.7");
+        assert_eq!(
+            limiter_key(client_ip(&peer, Some("203.0.113.7"), &private)),
+            "203.0.113.7"
+        );
         let peer: SocketAddr = "10.0.0.5:1".parse().unwrap();
         assert_eq!(limiter_key(client_ip(&peer, None, &private)), "10.0.0.5");
     }

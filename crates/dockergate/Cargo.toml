@@ -1,0 +1,22 @@
+[package]
+name = "enginex-dockergate"
+description = "Relais filtrant devant le socket Docker : EngineX ne crée que des sandboxes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+serde_json = "1"
+percent-encoding = "2"
+tracing = "0.1"
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }

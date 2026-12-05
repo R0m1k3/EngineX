@@ -1,4 +1,5 @@
-//! `enginex serve` (par défaut) ou `enginex reset-password`.
+//! `enginex serve` (par défaut), `enginex reset-password` ou `enginex dockergate`
+//! (relais filtrant devant le socket Docker, service à part de la stack).
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -16,7 +17,8 @@ async fn main() -> anyhow::Result<()> {
     match cmd.as_str() {
         "serve" => serve().await,
         "reset-password" => reset_password().await,
-        other => anyhow::bail!("commande inconnue : {other} (serve | reset-password)"),
+        "dockergate" => enginex_dockergate::serve(enginex_dockergate::Config::from_env()?).await,
+        other => anyhow::bail!("commande inconnue : {other} (serve | reset-password | dockergate)"),
     }
 }
 

@@ -476,7 +476,11 @@ async fn global_memory_needs_consent() {
 
     // Refus : l'appel suivant le dit, et rien n'est écrit.
     let r = e
-        .send("POST", &format!("/api/sessions/{sid}/requests/{rid}"), json!({"decision": "decline"}))
+        .send(
+            "POST",
+            &format!("/api/sessions/{sid}/requests/{rid}"),
+            json!({"decision": "decline"}),
+        )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let (t, err) = add("préférence un").await;
@@ -512,6 +516,12 @@ async fn global_memory_needs_consent() {
     let (t, err) = add("préférence quatre").await;
     assert!(!err, "{t}");
     // Le projet et le topic de la session ne demandent rien.
-    let (t, err) = tool(&e, &key, "mem_add", json!({"level": "project", "text": "fait du projet"})).await;
+    let (t, err) = tool(
+        &e,
+        &key,
+        "mem_add",
+        json!({"level": "project", "text": "fait du projet"}),
+    )
+    .await;
     assert!(!err, "{t}");
 }

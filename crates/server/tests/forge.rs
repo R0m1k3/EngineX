@@ -165,7 +165,10 @@ async fn gitea_pull_requests_and_missing_token() {
         .await;
     assert_eq!(c.body["error"], "no_token", "{}", c.text);
     assert!(c.text.contains("en clair"), "{}", c.text);
-    assert!(!format!("{:?}", seen.0.lock().unwrap()).contains("tea_jeton"), "jeton parti en clair");
+    assert!(
+        !format!("{:?}", seen.0.lock().unwrap()).contains("tea_jeton"),
+        "jeton parti en clair"
+    );
     put_secret(&e, "GITEA_INSECURE", "1").await;
     let d = e.get("/api/git/repos/1/pulls/7").await;
     assert!(d.body["diff"].as_str().unwrap().contains("+deux"), "{}", d.text);
