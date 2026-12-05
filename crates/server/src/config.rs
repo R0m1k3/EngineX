@@ -80,6 +80,9 @@ pub struct SandboxConfig {
     pub host_gateway: bool,
     /// Mémoire d'une sandbox (octets).
     pub memory: i64,
+    /// Cœurs d'une sandbox (`ENGINEX_SANDBOX_CPUS`, `0` : pas de limite).
+    /// Défaut : les cœurs de la machine moins 2, gardés pour llama-server.
+    pub cpus: f64,
     /// Variables ajoutées à chaque sandbox (tests ; vide en production).
     pub extra_env: Vec<(String, String)>,
     /// `ENGINEX_RECORD_DIR` : enregistre les échanges du pont (contrat).
@@ -98,6 +101,7 @@ impl Default for SandboxConfig {
             api_url: "http://enginex:8090/v1".into(),
             host_gateway: false,
             memory: 8 << 30,
+            cpus: default_sandbox_cpus(),
             extra_env: Vec::new(),
             record_dir: None,
         }
@@ -300,9 +304,24 @@ fn sandbox_from_env() -> anyhow::Result<SandboxConfig> {
         api_url: var("ENGINEX_SANDBOX_API_URL").unwrap_or(d.api_url),
         host_gateway: matches!(var("ENGINEX_SANDBOX_HOST_GATEWAY").as_deref(), Some("1" | "true")),
         memory,
+        cpus: match var("ENGINEX_SANDBOX_CPUS") {
+            Some(v) => v
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|c| c.is_finite() && *c >= 0.0)
+                .ok_or_else(|| anyhow::anyhow!("ENGINEX_SANDBOX_CPUS invalide ({v}) : nombre de cœurs, 0 = sans limite"))?,
+            None => d.cpus,
+        },
         extra_env: Vec::new(),
         record_dir: var("ENGINEX_RECORD_DIR").map(PathBuf::from),
     })
+}
+
+/// Cœurs de la machine moins 2 (au moins 1).
+fn default_sandbox_cpus() -> f64 {
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    n.saturating_sub(2).max(1) as f64
 }
 
 /// `8g`, `512m`, `1073741824`.

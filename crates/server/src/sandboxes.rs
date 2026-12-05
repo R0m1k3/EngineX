@@ -122,6 +122,7 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
                             network: cfg.network.clone(),
                             host_gateway: cfg.host_gateway,
                             memory: cfg.memory,
+                            cpus: cfg.cpus,
                             data_dir,
                             host_data,
                         },

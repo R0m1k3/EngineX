@@ -111,6 +111,10 @@ fn parent_fd(root: &OwnedFd, rel: &str) -> std::io::Result<(OwnedFd, CString)> {
 }
 
 fn io_err(e: std::io::Error) -> ApiError {
+    // Refus d'EngineX lui-même (`too_much`) : la raison va à l'utilisateur.
+    if e.kind() == std::io::ErrorKind::InvalidInput && e.get_ref().is_some() {
+        return ApiError::Invalid(e.to_string());
+    }
     match e.raw_os_error() {
         Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::EXDEV) | Some(libc::ENOTDIR) => ApiError::NotFound,
         Some(libc::EEXIST) => ApiError::NameTaken,
@@ -536,8 +540,25 @@ pub(crate) fn clean_paths(raw: &[String]) -> Result<Vec<String>, ApiError> {
     Ok(v)
 }
 
+/// Niveaux de dossiers parcourus au plus par la suppression et le zip : chaque
+/// niveau garde un descripteur ouvert et un cadre de pile, et le modèle écrit
+/// ce qu'il veut dans sa sandbox (une arborescence sans fond ferait tomber le
+/// serveur).
+const MAX_DEPTH: usize = 256;
+/// Octets lus au plus pour une archive (elle est écrite dans `<data>/tmp`).
+const ZIP_MAX_BYTES: u64 = 16 << 30;
+
+fn too_much(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_string())
+}
+
 /// Supprime `name` sous `dirfd`, dossiers compris, sans suivre de lien.
-fn remove_at(dirfd: &OwnedFd, name: &CString) -> std::io::Result<()> {
+fn remove_at(dirfd: &OwnedFd, name: &CString, depth: usize) -> std::io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(too_much(
+            "arborescence trop profonde (plus de 256 niveaux) : supprimez-la depuis la session (rm -rf)",
+        ));
+    }
     // SAFETY: structure C simple, remplie par fstatat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: descripteur valide, nom C valide.
@@ -559,7 +580,7 @@ fn remove_at(dirfd: &OwnedFd, name: &CString) -> std::io::Result<()> {
         // SAFETY: fd vient d'être ouvert.
         let sub = unsafe { OwnedFd::from_raw_fd(fd) };
         for child in names_in(&sub)? {
-            remove_at(&sub, &child)?;
+            remove_at(&sub, &child, depth + 1)?;
         }
         // SAFETY: descripteur valide, nom C valide.
         if unsafe { libc::unlinkat(dirfd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
@@ -625,7 +646,7 @@ pub(crate) async fn delete_beneath(dir: std::path::PathBuf, paths: Vec<String>) 
         let mut n = 0;
         for p in &paths {
             let Ok((pfd, name)) = parent_fd(&root, p) else { continue };
-            match remove_at(&pfd, &name) {
+            match remove_at(&pfd, &name, 0) {
                 Ok(()) => n += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(io_err(e)),
@@ -645,7 +666,12 @@ fn zip_add(
     arc: &str,
     opts: zip::write::SimpleFileOptions,
     skip_git: bool,
+    depth: usize,
+    budget: &mut u64,
 ) -> std::io::Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(too_much("arborescence trop profonde pour une archive (plus de 256 niveaux)"));
+    }
     if skip_git && name.as_bytes() == b".git" {
         return Ok(());
     }
@@ -675,11 +701,17 @@ fn zip_add(
             .map_err(std::io::Error::other)?;
         for child in names_in(&owned)? {
             let cn = child.to_string_lossy().into_owned();
-            zip_add(z, &owned, &child, &format!("{arc}/{cn}"), opts, skip_git)?;
+            zip_add(z, &owned, &child, &format!("{arc}/{cn}"), opts, skip_git, depth + 1, budget)?;
         }
     } else if m.is_file() {
         z.start_file(arc, opts).map_err(std::io::Error::other)?;
-        std::io::copy(&mut &f, z)?;
+        use std::io::Read;
+        // Un octet de plus que le reste permis : le dépassement se voit.
+        let n = std::io::copy(&mut (&f).take(*budget + 1), z)?;
+        if n > *budget {
+            return Err(too_much("archive trop grosse (plus de 16 Gio à lire) : choisissez moins de fichiers"));
+        }
+        *budget -= n;
     }
     Ok(())
 }
@@ -703,18 +735,19 @@ pub(crate) async fn zip_beneath(
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .large_file(true);
+        let mut budget = ZIP_MAX_BYTES;
         if paths.is_empty() {
             // La racine est ouverte en O_PATH : la relire pour lister.
             let top = open_beneath(&root, "", libc::O_RDONLY | libc::O_DIRECTORY).map_err(io_err)?;
             for child in names_in(&top).map_err(io_err)? {
                 let arc = child.to_string_lossy().into_owned();
-                zip_add(&mut z, &top, &child, &arc, opts, skip_git).map_err(io_err)?;
+                zip_add(&mut z, &top, &child, &arc, opts, skip_git, 0, &mut budget).map_err(io_err)?;
             }
         }
         for p in &paths {
             let (pfd, name) = parent_fd(&root, p).map_err(io_err)?;
             let arc = split(p).1.to_string();
-            zip_add(&mut z, &pfd, &name, &arc, opts, skip_git).map_err(io_err)?;
+            zip_add(&mut z, &pfd, &name, &arc, opts, skip_git, 0, &mut budget).map_err(io_err)?;
         }
         z.finish().map_err(|e| ApiError::Internal(e.into()))?;
         Ok(tmp)
@@ -866,4 +899,32 @@ pub async fn usage_value(state: &AppState) -> Result<Value, ApiError> {
 
 pub async fn usage(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     Ok(Json(usage_value(&state).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested(root: &std::path::Path, top: &str, levels: usize) {
+        let mut p = root.join(top);
+        for _ in 0..levels {
+            p.push("d");
+        }
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("f.txt"), "x").unwrap();
+    }
+
+    #[tokio::test]
+    async fn bottomless_trees_are_refused_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        nested(dir.path(), "ok", 40);
+        nested(dir.path(), "fond", MAX_DEPTH + 40);
+        let root = dir.path().to_path_buf();
+        assert_eq!(delete_beneath(root.clone(), vec!["ok".into()]).await.unwrap(), 1);
+        assert!(!dir.path().join("ok").exists());
+        match delete_beneath(root, vec!["fond".into()]).await {
+            Err(ApiError::Invalid(m)) => assert!(m.contains("trop profonde"), "{m}"),
+            other => panic!("refus attendu, reçu {:?}", other.map_err(|e| e.to_string())),
+        }
+    }
 }

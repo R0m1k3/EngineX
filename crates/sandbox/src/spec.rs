@@ -27,6 +27,9 @@ pub struct DockerOpts {
     pub network: String,
     pub host_gateway: bool,
     pub memory: i64,
+    /// Cœurs laissés à une sandbox (`0` : pas de limite). Un build parallèle
+    /// ne doit pas prendre le processeur dont llama-server a besoin.
+    pub cpus: f64,
     /// Dossier de données vu par EngineX (`/data`).
     pub data_dir: PathBuf,
     /// Le même dossier vu par l'hôte Docker.
@@ -87,6 +90,10 @@ pub fn container_spec(spec: &Spec, opts: &DockerOpts) -> anyhow::Result<Containe
             privileged: Some(false),
             pids_limit: Some(4096),
             memory: Some(opts.memory),
+            // Pas de swap en plus de la mémoire : la limite est la limite.
+            memory_swap: Some(opts.memory),
+            nano_cpus: nano_cpus(opts.cpus),
+            ulimits: Some(nofile()),
             auto_remove: Some(false),
             init: Some(true),
             extra_hosts: opts
@@ -96,6 +103,19 @@ pub fn container_spec(spec: &Spec, opts: &DockerOpts) -> anyhow::Result<Containe
         }),
         ..Default::default()
     })
+}
+
+fn nano_cpus(cpus: f64) -> Option<i64> {
+    (cpus > 0.0).then(|| (cpus * 1e9) as i64)
+}
+
+/// Fichiers ouverts par conteneur, bornés (le défaut de Docker dépend de l'hôte).
+fn nofile() -> Vec<bollard::models::ResourcesUlimits> {
+    vec![bollard::models::ResourcesUlimits {
+        name: Some("nofile".into()),
+        soft: Some(65_536),
+        hard: Some(65_536),
+    }]
 }
 
 /// Nom d'un conteneur d'aide : `enginex-helper-<8 car. de la session>-<suffixe>`.
@@ -148,6 +168,9 @@ pub fn helper_spec(spec: &HelperSpec, opts: &DockerOpts) -> anyhow::Result<Conta
             privileged: Some(false),
             pids_limit: Some(512),
             memory: Some(opts.memory),
+            memory_swap: Some(opts.memory),
+            nano_cpus: nano_cpus(opts.cpus),
+            ulimits: Some(nofile()),
             auto_remove: Some(false),
             init: Some(true),
             ..Default::default()

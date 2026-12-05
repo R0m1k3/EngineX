@@ -23,11 +23,20 @@
     ],
     "Init": true,
     "Memory": 8589934592,
+    "MemorySwap": 8589934592,
+    "NanoCpus": 6000000000,
     "NetworkMode": "enginex-sandbox",
     "PidsLimit": 4096,
     "Privileged": false,
     "SecurityOpt": [
       "no-new-privileges:true"
+    ],
+    "Ulimits": [
+      {
+        "Hard": 65536,
+        "Name": "nofile",
+        "Soft": 65536
+      }
     ]
   },
   "Image": "ghcr.io/r0m1k3/enginex-devbox:latest",

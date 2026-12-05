@@ -30,6 +30,7 @@ fn spec() -> (Spec, DockerOpts) {
         network: "enginex-sandbox".into(),
         host_gateway: false,
         memory: 8 << 30,
+        cpus: 6.0,
         data_dir: data,
         host_data: "/mnt/user/appdata/enginex".into(),
     };
