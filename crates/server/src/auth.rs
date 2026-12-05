@@ -25,6 +25,12 @@ use crate::{
 };
 
 pub const COOKIE: &str = "enginex_session";
+/// Nom du cookie de session en HTTPS (voir `set_cookie`).
+pub const COOKIE_HTTPS: &str = "__Host-enginex_session";
+/// Valeurs du cookie essayées au plus (en HTTP une app de l'aperçu peut en
+/// poser de fausses ; au-delà la requête est refusée plutôt que de laisser
+/// faire autant de lectures de la base).
+const COOKIE_TRIES: usize = 32;
 pub const SESSION_SECS: i64 = 30 * 24 * 3600;
 pub const MIN_PASSWORD: usize = 12;
 const CODE_ALPHABET: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -92,9 +98,10 @@ pub async fn ensure_setup_code(state: &AppState) -> Result<bool, ApiError> {
 
 /// IP utilisée par le limiteur.
 pub(crate) fn ip_of(state: &AppState, peer: &SocketAddr, headers: &HeaderMap) -> String {
-    let raw = if state.config().trust_proxy {
+    let cfg = state.config();
+    let raw = if cfg.proxy_trusted(peer.ip().to_canonical()) {
         let xff = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok());
-        client_ip(peer, xff)
+        client_ip(peer, xff, &|ip| cfg.proxy_trusted(ip.to_canonical()))
     } else {
         peer.ip().to_string()
     };
@@ -170,11 +177,16 @@ fn secure(state: &AppState, headers: &HeaderMap) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("https"))
 }
 
+/// En HTTPS le cookie porte le préfixe `__Host-` : le navigateur refuse alors
+/// qu'un autre hôte du domaine (`Domain=`) ou un chemin plus long le pose, et
+/// du JavaScript ne peut pas remplacer un cookie `HttpOnly`. Une app de
+/// l'aperçu ne peut donc plus glisser un faux cookie devant le vrai.
 fn set_cookie(value: &str, max_age: i64, secure: bool) -> HeaderValue {
-    let s = format!(
-        "{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{}",
-        if secure { "; Secure" } else { "" }
-    );
+    let s = if secure {
+        format!("{COOKIE_HTTPS}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict; Secure")
+    } else {
+        format!("{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict")
+    };
     HeaderValue::from_str(&s).expect("cookie ASCII")
 }
 
@@ -220,24 +232,26 @@ async fn new_session(state: &AppState, headers: &HeaderMap) -> Result<HeaderValu
 /// Plusieurs peuvent arriver : une page servie par l'aperçu (autre port, même
 /// hôte : les cookies ignorent le port) peut poser un `enginex_session` bidon
 /// sur un chemin plus long, que le navigateur envoie en premier. Ne garder
-/// que le premier verrouillerait l'UI ; on essaie donc chacun (4 au plus).
-fn cookie_tokens(headers: &HeaderMap) -> Vec<String> {
+/// que le premier verrouillerait l'UI ; on essaie donc chacun. En HTTPS seul
+/// le cookie `__Host-` compte (voir `set_cookie`).
+fn cookie_tokens(headers: &HeaderMap, secure: bool) -> Vec<String> {
+    let name = if secure { COOKIE_HTTPS } else { COOKIE };
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .filter(|(k, v)| *k == COOKIE && !v.is_empty())
+        .filter(|(k, v)| *k == name && !v.is_empty())
         .map(|(_, v)| v.to_string())
-        .take(4)
+        .take(COOKIE_TRIES)
         .collect()
 }
 
 /// Session valide : prolonge sa durée et renvoie l'empreinte du jeton.
 async fn touch_session(state: &AppState, headers: &HeaderMap) -> Result<Option<Vec<u8>>, ApiError> {
     let now = now_secs();
-    for token in cookie_tokens(headers) {
+    for token in cookie_tokens(headers, secure(state, headers)) {
         let hash = sha256(token.as_bytes());
         let done =
             sqlx::query("UPDATE sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ? AND expires_at > ?")
@@ -273,6 +287,27 @@ fn origin_host(origin: &str) -> Option<&str> {
 }
 
 /// Refuse les requêtes d'écriture venues d'une autre origine.
+/// Tout en haut du routeur : les `X-Forwarded-*` d'un pair qui n'est pas le
+/// reverse proxy sont retirés (plus rien en aval ne les lit par erreur), et
+/// une réponse servie en HTTPS porte `Strict-Transport-Security`.
+pub async fn forwarded_guard(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let peer = crate::v1::peer_of(req.extensions()).ip().to_canonical();
+    if !state.config().proxy_trusted(peer) {
+        for h in ["x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded"] {
+            req.headers_mut().remove(h);
+        }
+    }
+    let https = secure(&state, req.headers());
+    let mut res = next.run(req).await;
+    if https {
+        res.headers_mut().insert(
+            header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=15552000"),
+        );
+    }
+    res
+}
+
 pub async fn same_origin(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if req.method() == Method::GET || req.method() == Method::HEAD {
         return next.run(req).await;
@@ -459,7 +494,7 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("a=1; enginex_session=tok; b=2"),
         );
-        assert_eq!(cookie_tokens(&h), vec!["tok".to_string()]);
+        assert_eq!(cookie_tokens(&h, false), vec!["tok".to_string()]);
     }
 
     #[test]
@@ -470,6 +505,29 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("enginex_session=x; theme=1; enginex_session=tok"),
         );
-        assert_eq!(cookie_tokens(&h), vec!["x".to_string(), "tok".to_string()]);
+        assert_eq!(cookie_tokens(&h, false), vec!["x".to_string(), "tok".to_string()]);
+    }
+
+    #[test]
+    fn many_bogus_cookies_do_not_hide_the_real_one() {
+        let mut v = "enginex_session=x; ".repeat(20);
+        v.push_str("enginex_session=tok");
+        let mut h = HeaderMap::new();
+        h.insert(header::COOKIE, HeaderValue::from_str(&v).unwrap());
+        assert_eq!(cookie_tokens(&h, false).last().map(String::as_str), Some("tok"));
+    }
+
+    #[test]
+    fn https_only_reads_the_host_cookie() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("enginex_session=faux; __Host-enginex_session=tok"),
+        );
+        assert_eq!(cookie_tokens(&h, true), vec!["tok".to_string()]);
+        let c = set_cookie("v", 60, true);
+        let c = c.to_str().unwrap();
+        assert!(c.starts_with("__Host-enginex_session=v; Path=/;") && c.ends_with("; Secure"));
+        assert!(!c.contains("Domain"));
     }
 }

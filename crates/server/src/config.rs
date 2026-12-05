@@ -145,7 +145,13 @@ pub struct Config {
     /// que llama.cpp officiel ne charge pas : pris d'office pour ces modèles.
     pub maxwell_bin: PathBuf,
     pub nvidia_smi: PathBuf,
+    /// En-têtes `X-Forwarded-*` lus (`ENGINEX_TRUSTED_PROXIES`, ou l'ancien
+    /// `ENGINEX_TRUST_PROXY`).
     pub trust_proxy: bool,
+    /// Adresses du reverse proxy (`ENGINEX_TRUSTED_PROXIES`). Vide avec
+    /// `trust_proxy` : toute adresse privée, comme avant (moins sûr : une
+    /// sandbox peut alors forger `X-Forwarded-For`).
+    pub trusted_proxies: Vec<crate::client_ip::Cidr>,
     pub models_dir: PathBuf,
     /// Port local de llama-server (127.0.0.1 seulement).
     pub llama_port: u16,
@@ -191,10 +197,30 @@ impl Default for WebConfig {
 }
 
 impl Config {
+    /// `ip` est-elle un reverse proxy dont on croit les `X-Forwarded-*` ?
+    pub fn proxy_trusted(&self, ip: std::net::IpAddr) -> bool {
+        if !self.trust_proxy {
+            return false;
+        }
+        if self.trusted_proxies.is_empty() {
+            return crate::client_ip::private(ip);
+        }
+        self.trusted_proxies.iter().any(|c| c.contains(ip))
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         let bind = var("ENGINEX_BIND", "0.0.0.0:8090");
         let trust = var("ENGINEX_TRUST_PROXY", "false").to_ascii_lowercase();
+        let trusted_proxies = crate::client_ip::parse_list(&var("ENGINEX_TRUSTED_PROXIES", ""))
+            .map_err(|e| anyhow::anyhow!("ENGINEX_TRUSTED_PROXIES invalide : {e}"))?;
+        let legacy = trust == "1" || trust == "true";
+        if legacy && trusted_proxies.is_empty() {
+            eprintln!(
+                "ENGINEX_TRUST_PROXY=true sans ENGINEX_TRUSTED_PROXIES : toute adresse privée est crue. \
+                 Indiquez l'adresse du reverse proxy dans ENGINEX_TRUSTED_PROXIES."
+            );
+        }
         let port = var("ENGINEX_LLAMA_PORT", "8081");
         Ok(Self {
             bind: bind
@@ -207,7 +233,8 @@ impl Config {
             image_bin: var("ENGINEX_IMAGE_LLAMA_BIN", "/app/llama-server").into(),
             maxwell_bin: var("ENGINEX_MAXWELL_LLAMA_BIN", "/opt/llama-maxwell/llama-server").into(),
             nvidia_smi: var("ENGINEX_NVIDIA_SMI", "nvidia-smi").into(),
-            trust_proxy: trust == "1" || trust == "true",
+            trust_proxy: legacy || !trusted_proxies.is_empty(),
+            trusted_proxies,
             models_dir: var("ENGINEX_MODELS", "/models").into(),
             llama_port: port
                 .parse()

@@ -455,6 +455,7 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         image_bin,
         nvidia_smi: "/nonexistent/nvidia-smi".into(),
         trust_proxy: false,
+        trusted_proxies: Vec::new(),
         models_dir: dir.path().join("models"),
         llama_port: free_port(),
         registry,

@@ -131,8 +131,11 @@ pub(crate) async fn authenticate(
 }
 
 pub(crate) fn peer_of(ext: &axum::http::Extensions) -> SocketAddr {
+    use axum::extract::connect_info::MockConnectInfo;
     ext.get::<ConnectInfo<SocketAddr>>()
         .map(|c| c.0)
+        // Les tests posent l'adresse du pair par `MockConnectInfo`.
+        .or_else(|| ext.get::<MockConnectInfo<SocketAddr>>().map(|c| c.0))
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
 }
 

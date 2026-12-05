@@ -270,7 +270,19 @@ async fn enter(State(state): State<AppState>, Query(q): Query<EnterQuery>) -> Re
         h.insert(header::LOCATION, v);
     }
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(v) = HeaderValue::from_str(&format!("{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax", q.g)) {
+    // Aperçu publié en HTTPS (`ENGINEX_PREVIEW_URL`) : cookie jamais en clair.
+    let secure = state
+        .config()
+        .web
+        .preview_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://"));
+    let cookie = format!(
+        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax{}",
+        q.g,
+        if secure { "; Secure" } else { "" }
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
         h.insert(header::SET_COOKIE, v);
     }
     r
@@ -291,7 +303,7 @@ fn cookie_pairs(h: &HeaderMap) -> impl Iterator<Item = (String, String)> + '_ {
 /// aussi vers ce port, les cookies ignorant le port).
 pub fn app_cookies(h: &HeaderMap) -> Option<String> {
     let kept: Vec<String> = cookie_pairs(h)
-        .filter(|(k, _)| !k.starts_with("enginex_"))
+        .filter(|(k, _)| !enginex_cookie(k))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     (!kept.is_empty()).then(|| kept.join("; "))
@@ -302,7 +314,12 @@ pub fn enginex_set_cookie(v: &HeaderValue) -> bool {
     v.to_str()
         .ok()
         .and_then(|s| s.split('=').next())
-        .is_some_and(|k| k.trim().starts_with("enginex_"))
+        .is_some_and(|k| enginex_cookie(k.trim()))
+}
+
+/// Cookie d'EngineX (`enginex_*`, et le `__Host-enginex_session` du HTTPS).
+fn enginex_cookie(name: &str) -> bool {
+    name.starts_with("enginex_") || name.starts_with("__Host-enginex_")
 }
 
 const HOP: [&str; 6] = [

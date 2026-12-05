@@ -353,7 +353,9 @@ async fn proxied_config(e: &Env) -> Value {
     let req = Request::builder()
         .uri("/api/codex-config")
         .header(header::HOST, "enginex:8090")
-        .header(header::COOKIE, &e.cookie)
+        // Session ouverte en HTTP par l'aide de test : en HTTPS le cookie
+        // s'appelle `__Host-enginex_session`.
+        .header(header::COOKIE, format!("{0}; __Host-{0}", e.cookie))
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-host", "ex.example.org")
         .body(Body::empty())

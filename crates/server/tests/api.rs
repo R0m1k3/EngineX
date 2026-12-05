@@ -21,6 +21,12 @@ struct Env {
 }
 
 async fn env() -> Env {
+    env_proxies("").await
+}
+
+/// `proxies` = `ENGINEX_TRUSTED_PROXIES`.
+async fn env_proxies(proxies: &str) -> Env {
+    let trusted_proxies = enginex_server::client_ip::parse_list(proxies).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-llama-server.sh");
     let config = Config {
@@ -30,7 +36,8 @@ async fn env() -> Env {
         maxwell_bin: "/nonexistent/llama-server-maxwell".into(),
         image_bin: fixture,
         nvidia_smi: "/nonexistent/nvidia-smi".into(),
-        trust_proxy: false,
+        trust_proxy: !trusted_proxies.is_empty(),
+        trusted_proxies,
         models_dir: dir.path().join("models"),
         llama_port: 0,
         registry: "http://127.0.0.1:9".into(),
@@ -426,4 +433,67 @@ async fn reset_then_setup_again() {
     assert_eq!(st.body["setup_required"], true);
     assert!(e.state.setup_code().is_some());
     do_setup(&e, &r).await;
+}
+
+/// Derrière le reverse proxy déclaré : cookie `__Host-` en `Secure`, HSTS,
+/// et l'adresse du client lue dans `X-Forwarded-For`. Les mêmes en-têtes
+/// envoyés par un autre pair (une sandbox) ne valent rien.
+#[tokio::test]
+async fn forwarded_headers_only_from_the_declared_proxy() {
+    let e = env_proxies("192.168.1.5").await;
+    let https = [("x-forwarded-proto", "https"), ("x-forwarded-host", "ex.example.org")];
+    let proxy = router(&e.state, [192, 168, 1, 5]);
+    let code = e.state.setup_code().unwrap();
+    let ok = call(
+        &proxy,
+        "POST",
+        "/api/auth/setup",
+        Some(json!({"code": code, "password": PASSWORD})),
+        None,
+        &https,
+    )
+    .await;
+    assert_eq!(ok.status, StatusCode::OK);
+    let sc = ok.headers.get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+    assert!(sc.starts_with("__Host-enginex_session=") && sc.contains("; Secure"), "{sc}");
+    assert_eq!(ok.headers["strict-transport-security"], "max-age=15552000");
+    let cookie = cookie_of(&ok);
+    let me = call(&proxy, "GET", "/api/auth/state", None, Some(&cookie), &https).await;
+    assert_eq!(me.body["authenticated"], true);
+    // En HTTPS l'ancien nom n'ouvre rien (c'est celui qu'une app de l'aperçu peut poser).
+    let old = cookie.replace("__Host-", "");
+    let no = call(&proxy, "GET", "/api/auth/state", None, Some(&old), &https).await;
+    assert_eq!(no.body["authenticated"], false);
+
+    // Une sandbox (adresse privée, pas le proxy) envoie les mêmes en-têtes :
+    // ignorés, donc pas de HSTS ni de cookie Secure, et ses essais de mot de
+    // passe sont comptés sur sa propre adresse malgré X-Forwarded-For.
+    let sandbox = router(&e.state, [172, 20, 0, 9]);
+    let mut last = StatusCode::OK;
+    for i in 0..8 {
+        let fwd = format!("203.0.113.{i}");
+        let r = call(
+            &sandbox,
+            "POST",
+            "/api/auth/login",
+            Some(json!({"password": "mauvais mot de passe"})),
+            None,
+            &[("x-forwarded-proto", "https"), ("x-forwarded-for", &fwd)],
+        )
+        .await;
+        assert!(r.headers.get("strict-transport-security").is_none());
+        last = r.status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS, "la sandbox doit finir bloquée");
+    // Le vrai utilisateur, derrière le proxy, n'est pas bloqué pour autant.
+    let r = call(
+        &proxy,
+        "POST",
+        "/api/auth/login",
+        Some(json!({"password": PASSWORD})),
+        None,
+        &[("x-forwarded-proto", "https"), ("x-forwarded-for", "203.0.113.200")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
 }

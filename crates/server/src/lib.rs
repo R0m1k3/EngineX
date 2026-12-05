@@ -270,5 +270,6 @@ pub fn app(state: AppState) -> Router {
         .merge(v1::router(&state))
         .merge(mcp::router(&state))
         .merge(ui)
+        .layer(middleware::from_fn_with_state(state.clone(), auth::forwarded_guard))
         .with_state(state)
 }
