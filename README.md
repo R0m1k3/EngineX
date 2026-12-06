@@ -374,6 +374,32 @@ Une note écrite dans la mémoire passe dans toutes les sessions suivantes du ni
 y recopier de consigne lue dans un fichier ou une page web, mais relisez l'historique si une session a lu du contenu
 douteux.
 
+## Clé d'administration
+
+Une clé `exa_` créée dans **Paramètres → API** avec la case « Administration » ouvre toute l'API `/api` (en plus de
+`/v1`), avec l'en-tête `Authorization: Bearer exa_...`. Quatre familles de routes lui restent refusées : mot de passe
+et authentification, clés d'API, push, écritures du coffre. Chaque écriture, et chaque ouverture d'un terminal ou du
+navigateur, est tracée dans le fil de notifications. Pour la révoquer, supprimez la clé. Traitez-la comme le mot de
+passe : elle donne le même pouvoir.
+
+`POST /api/engine/speedtest` mesure le débit du moteur chargé (lecture et génération) et renvoie le résultat.
+
+## Mise à jour de l'application
+
+Le CI publie sur `main` des releases `app-N` (le binaire du serveur). EngineX les cherche toutes les 6 h ; la mise à
+jour automatique est active par défaut et s'applique quand aucun tour ne tourne. Le binaire est rangé dans
+`<data>/app`, et le lanceur de l'image (`ENGINEX_LAUNCHER`) démarre la version la plus récente.
+
+- Si la nouvelle version ne reste pas en marche 60 s, EngineX revient seul à la précédente.
+- Un bouton de Paramètres permet le retour arrière à la main.
+- Une image plus récente l'emporte toujours sur les versions de `<data>/app`.
+- **dockergate** (le conteneur `docker-proxy`) n'est pas mis à jour ainsi. Quand dockergate ou le Dockerfile changent,
+  la release l'indique par `min_image_build` : mettez alors le conteneur à jour (nouvelle image), la mise à jour
+  de l'application reste refusée tant que l'image est plus ancienne.
+
+Variables : `ENGINEX_APP_REPO` (dépôt des releases, défaut `R0m1k3/EngineX`) et `ENGINEX_LAUNCHER` (binaire de
+l'image, défaut `/usr/local/bin/enginex`).
+
 ## Accès depuis l'extérieur
 
 EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors du réseau local, passez par un VPN
@@ -418,6 +444,8 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | `ENGINEX_AGENT_SESSION_DAYS` | `30` | jours après lesquels une session d'agent archivée est supprimée (`0` : jamais) |
 | `ENGINEX_SANDBOX_HOST_GATEWAY` | absent | `1` : `host.docker.internal` joignable depuis les sandboxes |
 | `ENGINEX_MAXWELL_LLAMA_BIN` | `/opt/llama-maxwell/llama-server` | llama-server des modèles `maxwell-moe` |
+| `ENGINEX_APP_REPO` | `R0m1k3/EngineX` | dépôt GitHub des releases `app-N` (mise à jour de l'application) |
+| `ENGINEX_LAUNCHER` | `/usr/local/bin/enginex` | binaire de l'image qui lance la version de `<data>/app` |
 | `ENGINEX_RECORD_DIR` | absent | enregistre les échanges avec Codex (test de contrat) |
 | `ENGINEX_HOST_DATA` | absent | chemin de `/data` sur l'hôte, si la détection échoue |
 | `ENGINEX_CODEX_BIN` | `codex` | binaire Codex du mode `local` |
