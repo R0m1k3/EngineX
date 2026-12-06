@@ -176,6 +176,7 @@ pub fn app(state: AppState) -> Router {
             post(skills::version_restore),
         )
         .route("/api/skills/{name}/enabled", put(skills::put_enabled))
+        .route("/api/skills/{name}/always", put(skills::put_always))
         .route("/api/sessions", get(sessions::list).post(sessions::create))
         .route(
             "/api/sessions/{id}",

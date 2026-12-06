@@ -361,10 +361,23 @@ fn assemble(mut parts: Vec<Part>) -> String {
     out
 }
 
+/// Bloc de mémoire suivi des compétences toujours actives, avec l'empreinte du
+/// tout. Sans compétence incluse : exactement `block`.
+pub async fn session_block(state: &AppState, p: &str, t: &str) -> (String, String) {
+    let (b, sha) = block(state, p, t);
+    let a = crate::skills::always_block(state).await;
+    if a.is_empty() {
+        return (b, sha);
+    }
+    let all = if b.is_empty() { a } else { format!("{b}\n\n{a}") };
+    let sha = sha_hex(&all);
+    (all, sha)
+}
+
 /// Instructions complètes du fil (règle de vérification, texte fixe, bloc) et
 /// empreinte du bloc.
-pub fn instructions(state: &AppState, p: &str, t: &str) -> (String, String) {
-    let (b, sha) = block(state, p, t);
+pub async fn instructions(state: &AppState, p: &str, t: &str) -> (String, String) {
+    let (b, sha) = session_block(state, p, t).await;
     let fixed = FIXED_TEXT.replace("<p>", p).replace("<t>", t);
     let mut s = crate::verify::DEVELOPER_INSTRUCTIONS.to_string();
     if state.0.browser.enabled() {
@@ -402,7 +415,8 @@ pub const MEMORY_TOOLS: [&str; 6] = [
 pub const BENCH_OFF_TOOLS: [&str; 5] = ["tasks_list", "tasks_add", "tasks_update", "agent_list", "agent_send"];
 
 /// Instructions d'une session Tester : comme `instructions`, sans la mémoire.
-pub fn bench_instructions(state: &AppState) -> String {
+/// `skills` ajoute le bloc des compétences toujours actives.
+pub async fn bench_instructions(state: &AppState, skills: bool) -> String {
     let mut s = crate::verify::DEVELOPER_INSTRUCTIONS.to_string();
     if state.0.browser.enabled() {
         s.push_str("\n\n");
@@ -410,6 +424,13 @@ pub fn bench_instructions(state: &AppState) -> String {
     }
     s.push_str("\n\n");
     s.push_str(BENCH_TEXT);
+    if skills {
+        let a = crate::skills::always_block(state).await;
+        if !a.is_empty() {
+            s.push_str("\n\n");
+            s.push_str(&a);
+        }
+    }
     s
 }
 

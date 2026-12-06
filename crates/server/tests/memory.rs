@@ -589,6 +589,49 @@ async fn block_is_sent_when_memory_changes() {
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
 
+#[tokio::test]
+async fn always_skills_follow_the_memory_path() {
+    let mut script = first_segment();
+    for n in 2..=3 {
+        script.extend(turn_steps("text", n));
+    }
+    let (e, fake) = env_sessions_cfg(&script, "", |_| {}).await;
+    make_active_preset(&e).await;
+    let skill = "---\nname: regle\ndescription: Une règle\n---\nToujours répondre en français.\n";
+    let r = e.send("PUT", "/api/skills/regle", json!({"content": skill})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let r = e.send("PUT", "/api/skills/regle/always", json!({"always": true})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    let done = |v: &Value| v["turn"]["status"] == "completed";
+
+    turn(&e, &sid, "un").await;
+    ev.until("turn_stored", done).await;
+    let instr = fake.received("thread/start")[0]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(instr.contains("### Compétences toujours actives"), "{instr}");
+    assert!(instr.contains("Toujours répondre en français."));
+    assert!(inputs(&fake, 0).iter().all(|t| !t.contains("<memoire_enginex>")));
+
+    let r = e
+        .send("PUT", "/api/skills/regle/enabled", json!({"enabled": false}))
+        .await;
+    assert_eq!(r.status, 200);
+    turn(&e, &sid, "deux").await;
+    ev.until("turn_stored", done).await;
+    let t = inputs(&fake, 1);
+    assert!(t[0].starts_with("<memoire_enginex>"), "{t:?}");
+    assert!(!t[0].contains("Toujours répondre"), "{t:?}");
+
+    turn(&e, &sid, "trois").await;
+    ev.until("turn_stored", done).await;
+    assert!(inputs(&fake, 2).iter().all(|t| !t.contains("<memoire_enginex>")));
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
 /// Script `resume` : segment 1 (premier lancement), segment 2 (relance).
 fn resume_segments() -> (Vec<Value>, Vec<Value>) {
     let steps = script_with("resume", |_| {});

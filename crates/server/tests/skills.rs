@@ -255,3 +255,46 @@ async fn install_into_disabled_makes_an_empty_skills_dir() {
         .unwrap();
     assert_eq!(std::fs::read_dir(home.join("skills")).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn always_cap_and_api() {
+    let e = env().await;
+    for n in ["aa", "bb", "cc"] {
+        let head = format!("---\nname: {n}\ndescription: d\n---\n");
+        let body = "x".repeat(3 * 1024 - head.len());
+        let r = e
+            .send(
+                "PUT",
+                &format!("/api/skills/{n}"),
+                json!({"content": format!("{head}{body}")}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let r = e
+            .send("PUT", &format!("/api/skills/{n}/always"), json!({"always": true}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    }
+    let l = e.get("/api/skills").await.body;
+    let get = |n: &str, k: &str| l["skills"].as_array().unwrap().iter().find(|s| s["name"] == n).unwrap()[k].clone();
+    assert_eq!(get("aa", "always_included"), true);
+    assert_eq!(get("bb", "always_included"), true);
+    assert_eq!(get("cc", "always_included"), false);
+    assert_eq!(get("cc", "always"), true);
+    assert_eq!(get("memory", "always"), false);
+    assert_eq!(l["always_bytes"], 6144);
+    assert_eq!(l["always_max"], 8192);
+    let r = e
+        .send("PUT", "/api/skills/absente/always", json!({"always": true}))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // Retrait.
+    e.send("PUT", "/api/skills/aa/always", json!({"always": false})).await;
+    let l = e.get("/api/skills").await.body;
+    assert_eq!(l["always_bytes"], 6144);
+    assert!(
+        enginex_server::skills::always_block(&e.state)
+            .await
+            .starts_with("### Compétences toujours actives\nApplique-les à chaque tâche.\n\n#### bb\n")
+    );
+}

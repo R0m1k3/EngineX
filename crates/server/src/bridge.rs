@@ -777,7 +777,7 @@ impl Hub {
             && !crate::bench::is_bench_session(&state, &self.id).await
             && let Ok(t) = workspace::topic(&state, r.topic_id).await
         {
-            let (bloc, sha) = crate::memory::block(&state, &t.project_slug, &t.slug);
+            let (bloc, sha) = crate::memory::session_block(&state, &t.project_slug, &t.slug).await;
             if r.memory_seen.as_deref() != Some(sha.as_str()) {
                 refresh = Some((bloc, sha));
             }
@@ -1280,9 +1280,9 @@ impl Hub {
         }
         let policy = types::approval_policy(&session.approval);
         let (instructions, memory_sha) = if crate::bench::is_bench_session(state, &self.id).await {
-            (crate::memory::bench_instructions(state), String::new())
+            (crate::memory::bench_instructions(state, false).await, String::new())
         } else {
-            crate::memory::instructions(state, &topic.project_slug, &topic.slug)
+            crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
         };
         let mut lost_context = false;
         let thread_id = match &session.thread_id {

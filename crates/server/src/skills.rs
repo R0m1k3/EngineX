@@ -34,6 +34,9 @@ pub const SHIPPED: &[(&str, &str)] = &[
 ];
 
 const DISABLED_KEY: &str = "skills.disabled";
+pub const ALWAYS_KEY: &str = "skills.always";
+/// Plafond cumulé des `SKILL.md` des compétences toujours actives.
+pub const ALWAYS_MAX: usize = 8 * 1024;
 pub(crate) const MAX_SKILL: usize = 64 * 1024;
 
 pub fn dir(state: &AppState) -> PathBuf {
@@ -97,6 +100,89 @@ async fn disabled(state: &AppState) -> Vec<String> {
         .flatten()
         .and_then(|v| serde_json::from_str(&v).ok())
         .unwrap_or_default()
+}
+
+/// Noms des compétences toujours actives, dans l'ordre de la liste.
+pub async fn always(state: &AppState) -> Vec<String> {
+    setting(state, ALWAYS_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default()
+}
+
+async fn store_always(state: &AppState, list: &[String]) -> Result<(), ApiError> {
+    set_setting(state, ALWAYS_KEY, Some(&serde_json::to_string(list)?)).await?;
+    Ok(())
+}
+
+/// Ajoute en fin de liste les noms absents (sans doublon).
+pub async fn set_always(state: &AppState, names: &[String]) -> Result<(), ApiError> {
+    let mut list = always(state).await;
+    for n in names {
+        if !list.contains(n) {
+            list.push(n.clone());
+        }
+    }
+    store_always(state, &list).await
+}
+
+pub async fn unset_always(state: &AppState, name: &str) -> Result<(), ApiError> {
+    let mut list = always(state).await;
+    list.retain(|n| n != name);
+    store_always(state, &list).await
+}
+
+pub struct AlwaysEntry {
+    pub name: String,
+    pub bytes: usize,
+    pub included: bool,
+}
+
+/// Compétences toujours actives, dans l'ordre de la liste : les désactivées,
+/// invalides ou absentes sont sautées ; `included` tant que le cumul des
+/// incluses reste ≤ `ALWAYS_MAX` (une trop grosse est sautée, une suivante plus
+/// petite peut entrer).
+pub async fn always_entries(state: &AppState) -> Vec<AlwaysEntry> {
+    let off = disabled(state).await;
+    let root = dir(state);
+    let mut total = 0;
+    let mut out = Vec::new();
+    for name in always(state).await {
+        if off.contains(&name) {
+            continue;
+        }
+        let Some((content, _)) = read_skill(&root, &name) else {
+            continue;
+        };
+        let bytes = content.len();
+        let included = total + bytes <= ALWAYS_MAX;
+        if included {
+            total += bytes;
+        }
+        out.push(AlwaysEntry { name, bytes, included });
+    }
+    out
+}
+
+/// Bloc joint à la mémoire : `SKILL.md` complets des compétences incluses, ou
+/// `""` s'il n'y en a aucune.
+pub async fn always_block(state: &AppState) -> String {
+    let root = dir(state);
+    let mut out = String::new();
+    for e in always_entries(state).await.into_iter().filter(|e| e.included) {
+        if let Some((content, _)) = read_skill(&root, &e.name) {
+            if out.is_empty() {
+                out.push_str("### Compétences toujours actives\nApplique-les à chaque tâche.\n");
+            }
+            out.push_str(&format!("\n#### {}\n{}", e.name, content));
+            if !content.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 /// Skill valide : dossier réel (pas un lien), `SKILL.md` lisible, frontmatter
@@ -191,11 +277,16 @@ fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let root = dir(&state);
     let off = disabled(&state).await;
+    let list = always(&state).await;
+    let entries = always_entries(&state).await;
+    let always_bytes: usize = entries.iter().filter(|e| e.included).map(|e| e.bytes).sum();
     let skills: Vec<Value> = names(&root)
         .into_iter()
         .map(|n| {
             let skill = read_skill(&root, &n);
             json!({
+                "always": list.contains(&n),
+                "always_included": entries.iter().any(|e| e.name == n && e.included),
                 "name": n,
                 "description": skill.as_ref().map(|s| &s.1),
                 "valid": skill.is_some(),
@@ -204,7 +295,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             })
         })
         .collect();
-    Ok(Json(json!({ "skills": skills })))
+    Ok(Json(
+        json!({ "skills": skills, "always_bytes": always_bytes, "always_max": ALWAYS_MAX }),
+    ))
 }
 
 pub async fn get(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Result<Json<Value>, ApiError> {
@@ -310,6 +403,27 @@ pub async fn put_enabled(
     }
     off.sort();
     set_setting(&state, DISABLED_KEY, Some(&serde_json::to_string(&off)?)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct AlwaysBody {
+    always: bool,
+}
+
+pub async fn put_always(
+    State(state): State<AppState>,
+    UrlPath(name): UrlPath<String>,
+    ApiJson(b): ApiJson<AlwaysBody>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_name(&name) || !dir(&state).join(&name).is_dir() {
+        return Err(ApiError::NotFound);
+    }
+    if b.always {
+        set_always(&state, &[name]).await?;
+    } else {
+        unset_always(&state, &name).await?;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
