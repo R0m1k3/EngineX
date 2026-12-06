@@ -67,6 +67,9 @@ pub enum ApiError {
     NotEmpty,
     #[error("engine_not_ready")]
     EngineNotReady,
+    /// Moteur arrêté ou en chargement pour une action qui l'exige (409).
+    #[error("engine_not_ready")]
+    EngineStopped(String),
     #[error("no_vision")]
     NoVision,
     #[error("turn_in_progress")]
@@ -144,6 +147,7 @@ impl ApiError {
             | Self::VaultLocked
             | Self::NotEmpty
             | Self::NoVision
+            | Self::EngineStopped(_)
             | Self::TurnInProgress
             | Self::NotAudited
             | Self::TooManySandboxes
@@ -218,7 +222,7 @@ impl IntoResponse for ApiError {
             _ => None,
         };
         let mut body = serde_json::json!({ "error": self.to_string() });
-        if let Self::CopyFailed(d) | Self::Invalid(d) | Self::Git(_, d) = &self {
+        if let Self::CopyFailed(d) | Self::Invalid(d) | Self::Git(_, d) | Self::EngineStopped(d) = &self {
             body["detail"] = serde_json::json!(d);
         }
         let mut res = (self.status(), Json(body)).into_response();

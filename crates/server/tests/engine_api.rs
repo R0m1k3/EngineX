@@ -207,3 +207,34 @@ async fn download_pause_cancel_and_tags() {
     let r = common::call(&e.router, "GET", "/api/engine", None, None).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn speedtest_reports_timings() {
+    let e = env().await;
+    let id = common::make_active_preset(&e).await;
+    let r = e.send("POST", "/api/engine/speedtest", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["gen"]["per_second"], 50.0, "{}", r.text);
+    assert_eq!(r.body["prompt"]["per_second"], 500.0, "{}", r.text);
+    assert_eq!(r.body["preset"]["id"], id);
+    assert!(r.body["fit"].is_object(), "{}", r.text);
+    assert!(r.body["log"].is_array(), "{}", r.text);
+    // Bornes refusées.
+    let r = e.send("POST", "/api/engine/speedtest", json!({"gen_tokens": 5})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+}
+
+#[tokio::test]
+async fn speedtest_refused_when_engine_not_ready() {
+    let e = env().await;
+    common::make_active_preset(&e).await;
+    let r = e.send("POST", "/api/engine/stop", json!({})).await;
+    assert_eq!(r.body["started"], true, "{}", r.text);
+    e.until("/api/engine/versions", |v| {
+        v["job"]["kind"] == "stop" && v["job"]["finished"] == true
+    })
+    .await;
+    let r = e.send("POST", "/api/engine/speedtest", json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert_eq!(r.body["error"], "engine_not_ready", "{}", r.text);
+}

@@ -298,7 +298,7 @@ pub(crate) fn not_ready(st: &EngineState) -> Option<String> {
     }
 }
 
-fn chat_url(state: &AppState) -> String {
+pub(crate) fn chat_url(state: &AppState) -> String {
     format!("http://127.0.0.1:{}/v1/chat/completions", state.supervisor().port())
 }
 
@@ -431,7 +431,7 @@ fn cpu_cores(state: &AppState, cpu0: Option<(u32, f64, Instant)>) -> Option<f64>
 }
 
 /// `vitesse=… t/s brouillon=a/n (p %)` tiré des `timings` de llama-server.
-fn speed_of(t: Option<&Value>) -> (String, Option<Value>) {
+pub(crate) fn speed_of(t: Option<&Value>) -> (String, Option<Value>) {
     let Some(t) = t else { return (String::new(), None) };
     let f = |k: &str| t.get(k).and_then(Value::as_f64);
     let tps = f("predicted_per_second").filter(|v| v.is_finite() && *v > 0.0);

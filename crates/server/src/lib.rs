@@ -37,6 +37,7 @@ pub mod sandboxes;
 pub mod sessions;
 pub mod skills;
 pub mod snapshots;
+pub mod speedtest;
 pub mod state;
 pub mod system;
 pub mod terminal;
@@ -117,6 +118,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/engine/stop", post(engine_api::stop))
         .route("/api/engine/force", post(engine_api::force))
         .route("/api/engine/auto-update", put(autoupdate::set_auto))
+        .route("/api/engine/speedtest", post(speedtest::run))
         .route("/api/engine/logs", get(engine_api::logs))
         .route("/api/engine/versions", get(engine_api::versions))
         .route("/api/engine/versions/check", post(engine_api::check))
