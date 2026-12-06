@@ -302,7 +302,8 @@ async fn by_admin_key(state: &AppState, mut req: Request, next: Next) -> Respons
                 return ApiError::ForbiddenForKey.into_response();
             }
             let admin = crate::admin_key::AdminKey { id, name };
-            crate::admin_key::trace(state, &admin, req.method(), &path);
+            let upgrade = crate::admin_key::is_websocket(req.headers());
+            crate::admin_key::trace(state, &admin, req.method(), &path, upgrade);
             req.extensions_mut().insert(admin);
             next.run(req).await
         }

@@ -54,8 +54,10 @@ pub fn denied(method: &Method, matched_path: &str) -> bool {
 
 /// Note au fil pour une écriture faite par la clé (au plus une par minute et
 /// par clé, méthode et route).
-pub fn trace(state: &AppState, key: &AdminKey, method: &Method, matched_path: &str) {
-    if method == Method::GET || method == Method::HEAD {
+/// Une ouverture de WebSocket (terminal, navigateur en direct) est tracée
+/// comme une écriture, bien que ce soit un GET.
+pub fn trace(state: &AppState, key: &AdminKey, method: &Method, matched_path: &str, upgrade: bool) {
+    if (method == Method::GET || method == Method::HEAD) && !upgrade {
         return;
     }
     let at = Instant::now();
@@ -76,4 +78,12 @@ pub fn trace(state: &AppState, key: &AdminKey, method: &Method, matched_path: &s
             format!("Clé « {} » : {method} {matched_path}", key.name),
         ),
     );
+}
+
+/// La requête demande une montée en WebSocket.
+pub fn is_websocket(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }

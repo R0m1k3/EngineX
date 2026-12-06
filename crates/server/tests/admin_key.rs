@@ -130,3 +130,28 @@ async fn revoked_admin_key_refused() {
     let (st, _) = with_key(&e, &key, "GET", "/api/system", None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn admin_websocket_upgrade_is_traced() {
+    let e = env().await;
+    let key = new_admin_key(&e, "agent").await;
+    let path = "/api/sessions/abc/terminal";
+    // Lecture simple : pas de trace.
+    with_key(&e, &key, "GET", path, None).await;
+    assert!(admin_notes(&e).await.is_empty());
+    let req = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::HOST, "enginex:8090")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Body::empty())
+        .unwrap();
+    e.router.clone().oneshot(req).await.unwrap();
+    let notes = admin_notes(&e).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("GET /api/sessions/{id}/terminal"), "{notes:?}");
+}
