@@ -47,6 +47,20 @@ pub async fn is_bench_session(state: &AppState, session_id: &str) -> bool {
         != 0
 }
 
+/// Les compétences sont-elles données à cette session ? Toujours hors Tester ;
+/// dans le Tester, selon la case de la série.
+pub async fn skills_on(state: &AppState, session_id: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT r.skills FROM bench_runs r JOIN bench_cases c ON c.run_id = r.id WHERE c.session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(state.db())
+    .await
+    .ok()
+    .flatten()
+    .is_none_or(|v| v != 0)
+}
+
 // ---- Routes ----
 
 pub async fn list_cases() -> Json<Value> {
@@ -65,6 +79,8 @@ pub async fn list_cases() -> Json<Value> {
 #[derive(Deserialize)]
 pub struct StartBody {
     cases: Option<Vec<String>>,
+    #[serde(default)]
+    skills: bool,
 }
 
 pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>) -> Result<Json<Value>, ApiError> {
@@ -96,10 +112,11 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
         )));
     }
     let run_id: i64 = sqlx::query_scalar(
-        "INSERT INTO bench_runs (preset_id, status, started_at) VALUES (?, 'running', ?) RETURNING id",
+        "INSERT INTO bench_runs (preset_id, status, started_at, skills) VALUES (?, 'running', ?, ?) RETURNING id",
     )
     .bind(preset)
     .bind(now())
+    .bind(b.skills)
     .fetch_one(state.db())
     .await?;
     let mut ids = Vec::new();
@@ -154,25 +171,25 @@ pub fn summarize(cs: &[Value]) -> Value {
 }
 
 pub async fn list_runs(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<(i64, i64, String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, preset_id, status, started_at, finished_at FROM bench_runs ORDER BY id DESC LIMIT 100",
+    let rows: Vec<(i64, i64, String, i64, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT id, preset_id, status, started_at, finished_at, skills != 0 FROM bench_runs ORDER BY id DESC LIMIT 100",
     )
     .fetch_all(state.db())
     .await?;
     let mut out = Vec::new();
-    for (id, preset, status, started, finished) in rows {
+    for (id, preset, status, started, finished, skills) in rows {
         let cs = case_rows(&state, id).await?;
         out.push(json!({
             "id": id, "preset_id": preset, "preset": preset_name(&state, preset).await, "status": status,
-            "started_at": started, "finished_at": finished, "summary": summarize(&cs),
+            "started_at": started, "finished_at": finished, "skills": skills, "summary": summarize(&cs),
         }));
     }
     Ok(Json(json!(out)))
 }
 
 pub async fn get_run(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {
-    let (preset, status, started, finished): (i64, String, i64, Option<i64>) =
-        sqlx::query_as("SELECT preset_id, status, started_at, finished_at FROM bench_runs WHERE id = ?")
+    let (preset, status, started, finished, skills): (i64, String, i64, Option<i64>, bool) =
+        sqlx::query_as("SELECT preset_id, status, started_at, finished_at, skills != 0 FROM bench_runs WHERE id = ?")
             .bind(id)
             .fetch_optional(state.db())
             .await?
@@ -180,7 +197,7 @@ pub async fn get_run(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -
     let cs = case_rows(&state, id).await?;
     Ok(Json(json!({
         "id": id, "preset_id": preset, "preset": preset_name(&state, preset).await, "status": status,
-        "started_at": started, "finished_at": finished, "summary": summarize(&cs), "cases": cs,
+        "started_at": started, "finished_at": finished, "skills": skills, "summary": summarize(&cs), "cases": cs,
     })))
 }
 
@@ -351,13 +368,13 @@ pub async fn delete_run(State(state): State<AppState>, UrlPath(id): UrlPath<i64>
     Ok(Json(json!({"ok": true})))
 }
 
-/// Par preset : résumé de tous ses tests audités, et résultat moyen par test.
+/// Par preset et par réglage des compétences : résumé de tous ses tests audités, et résultat moyen par test.
 pub async fn compare(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let runs: Vec<(i64, i64)> = sqlx::query_as("SELECT id, preset_id FROM bench_runs ORDER BY id")
+    let runs: Vec<(i64, i64, bool)> = sqlx::query_as("SELECT id, preset_id, skills != 0 FROM bench_runs ORDER BY id")
         .fetch_all(state.db())
         .await?;
-    let mut per_preset: BTreeMap<i64, (Vec<Value>, usize)> = BTreeMap::new();
-    for (run, preset) in runs {
+    let mut per_preset: BTreeMap<(i64, bool), (Vec<Value>, usize)> = BTreeMap::new();
+    for (run, preset, skills) in runs {
         let cs: Vec<Value> = case_rows(&state, run)
             .await?
             .into_iter()
@@ -366,12 +383,12 @@ pub async fn compare(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         if cs.is_empty() {
             continue;
         }
-        let e = per_preset.entry(preset).or_default();
+        let e = per_preset.entry((preset, skills)).or_default();
         e.0.extend(cs);
         e.1 += 1;
     }
     let mut out = Vec::new();
-    for (preset, (cs, nruns)) in per_preset {
+    for ((preset, skills), (cs, nruns)) in per_preset {
         let mut by_case: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
         for c in &cs {
             by_case
@@ -396,7 +413,7 @@ pub async fn compare(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
             })
             .collect();
         out.push(json!({
-            "preset_id": preset, "preset": preset_name(&state, preset).await, "runs": nruns,
+            "preset_id": preset, "preset": preset_name(&state, preset).await, "skills": skills, "runs": nruns,
             "summary": summarize(&cs), "cases": cases_json,
         }));
     }

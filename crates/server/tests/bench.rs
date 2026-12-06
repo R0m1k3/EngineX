@@ -221,6 +221,91 @@ async fn a_test_runs_and_is_checked_with_points() {
     );
 }
 
+/// Un run `bugfix` complet, avec la compétence `regle` toujours active.
+/// Rend l'environnement, le faux app-server, la série et la session du cas.
+async fn run_with_rule(body: Value) -> (Env, FakeAs, Value, String) {
+    let (e, fake) = env_sessions(&script(&[(0, ""), (0, "OK"), (0, "OK\nBENCH_SCORE 10/10\n"), (0, "")])).await;
+    make_active_preset(&e).await;
+    let r = e
+        .send(
+            "PUT",
+            "/api/skills/regle",
+            json!({"content": "---\nname: regle\ndescription: d\n---\nToujours dire bonjour.\n"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = e.send("PUT", "/api/skills/regle/always", json!({"always": true})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let mut body = body;
+    body["cases"] = json!(["bugfix"]);
+    let r = e.send("POST", "/api/bench/runs", body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id = r.body["id"].as_i64().unwrap();
+    let run = run_done(&e, id).await;
+    assert_eq!(run["status"], "done", "{run}");
+    let sid = run["cases"][0]["session_id"].as_str().unwrap().to_string();
+    (e, fake, run, sid)
+}
+
+#[tokio::test]
+async fn a_run_without_skills_gets_none() {
+    let (e, fake, run, sid) = run_with_rule(json!({})).await;
+    assert_eq!(run["skills"], false, "{run}");
+    let skills = enginex_server::sandboxes::session_dir(&e.state, &sid).join("codex/skills");
+    assert_eq!(std::fs::read_dir(&skills).unwrap().count(), 0);
+    let instr = fake.received("thread/start")[0]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!instr.contains("Compétences toujours actives"), "{instr}");
+    assert!(!instr.contains("Toujours dire bonjour"), "{instr}");
+    assert_eq!(e.get("/api/bench/runs").await.body[0]["skills"], false);
+}
+
+#[tokio::test]
+async fn a_run_with_skills_gets_them() {
+    let (e, fake, run, sid) = run_with_rule(json!({"skills": true})).await;
+    assert_eq!(run["skills"], true, "{run}");
+    let dir = enginex_server::sandboxes::session_dir(&e.state, &sid);
+    assert!(dir.join("codex/skills/regle/SKILL.md").is_file());
+    let instr = fake.received("thread/start")[0]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(instr.contains("Compétences toujours actives"), "{instr}");
+    assert!(instr.contains("Toujours dire bonjour"), "{instr}");
+    assert!(
+        !instr.contains("EngineX garde des notes") && !instr.contains("skill_save"),
+        "{instr}"
+    );
+    assert_eq!(e.get("/api/bench/runs").await.body[0]["skills"], true);
+}
+
+#[tokio::test]
+async fn compare_separates_runs_with_and_without_skills() {
+    let e = env().await;
+    for (id, sk) in [(1, 1), (2, 0)] {
+        sqlx::query("INSERT INTO bench_runs (preset_id, status, started_at, skills) VALUES (1, 'done', 1, ?)")
+            .bind(sk)
+            .execute(e.state.db())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO bench_cases (run_id, case_key, status, points, points_max, verdict, audited_at) \
+             VALUES (?, 'calculator', 'done', 20, 20, 'passed', 2)",
+        )
+        .bind(id)
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    }
+    let cmp = e.get("/api/bench/compare").await.body;
+    let list = cmp.as_array().unwrap();
+    assert_eq!(list.len(), 2, "{cmp}");
+    assert_eq!((&list[0]["skills"], &list[1]["skills"]), (&json!(false), &json!(true)));
+    assert!(list.iter().all(|c| c["runs"] == 1 && c["preset_id"] == 1));
+}
+
 #[tokio::test]
 async fn a_visual_test_takes_a_rating_from_1_to_5() {
     let e = env().await;

@@ -1308,7 +1308,10 @@ impl Hub {
         }
         let policy = types::approval_policy(&session.approval);
         let (instructions, memory_sha) = if crate::bench::is_bench_session(state, &self.id).await {
-            (crate::memory::bench_instructions(state, false).await, String::new())
+            (
+                crate::memory::bench_instructions(state, crate::bench::skills_on(state, &self.id).await).await,
+                String::new(),
+            )
         } else {
             crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
         };

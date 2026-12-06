@@ -404,7 +404,13 @@ pub(crate) async fn start(
     );
     write_private(&mounts.codex_home.join("config.toml"), toml.as_bytes())?;
     //    Skills actives, copiées sans suivre de lien.
-    if let Err(e) = crate::skills::install_into(state, &mounts.codex_home, true).await {
+    if let Err(e) = crate::skills::install_into(
+        state,
+        &mounts.codex_home,
+        crate::bench::skills_on(state, session_id).await,
+    )
+    .await
+    {
         tracing::warn!("session {session_id} : skills non installées : {e}");
     }
     // 5. environnement, puis conteneur.
