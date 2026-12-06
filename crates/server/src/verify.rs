@@ -396,7 +396,8 @@ pub async fn run(state: &AppState, hub: &Arc<Hub>, tid: &str) -> VerifyEnd {
     finish(state, id, status, &results).await;
     hub.verify_end();
     hub.record(state);
-    emit(state, hub, tid, id, status, attempt, &results).await;
+    // La ref `green` est posée avant l'événement : qui voit « passed » peut
+    // revenir à cet instantané tout de suite (course vue en CI).
     if status == "passed"
         && let Ok(Some(post)) =
             sqlx::query_scalar::<_, Option<String>>("SELECT snap_post FROM chat_turns WHERE session_id = ? AND id = ?")
@@ -409,6 +410,7 @@ pub async fn run(state: &AppState, hub: &Arc<Hub>, tid: &str) -> VerifyEnd {
     {
         tracing::warn!("ref green : {e:#}");
     }
+    emit(state, hub, tid, id, status, attempt, &results).await;
     if matches!(status, "failed" | "error") && i64::from(hub.fixes_done()) >= max_fixes(state).await {
         // Plus de correction automatique : Michael doit regarder.
         let title = crate::sessions::row(state, &hub.id)

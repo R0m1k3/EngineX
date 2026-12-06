@@ -330,12 +330,7 @@ pub fn build_argv(p: &PresetSettings, l: &Launch) -> Vec<String> {
     if l.engram {
         a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
         if l.caps.lazy {
-            a.extend([
-                "--lazy-mode".into(),
-                "off".into(),
-                "--load-mode".into(),
-                "none".into(),
-            ]);
+            a.extend(["--lazy-mode".into(), "off".into(), "--load-mode".into(), "none".into()]);
         }
     }
     if let (true, Some(mm)) = (p.mmproj, l.mmproj) {
