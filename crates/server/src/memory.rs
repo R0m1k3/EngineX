@@ -233,7 +233,10 @@ where
             changed: false,
         });
     }
-    let block_before = session.map(|(_, p, t)| block(state, p, t).1);
+    let block_before = match session {
+        Some((_, p, t)) => Some(session_block(state, p, t).await.1),
+        None => None,
+    };
     let db = state.db();
     let first: Option<i64> = sqlx::query_scalar("SELECT id FROM memory_revisions WHERE path = ? LIMIT 1")
         .bind(rel)
@@ -258,7 +261,7 @@ where
     .await
     .map_err(|e| Refusal::Internal(e.into()))?;
     if let (Some((sid, p, tp)), Some(before)) = (session, block_before) {
-        let after = block(state, p, tp).1;
+        let after = session_block(state, p, tp).await.1;
         sqlx::query("UPDATE chat_sessions SET memory_seen = ? WHERE id = ? AND memory_seen = ?")
             .bind(&after)
             .bind(sid)

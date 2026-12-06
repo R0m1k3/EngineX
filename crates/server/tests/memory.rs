@@ -632,6 +632,30 @@ async fn always_skills_follow_the_memory_path() {
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
 
+#[tokio::test]
+async fn own_writes_keep_memory_seen_with_always_skills() {
+    let mut script = first_segment();
+    for n in 2..=2 {
+        script.extend(turn_steps("text", n));
+    }
+    let (e, fake) = env_sessions_cfg(&script, "", |_| {}).await;
+    make_active_preset(&e).await;
+    let skill = "---\nname: regle\ndescription: Une règle\n---\nToujours répondre en français.\n";
+    e.send("PUT", "/api/skills/regle", json!({"content": skill})).await;
+    e.send("PUT", "/api/skills/regle/always", json!({"always": true})).await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    let done = |v: &Value| v["turn"]["status"] == "completed";
+    turn(&e, &sid, "un").await;
+    ev.until("turn_stored", done).await;
+    let key = sandbox_key(&e, &sid).await;
+    mem_add(&e, &key, "topic", "fait C").await;
+    turn(&e, &sid, "deux").await;
+    ev.until("turn_stored", done).await;
+    assert_eq!(inputs(&fake, 1), vec!["deux"]);
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
 /// Script `resume` : segment 1 (premier lancement), segment 2 (relance).
 fn resume_segments() -> (Vec<Value>, Vec<Value>) {
     let steps = script_with("resume", |_| {});
