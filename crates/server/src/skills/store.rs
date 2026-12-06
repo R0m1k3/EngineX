@@ -47,8 +47,10 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
 }
 
-/// Lit une compétence enregistrée : fichiers réguliers seulement (liens et
-/// fichiers spéciaux sautés), contenu UTF-8 exigé.
+/// Lit une compétence enregistrée : fichiers réguliers seulement (liens,
+/// fichiers spéciaux et entrées dont le nom commence par un point sautés),
+/// contenu UTF-8 exigé : sinon erreur `InvalidData` dont le texte est le
+/// chemin relatif du fichier.
 pub fn read_tree(dir: &Path) -> io::Result<Files> {
     fn walk(base: &Path, rel: &str, out: &mut BTreeMap<String, String>) -> io::Result<()> {
         for entry in std::fs::read_dir(base)? {
@@ -56,12 +58,21 @@ pub fn read_tree(dir: &Path) -> io::Result<Files> {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
+            if name.starts_with('.') {
+                continue;
+            }
             let rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             let ft = entry.file_type()?;
             if ft.is_dir() {
                 walk(&entry.path(), &rel, out)?;
             } else if ft.is_file() {
-                out.insert(rel, std::fs::read_to_string(entry.path())?);
+                let text = match std::fs::read_to_string(entry.path()) {
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, rel));
+                    }
+                    r => r?,
+                };
+                out.insert(rel, text);
             }
         }
         Ok(())
@@ -168,7 +179,13 @@ pub async fn save(state: &AppState, name: &str, files: &Files, author: &str) -> 
         Err(e) => return Err(e),
     };
     if existing && versions(state, name).is_empty() {
-        record(state, name, &read_tree(&target)?, AVANT_HISTORIQUE)?;
+        // Posée à la main : gardée comme première version si elle se relit.
+        match read_tree(&target) {
+            Ok(before) => {
+                record(state, name, &before, AVANT_HISTORIQUE)?;
+            }
+            Err(e) => tracing::warn!("compétence {name} : version « {AVANT_HISTORIQUE} » sautée ({e})"),
+        }
     }
     let tmp = root.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
     if let Err(e) = write_tree(&tmp, files) {

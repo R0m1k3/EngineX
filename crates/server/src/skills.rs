@@ -346,7 +346,12 @@ pub async fn put(
     let content = state.masker().mask(&b.content).into_owned();
     // Seul SKILL.md est remplacé : les autres fichiers sont relus et gardés.
     let mut files = if d.is_dir() {
-        store::read_tree(&d)?
+        store::read_tree(&d).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidData => ApiError::Invalid(format!(
+                "La compétence contient un fichier binaire ({e}) : modifiez-la sur le disque."
+            )),
+            _ => e.into(),
+        })?
     } else {
         store::Files::default()
     };

@@ -298,3 +298,59 @@ async fn always_cap_and_api() {
             .starts_with("### Compétences toujours actives\nApplique-les à chaque tâche.\n\n#### bb\n")
     );
 }
+
+#[tokio::test]
+async fn put_on_a_hand_made_skill_skips_dot_entries_and_refuses_binaries() {
+    let e = env().await;
+    let root = e.dir.path().join("data/workspace/skills");
+    let v2 = DEMO.replace("# Demo", "# Demo v2");
+
+    // Dépôt cloné à la main avec une image : refus clair, rien ne change.
+    std::fs::create_dir_all(root.join("demo/.git")).unwrap();
+    std::fs::write(root.join("demo/SKILL.md"), DEMO).unwrap();
+    std::fs::write(root.join("demo/.git/x"), [0xff, 0xfe, 0]).unwrap();
+    std::fs::write(root.join("demo/img.png"), [0x89, b'P', b'N', b'G', 0xff, 0]).unwrap();
+    let r = e.send("PUT", "/api/skills/demo", json!({"content": v2})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_eq!(r.body["error"], "invalid");
+    let detail = r.body["detail"].as_str().unwrap();
+    assert!(detail.contains("img.png") && detail.contains("binaire"), "{detail}");
+    assert_eq!(std::fs::read_to_string(root.join("demo/SKILL.md")).unwrap(), DEMO);
+    assert!(root.join("demo/img.png").is_file());
+    let vs = e.get("/api/skills/demo/versions").await.body["versions"].clone();
+    assert_eq!(vs.as_array().unwrap().len(), 0, "{vs}");
+
+    // Seulement `.git` (texte) : accepté, `.git` ni relu ni gardé dans les versions.
+    std::fs::remove_file(root.join("demo/img.png")).unwrap();
+    std::fs::write(root.join("demo/.git/x"), "ref").unwrap();
+    let r = e.send("PUT", "/api/skills/demo", json!({"content": v2})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(e.get("/api/skills/demo").await.body["content"], v2);
+    let vs = e.get("/api/skills/demo/versions").await.body["versions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(vs.len(), 2);
+    for v in &vs {
+        let f = e.get(&format!("/api/skills/demo/versions/{}", v["id"])).await.body;
+        let paths: Vec<&String> = f["files"].as_object().unwrap().keys().collect();
+        assert_eq!(paths, ["SKILL.md"], "{f}");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_before_history_version_is_skipped() {
+    let e = env().await;
+    let root = e.dir.path().join("data/workspace/skills");
+    std::fs::create_dir_all(root.join("demo")).unwrap();
+    std::fs::write(root.join("demo/SKILL.md"), DEMO).unwrap();
+    std::fs::write(root.join("demo/img.png"), [0xff, 0xfe, 0]).unwrap();
+    let files = enginex_server::skills::store::Files([("SKILL.md".to_string(), DEMO.replace("# Demo", "# v2"))].into());
+    enginex_server::skills::store::save(&e.state, "demo", &files, "michael")
+        .await
+        .unwrap();
+    let vs = enginex_server::skills::store::versions(&e.state, "demo");
+    assert_eq!(vs.len(), 1);
+    assert_eq!(vs[0].author, "michael");
+    assert!(!root.join("demo/img.png").exists());
+}
