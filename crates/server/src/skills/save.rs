@@ -193,10 +193,19 @@ async fn projected_always(
 /// `/workspace` de la session, côté hôte) ; prépare la carte et la clé.
 pub async fn prepare(state: &AppState, work: &Path, names: &[String], asked: &[String]) -> Result<Prepared, String> {
     check_names(names, asked)?;
-    let raw = names
-        .iter()
-        .map(|n| stage::read_staged(work, n))
-        .collect::<Result<Vec<_>, _>>()?;
+    // Lecture bloquante (appels système, jusqu'à MAX_ENTRIES entrées) : hors
+    // des threads de tokio.
+    let (work, list) = (work.to_path_buf(), names.to_vec());
+    let raw = tokio::task::spawn_blocking(move || {
+        list.iter()
+            .map(|n| stage::read_staged(&work, n))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!("skill_save : lecture interrompue : {e}");
+        "erreur interne d'EngineX".to_string()
+    })??;
     let key = format!("{SKILL_KEY}{}", stage::fingerprint(&raw, asked));
     let masker = state.masker();
     let root = dir(state);

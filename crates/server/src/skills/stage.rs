@@ -23,6 +23,10 @@ use crate::mask::Masker;
 
 pub const MAX_FILES: usize = 50;
 pub const MAX_TOTAL: usize = 256 * 1024;
+/// Niveaux de sous-dossiers au plus sous le dossier de la compétence.
+pub const MAX_DEPTH: usize = 8;
+/// Entrées visitées au plus (dossiers et entrées ignorées compris).
+pub const MAX_ENTRIES: usize = 500;
 const SCRIPT_EXT: [&str; 8] = ["sh", "bash", "py", "js", "ts", "rb", "pl", "ps1"];
 
 #[derive(Debug, Clone, Default)]
@@ -92,8 +96,9 @@ fn open_at(parent: &OwnedFd, name: &str, flags: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Noms des entrées d'un dossier ouvert (triés), lus depuis son descripteur.
-fn list_dir(dir: &OwnedFd) -> io::Result<Vec<String>> {
+/// Noms des entrées d'un dossier ouvert (triés), lus depuis son descripteur ;
+/// `None` au-delà de `max` noms (la lecture s'arrête là).
+fn list_dir(dir: &OwnedFd, max: usize) -> io::Result<Option<Vec<String>>> {
     let dup = dir.try_clone()?;
     // SAFETY: `fdopendir` prend possession de `dup` ; `closedir` le ferme. Les
     // noms lus sont copiés avant le prochain `readdir`.
@@ -109,12 +114,22 @@ fn list_dir(dir: &OwnedFd) -> io::Result<Vec<String>> {
         }
         let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
         if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            if out.len() >= max {
+                unsafe { libc::closedir(d) };
+                return Ok(None);
+            }
             out.push(name.to_string_lossy().into_owned());
         }
     }
     unsafe { libc::closedir(d) };
     out.sort();
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// Caractère de contrôle ou de contrôle bidirectionnel (un nom qui s'affiche
+/// autrement qu'il ne s'écrit).
+fn hidden_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
 }
 
 fn is_link_error(e: &io::Error) -> bool {
@@ -136,17 +151,34 @@ struct Walk {
     ignored: Vec<String>,
     scripts: Vec<String>,
     total: usize,
+    /// Entrées visitées, ignorées comprises.
+    entries: usize,
 }
 
-fn walk(dir: &OwnedFd, rel: &str, w: &mut Walk) -> Result<(), String> {
+fn too_many() -> String {
+    format!("Plus de {MAX_ENTRIES} entrées (dossiers et fichiers ignorés compris) : supprime ce qui ne sert pas.")
+}
+
+fn walk(dir: &OwnedFd, rel: &str, depth: usize, w: &mut Walk) -> Result<(), String> {
     let shown = if rel.is_empty() { "." } else { rel };
-    let names = list_dir(dir).map_err(|e| format!("Lecture de `{shown}` impossible : {e}."))?;
+    let names = list_dir(dir, MAX_ENTRIES - w.entries)
+        .map_err(|e| format!("Lecture de `{shown}` impossible : {e}."))?
+        .ok_or_else(too_many)?;
     for name in names {
         let path = if rel.is_empty() {
             name.clone()
         } else {
             format!("{rel}/{name}")
         };
+        w.entries += 1;
+        if w.entries > MAX_ENTRIES {
+            return Err(too_many());
+        }
+        if name.chars().any(hidden_char) {
+            return Err(format!(
+                "{path:?} contient un caractère de contrôle ou d'inversion du sens du texte : renomme-le."
+            ));
+        }
         if name.starts_with('.') {
             w.ignored.push(path);
             continue;
@@ -167,7 +199,12 @@ fn walk(dir: &OwnedFd, rel: &str, w: &mut Walk) -> Result<(), String> {
         let mut file = File::from(fd);
         let meta = file.metadata().map_err(|e| format!("`{path}` illisible : {e}."))?;
         if meta.is_dir() {
-            walk(&OwnedFd::from(file), &path, w)?;
+            if depth + 1 > MAX_DEPTH {
+                return Err(format!(
+                    "`{path}` dépasse {MAX_DEPTH} niveaux de dossiers : aplatis l'arborescence."
+                ));
+            }
+            walk(&OwnedFd::from(file), &path, depth + 1, w)?;
             continue;
         }
         if !meta.is_file() {
@@ -217,8 +254,8 @@ fn walk(dir: &OwnedFd, rel: &str, w: &mut Walk) -> Result<(), String> {
 }
 
 fn is_script(path: &str, text: &str, mode: u32) -> bool {
-    let ext = path.rsplit_once('.').map(|(_, e)| e);
-    mode & 0o111 != 0 || ext.is_some_and(|e| SCRIPT_EXT.contains(&e)) || text.starts_with("#!")
+    let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    mode & 0o111 != 0 || ext.is_some_and(|e| SCRIPT_EXT.contains(&e.as_str())) || text.starts_with("#!")
 }
 
 /// Lit `base/.skills/<name>/` (`base` = `/workspace` côté hôte) sans jamais
@@ -237,8 +274,9 @@ pub fn read_staged(base: &Path, name: &str) -> Result<Staged, String> {
         ignored: vec![],
         scripts: vec![],
         total: 0,
+        entries: 0,
     };
-    walk(&dir, "", &mut w)?;
+    walk(&dir, "", 0, &mut w)?;
     let Some(md) = w.files.get("SKILL.md") else {
         return Err(
             "SKILL.md est absent : crée-le à la racine du dossier, avec un frontmatter `name` et `description`.".into(),
@@ -445,6 +483,59 @@ mod tests {
             put(d.path(), &format!("f{i}.md"), &vec![b'a'; 60 * 1024]);
         }
         assert!(read_staged(d.path(), "demo").unwrap_err().contains("256"));
+    }
+
+    #[test]
+    fn bounds_depth_and_entries() {
+        let d = base();
+        put(d.path(), &format!("{}f.md", "a/".repeat(MAX_DEPTH)), b"x");
+        assert!(read_staged(d.path(), "demo").is_ok());
+        let d = base();
+        put(d.path(), &format!("{}f.md", "a/".repeat(MAX_DEPTH + 1)), b"x");
+        let e = read_staged(d.path(), "demo").unwrap_err();
+        assert!(e.contains("niveaux"), "{e}");
+
+        // SKILL.md + 499 entrées ignorées ou vides = 500 : accepté ; une de plus : refusé.
+        let d = base();
+        for i in 0..MAX_ENTRIES - 1 {
+            if i % 2 == 0 {
+                put(d.path(), &format!(".f{i}"), b"x");
+            } else {
+                fs::create_dir(d.path().join(format!(".skills/demo/v{i}"))).unwrap();
+            }
+        }
+        assert!(read_staged(d.path(), "demo").is_ok());
+        put(d.path(), ".encore", b"x");
+        let e = read_staged(d.path(), "demo").unwrap_err();
+        assert!(e.contains("500"), "{e}");
+    }
+
+    #[test]
+    fn refuses_control_characters_in_names() {
+        for bad in [
+            "a\nb.md",
+            "x\u{202e}dm.sh",
+            "\u{2066}c.md",
+            "d\u{200f}.md",
+            ".cache\u{7}",
+        ] {
+            let d = base();
+            put(d.path(), bad, b"x");
+            let e = read_staged(d.path(), "demo").unwrap_err();
+            assert!(e.contains("caractère"), "{bad:?} : {e}");
+        }
+        let d = base();
+        put(d.path(), &format!("dossier\u{202a}/a.md"), b"x");
+        assert!(read_staged(d.path(), "demo").unwrap_err().contains("caractère"));
+    }
+
+    #[test]
+    fn script_extension_ignores_case() {
+        let d = base();
+        put(d.path(), "RUN.SH", b"echo hi\n");
+        put(d.path(), "Outil.Py", b"print(1)\n");
+        let s = read_staged(d.path(), "demo").unwrap();
+        assert_eq!(s.scripts, ["Outil.Py", "RUN.SH"]);
     }
 
     #[test]
