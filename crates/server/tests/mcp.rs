@@ -6,7 +6,9 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use common::{Env, env, new_key, new_session};
+use common::{
+    Env, env, env_sessions, is_send, make_active_preset, new_key, new_session, script_with, sse, step_pos, turn,
+};
 use enginex_server::state::now;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -497,7 +499,7 @@ async fn global_memory_needs_consent() {
         for _ in 0..100 {
             let snap = hub.snapshot(json!({}));
             if let Some(rid) = snap["requests"][0]["rid"].as_str() {
-                hub.answer(rid, json!({"decision": "accept"})).unwrap();
+                hub.answer(&st, rid, json!({"decision": "accept"})).unwrap();
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -513,7 +515,8 @@ async fn global_memory_needs_consent() {
 
     // « Pour la session » : plus de question ensuite.
     let rid = pending()[0]["rid"].as_str().unwrap().to_string();
-    hub.answer(&rid, json!({"decision": "acceptForSession"})).unwrap();
+    hub.answer(&e.state, &rid, json!({"decision": "acceptForSession"}))
+        .unwrap();
     let (t, err) = add("préférence trois").await;
     assert!(!err, "{t}");
     let (t, err) = add("préférence quatre").await;
@@ -564,15 +567,17 @@ fn pending(e: &Env, sid: &str) -> Vec<Value> {
     snap["requests"].as_array().cloned().unwrap_or_default()
 }
 
-/// Accepte la prochaine carte qui apparaît ; rend ses paramètres.
+/// Accepte la prochaine carte attendue par un appel d'outil ; rend ses paramètres.
 fn accept_next(e: &Env, sid: &str) -> tokio::task::JoinHandle<Value> {
     let (st, sid) = (e.state.clone(), sid.to_string());
     tokio::spawn(async move {
         let hub = enginex_server::bridge::hub(&st, &sid);
         for _ in 0..100 {
             let snap = hub.snapshot(json!({}));
-            if let Some(rid) = snap["requests"][0]["rid"].as_str() {
-                hub.answer(rid, json!({"decision": "accept"})).unwrap();
+            if let Some(rid) = snap["requests"][0]["rid"].as_str()
+                && hub.waiting_on_user()
+            {
+                hub.answer(&st, rid, json!({"decision": "accept"})).unwrap();
                 return snap["requests"][0]["params"].clone();
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -692,34 +697,171 @@ async fn skill_save_new_content_replaces_the_card() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
 
-    // B accepté, puis changé avant l'appel suivant : rien n'est enregistré,
-    // nouvelle carte ; revenir à B ne profite pas de l'ancien accord.
-    let hub = enginex_server::bridge::hub(&e.state, &sid);
-    hub.answer(&rid_b, json!({"decision": "accept"})).unwrap();
+    // B accepté alors qu'aucun appel n'attend : EngineX l'enregistre lui-même.
+    let answer = |rid: String, decision: &'static str| {
+        let (e, sid) = (&e, sid.clone());
+        async move {
+            let r = e
+                .send(
+                    "POST",
+                    &format!("/api/sessions/{sid}/requests/{rid}"),
+                    json!({"decision": decision}),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        }
+    };
+    answer(rid_b, "accept").await;
+    wait_saved(&e, "demo", "version B").await;
+    assert!(pending(&e, &sid).is_empty());
+
+    // Changé ensuite : nouvelle carte ; « pour la session » ne vaut que pour
+    // cet accord-là.
     stage_skill(&work, "demo", "version C");
     let (t, err) = save().await;
     assert!(err && t.starts_with("[attente]"), "{t}");
-    assert!(saved_skill(&e, "demo").is_none());
     let c = pending(&e, &sid);
     assert_eq!(c.len(), 1);
-    assert!(card_text(&c[0]).contains("version C"));
-    stage_skill(&work, "demo", "version B");
-    let (t, err) = save().await;
-    assert!(err && t.starts_with("[attente]"), "{t}");
-    assert!(saved_skill(&e, "demo").is_none());
-    assert_eq!(pending(&e, &sid).len(), 1);
-
-    // « Pour la session » ne vaut que pour cet accord-là.
-    let rid = pending(&e, &sid)[0]["rid"].as_str().unwrap().to_string();
-    hub.answer(&rid, json!({"decision": "acceptForSession"})).unwrap();
-    let (t, err) = save().await;
-    assert!(!err && t.starts_with("Enregistré : demo (nouvelle)"), "{t}");
-    assert!(saved_skill(&e, "demo").unwrap().contains("version B"));
+    assert_eq!(c[0]["params"]["skills"][0]["status"], "modified");
+    let diff = c[0]["params"]["skills"][0]["files"][0]["diff"].as_str().unwrap();
+    assert!(diff.contains("+version C"), "{diff}");
+    answer(c[0]["rid"].as_str().unwrap().to_string(), "acceptForSession").await;
+    wait_saved(&e, "demo", "version C").await;
     stage_skill(&work, "demo", "version D");
     let (t, err) = save().await;
     assert!(err && t.starts_with("[attente]"), "{t}");
-    assert!(saved_skill(&e, "demo").unwrap().contains("version B"));
+    assert!(saved_skill(&e, "demo").unwrap().contains("version C"));
     assert_eq!(pending(&e, &sid)[0]["params"]["skills"][0]["status"], "modified");
+    assert_eq!(versions_of(&e, "demo").await.len(), 2);
+}
+
+/// Attend qu'une compétence enregistrée contienne `text` (enregistrement lancé en tâche).
+async fn wait_saved(e: &Env, name: &str, text: &str) {
+    for _ in 0..100 {
+        if saved_skill(e, name).is_some_and(|s| s.contains(text)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{name} : « {text} » jamais enregistré ({:?})", saved_skill(e, name));
+}
+
+async fn versions_of(e: &Env, name: &str) -> Vec<Value> {
+    e.get(&format!("/api/skills/{name}/versions")).await.body["versions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// La carte d'une compétence survit à la fin du tour (Codex : `turn/completed`),
+/// ne bloque pas l'arrêt pour inactivité ; l'accord donné ensuite enregistre
+/// la compétence une fois, sans rappel de l'outil.
+#[tokio::test]
+async fn skill_card_survives_the_turn_and_accept_saves() {
+    let steps = script_with("text", |_| {});
+    let end = step_pos(&steps, 0, is_send("turn/completed"));
+    let mut script: Vec<Value> = steps[..=end].to_vec();
+    script.insert(end, json!({"sleep_ms": 2500}));
+    let (e, fake) = env_sessions(&script).await;
+    make_active_preset(&e).await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    let r = turn(&e, &sid, "installe la compétence demo").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    for _ in 0..200 {
+        if !fake.received("turn/start").is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // La sandbox a sa clé : on la remplace par une clé connue du test.
+    let key = format!("ex_test{}", uuid::Uuid::new_v4().simple());
+    let n = sqlx::query("UPDATE api_keys SET hash = ? WHERE name = ?")
+        .bind(Sha256::digest(key.as_bytes()).to_vec())
+        .bind(format!("sandbox:{sid}"))
+        .execute(e.state.db())
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(n, 1);
+    let work = workspace_of(&e, &sid).await;
+    stage_skill(&work, "demo", "règle de la session");
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"], "always": ["demo"]})).await;
+    assert!(err && t.starts_with("[attente] Michael relit la carte"), "{t}");
+    assert!(t.contains("n'as pas besoin de rappeler"), "{t}");
+    let stored = ev.until("turn_stored", |_| true).await;
+    assert_eq!(stored["turn"]["status"], "completed", "{stored}");
+
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    let reqs = pending(&e, &sid);
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(reqs[0]["params"]["kind"], "skills");
+    assert!(!hub.waiting_on_user());
+    assert!(hub.idle_for().is_some());
+    assert!(saved_skill(&e, "demo").is_none());
+
+    let rid = reqs[0]["rid"].as_str().unwrap();
+    let r = e
+        .send(
+            "POST",
+            &format!("/api/sessions/{sid}/requests/{rid}"),
+            json!({"decision": "accept"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    wait_saved(&e, "demo", "règle de la session").await;
+    assert!(pending(&e, &sid).is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let vs = versions_of(&e, "demo").await;
+    assert_eq!(vs.len(), 1, "{vs:?}");
+    assert_eq!(vs[0]["author"], format!("session:{sid}"));
+    assert_eq!(enginex_server::skills::always(&e.state).await, ["demo"]);
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
+/// Tour terminé en échec (sandbox arrêtée) : la carte reste ; refusée
+/// ensuite, rien n'est enregistré.
+#[tokio::test]
+async fn skill_card_survives_a_failed_turn_and_decline_drops_it() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "x");
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"]})).await;
+    assert!(err && t.starts_with("[attente] Michael relit la carte"), "{t}");
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    hub.stop_conn(&e.state, "test").await;
+    assert!(!hub.running());
+    let reqs = pending(&e, &sid);
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    let rid = reqs[0]["rid"].as_str().unwrap();
+    let r = e
+        .send(
+            "POST",
+            &format!("/api/sessions/{sid}/requests/{rid}"),
+            json!({"decision": "decline"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(pending(&e, &sid).is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(saved_skill(&e, "demo").is_none());
+    assert!(versions_of(&e, "demo").await.is_empty());
+}
+
+/// Accord donné pendant que l'outil attend : enregistré par l'outil, une
+/// seule version (pas d'enregistrement en double par une tâche lancée).
+#[tokio::test]
+async fn skill_accept_while_the_tool_waits_saves_once() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "une fois");
+    let accept = accept_next(&e, &sid);
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"]})).await;
+    accept.await.unwrap();
+    assert!(!err && t.starts_with("Enregistré : demo (nouvelle)"), "{t}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(versions_of(&e, "demo").await.len(), 1);
+    assert!(pending(&e, &sid).is_empty());
 }
 
 #[tokio::test]

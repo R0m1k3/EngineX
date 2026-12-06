@@ -474,7 +474,12 @@ fn truncate(s: &str, max: usize) -> String {
 /// Demande l'accord de Michael (carte dans la session) ; `else_do` dit au
 /// modèle quoi faire s'il ne l'a pas.
 async fn consent(state: &AppState, hub: &bridge::Hub, key: &str, params: Value, else_do: &str) -> Result<(), String> {
-    match hub.consent_with(state, key, params).await {
+    consent_text(hub.consent_with(state, key, params).await, else_do)
+}
+
+/// Texte au modèle pour une réponse autre que `Yes`.
+fn consent_text(c: bridge::Consent, else_do: &str) -> Result<(), String> {
+    match c {
         bridge::Consent::Yes => Ok(()),
         bridge::Consent::No => Err(format!(
             "refusé par Michael : rien n'a été fait. N'insiste pas ; {else_do}."
@@ -812,8 +817,11 @@ async fn skill_save(state: &AppState, who: &Caller, hub: &bridge::Hub, args: &Va
     if let Some(t) = prepared.nothing_to_do() {
         return Ok(t);
     }
-    consent(state, hub, &prepared.key, prepared.params.clone(), save::ELSE_DO).await?;
-    save::commit(state, &who.session_id, prepared).await
+    match hub.consent_skill(state, prepared).await {
+        Ok(p) => save::commit(state, &who.session_id, p).await,
+        Err(bridge::Consent::Pending) => Err(save::PENDING.into()),
+        Err(c) => Err(consent_text(c, save::ELSE_DO).err().unwrap_or_default()),
+    }
 }
 
 #[cfg(test)]

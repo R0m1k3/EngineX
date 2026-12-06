@@ -238,7 +238,8 @@
         turns[d.turn.id] = { ...turns[d.turn.id], ...d.turn };
         await loadHistory();
         live = null;
-        requests = [];
+        // La carte d'une compétence reste après le tour (le serveur l'enregistre à l'accord).
+        requests = requests.filter((r) => r.method === 'enginex/consent' && r.params.kind === 'skills');
         changed();
         follow();
       },

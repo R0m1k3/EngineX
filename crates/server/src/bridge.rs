@@ -72,7 +72,7 @@ struct PendingReq {
     method: String,
     params: Value,
     /// Demande d'EngineX lui-même (pas de Codex) : la clé de l'accord
-    /// attendu ([`Hub::consent`]).
+    /// attendu ([`Hub::consent_with`]).
     local: Option<String>,
 }
 
@@ -81,6 +81,8 @@ pub const CONSENT_METHOD: &str = "enginex/consent";
 
 /// Préfixe des clés d'accord de `skill_save` (suivi de l'empreinte du contenu).
 pub const SKILL_KEY: &str = "skill:";
+
+mod consent;
 
 /// Réponse de Michael à une demande d'accord d'un outil MCP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +134,8 @@ struct HubState {
     grants: std::collections::HashSet<String>,
     /// Réponses aux demandes d'accord pas encore consommées par l'outil.
     consents: HashMap<String, bool>,
+    /// Carte `skill:` affichée, avec son contenu (`consent.rs`).
+    skill: Option<consent::SkillCard>,
     last_activity: Instant,
     /// Empreinte de chaque fichier mémoire lu ou écrit par la session (outils
     /// MCP), depuis l'ouverture de la connexion : `mem_write` l'exige à jour.
@@ -181,6 +185,7 @@ pub fn hub(state: &AppState, session_id: &str) -> Arc<Hub> {
                     requests: Vec::new(),
                     grants: Default::default(),
                     consents: HashMap::new(),
+                    skill: None,
                     last_activity: Instant::now(),
                     last_read: HashMap::new(),
                     conn_memory_sha: None,
@@ -323,9 +328,10 @@ impl Hub {
         self.st.lock().expect("verrou").queued.is_some()
     }
 
-    /// Codex attend une réponse de Michael (approbation, question).
+    /// Codex ou un outil attend une réponse de Michael (approbation, question) ;
+    /// une carte `skill:` restée après son tour n'est attendue par personne.
     pub fn waiting_on_user(&self) -> bool {
-        !self.st.lock().expect("verrou").requests.is_empty()
+        consent::waits_on_user(&self.st.lock().expect("verrou"))
     }
 
     fn set_queued(&self, v: Option<Value>) {
@@ -561,10 +567,11 @@ impl Hub {
         self.st.lock().expect("verrou").conn.is_some()
     }
 
-    /// Durée d'inactivité d'une sandbox vivante sans tour ni requête.
+    /// Durée d'inactivité d'une sandbox vivante sans tour ni requête (une
+    /// carte `skill:` restée affichée ne compte pas).
     pub fn idle_for(&self) -> Option<Duration> {
         let st = self.st.lock().expect("verrou");
-        (st.conn.is_some() && st.turn.is_none() && st.verify.is_none() && st.requests.is_empty())
+        (st.conn.is_some() && st.turn.is_none() && st.verify.is_none() && !consent::blocks_idle(&st))
             .then(|| st.last_activity.elapsed())
     }
 
@@ -654,7 +661,7 @@ impl Hub {
             let still = st.conn.is_some()
                 && st.turn.is_none()
                 && st.verify.is_none()
-                && st.requests.is_empty()
+                && !consent::blocks_idle(&st)
                 && st.last_activity.elapsed() >= idle;
             if !still {
                 return false;
@@ -914,7 +921,7 @@ impl Hub {
         let _ = self.store_user(state).await;
         let (turn, reqs) = {
             let mut st = self.st.lock().expect("verrou");
-            (st.turn.take(), std::mem::take(&mut st.requests))
+            (st.turn.take(), consent::end_of_turn(&mut st))
         };
         for r in reqs {
             self.emit("request_resolved", json!({ "rid": r.rid }));
@@ -1086,131 +1093,6 @@ impl Hub {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Err(ApiError::Busy)
-    }
-
-    /// Accord de Michael pour une action qui sort du projet de la session
-    /// (outils MCP). Affiche la carte d'approbation (`params` : `reason`,
-    /// `command`, et d'autres champs selon la carte) et attend un moment ;
-    /// sans réponse, rend `Pending` et laisse la carte : la réponse servira
-    /// au prochain appel du même outil.
-    ///
-    /// Clés `skill:<empreinte>` : une nouvelle demande retire les autres
-    /// cartes `skill:` en attente et les accords `skill:` pas encore
-    /// consommés (contenu périmé), sous le même verrou que l'ajout.
-    pub async fn consent_with(&self, state: &AppState, key: &str, params: Value) -> Consent {
-        let taken = |st: &mut HubState| {
-            if st.grants.contains(key) {
-                return Some(Consent::Yes);
-            }
-            st.consents
-                .remove(key)
-                .map(|ok| if ok { Consent::Yes } else { Consent::No })
-        };
-        let ask = {
-            let mut st = self.st.lock().expect("verrou");
-            if let Some(c) = taken(&mut st) {
-                return c;
-            }
-            if st.turn.as_ref().is_some_and(|t| t.origin == "memory") {
-                return Consent::Absent;
-            }
-            if st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
-                None
-            } else {
-                let mut stale = Vec::new();
-                if key.starts_with(SKILL_KEY) {
-                    st.requests.retain(|r| {
-                        let old = r.local.as_deref().is_some_and(|k| k.starts_with(SKILL_KEY));
-                        if old {
-                            stale.push(r.rid.clone());
-                        }
-                        !old
-                    });
-                    st.consents.retain(|k, _| !k.starts_with(SKILL_KEY));
-                }
-                let rid = format!("ex-{}", uuid::Uuid::new_v4().simple());
-                st.requests.push(PendingReq {
-                    rid: rid.clone(),
-                    id: Value::Null,
-                    method: CONSENT_METHOD.into(),
-                    params: params.clone(),
-                    local: Some(key.to_string()),
-                });
-                st.last_activity = Instant::now();
-                Some((rid, stale))
-            }
-        };
-        if let Some((rid, stale)) = ask {
-            for old in stale {
-                self.emit("request_resolved", json!({ "rid": old }));
-            }
-            crate::feed::waiting_answer(state, &self.id, CONSENT_METHOD);
-            self.emit(
-                "request",
-                json!({"rid": rid, "method": CONSENT_METHOD, "params": params}),
-            );
-        }
-        let until = Instant::now() + state.config().timings.sandbox.consent_wait;
-        while Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let mut st = self.st.lock().expect("verrou");
-            if let Some(c) = taken(&mut st) {
-                return c;
-            }
-            // Tour fini ou interrompu entre-temps : la carte est partie. Une
-            // carte `skill:` remplacée par un contenu plus récent n'est pas un refus.
-            if !st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
-                let replaced = key.starts_with(SKILL_KEY)
-                    && st
-                        .requests
-                        .iter()
-                        .any(|r| r.local.as_deref().is_some_and(|k| k.starts_with(SKILL_KEY)));
-                return if replaced { Consent::Pending } else { Consent::No };
-            }
-        }
-        Consent::Pending
-    }
-
-    /// Réponse de l'UI à une requête de Codex (ou à une demande d'accord
-    /// d'EngineX).
-    pub fn answer(&self, rid: &str, result: Value) -> Result<(), ApiError> {
-        let (client, id) = {
-            let mut st = self.st.lock().expect("verrou");
-            let pos = st
-                .requests
-                .iter()
-                .position(|r| r.rid == rid)
-                .ok_or(ApiError::NotFound)?;
-            if st.requests[pos].local.is_some() {
-                let r = st.requests.remove(pos);
-                let key = r.local.unwrap_or_default();
-                match result["decision"].as_str() {
-                    // Une compétence : l'accord ne vaut que pour ce contenu-là.
-                    Some("acceptForSession") if !key.starts_with(SKILL_KEY) => {
-                        st.grants.insert(key);
-                    }
-                    Some("accept" | "acceptForSession") => {
-                        st.consents.insert(key, true);
-                    }
-                    _ => {
-                        st.consents.insert(key, false);
-                    }
-                }
-                st.last_activity = Instant::now();
-                drop(st);
-                self.emit("request_resolved", json!({ "rid": rid }));
-                return Ok(());
-            }
-            let client = st.conn.as_ref().map(|c| c.client.clone()).ok_or(ApiError::NotFound)?;
-            let r = st.requests.remove(pos);
-            st.last_activity = Instant::now();
-            (client, r.id)
-        };
-        client
-            .respond(&id, result)
-            .map_err(|e| ApiError::Internal(anyhow::anyhow!("réponse à Codex : {e}")))?;
-        self.emit("request_resolved", json!({ "rid": rid }));
-        Ok(())
     }
 
     // ---- Connexion ----
@@ -1648,7 +1530,7 @@ impl Hub {
                 Some(t) if t.origin == "memory" => st.memory_idle_base.take().unwrap_or_else(Instant::now),
                 _ => Instant::now(),
             };
-            (t, std::mem::take(&mut st.requests))
+            (t, consent::end_of_turn(&mut st))
         };
         for r in reqs {
             self.emit("request_resolved", json!({ "rid": r.rid }));

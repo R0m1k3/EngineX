@@ -35,6 +35,12 @@ accepter. Laisse les fichiers dans /workspace/.skills et signale-le dans ta rép
 pub const ELSE_DO: &str =
     "laisse les fichiers dans /workspace/.skills ; Michael pourra les ajouter depuis la page Compétences";
 
+/// Pas encore de réponse : la carte reste après le tour, l'accord enregistre
+/// sans nouvel appel.
+pub const PENDING: &str = "[attente] Michael relit la carte ; elle reste affichée après ton tour. S'il accepte, \
+EngineX enregistre lui-même cette version et le note dans le fil : tu n'as pas besoin de rappeler l'outil. Si tu \
+modifies les fichiers, rappelle skill_save (nouvelle carte). Continue ou termine ton travail.";
+
 const REASON: &str = "EX veut enregistrer des compétences (gardées pour toutes les sessions)";
 
 /// Seuls les tours de Michael (et leurs corrections) peuvent montrer une carte.

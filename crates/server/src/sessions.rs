@@ -759,7 +759,7 @@ pub async fn answer(
     };
     let stop = result["decision"] == "cancel" && rid.starts_with("ex-");
     let hub = bridge::hub(&state, &id);
-    hub.answer(&rid, result)?;
+    hub.answer(&state, &rid, result)?;
     // « Arrêter le tour » sur une demande d'accord d'EngineX : Codex n'en
     // sait rien, c'est à nous d'interrompre.
     if stop {
