@@ -12,7 +12,7 @@
   import Note from './Note.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
-    appVersion, appCheck, appUpdate, appRollback, appAuto, appHealthBuild, message, type AppVersion,
+    appVersion, appCheck, appUpdate, appRollback, appAuto, appHealthBuild, message, ApiError, type AppVersion,
   } from '../../lib/api';
 
   let v = $state<AppVersion | null>(null);
@@ -23,31 +23,63 @@
   let buildBefore = 0;
   let cut = false;
   let stopped = false;
+  let info = $state('');
+
+  const WAIT_MS = 3 * 60 * 1000;
+  let updateAsked = false;
+  let since = 0;
 
   async function load() {
     if (restarting) return watch();
     try {
       v = await appVersion();
       error = '';
+      if (updateAsked) settle();
     } catch (e) {
-      // Pendant une mise à jour demandée, un échec = le serveur repart.
-      if (updateAsked) startRestart();
-      else error = message(e);
+      // Seule une coupure réseau veut dire « le serveur repart » ; une erreur HTTP s'affiche.
+      if (updateAsked && !(e instanceof ApiError)) startRestart();
+      else {
+        updateAsked = false;
+        error = message(e);
+      }
     }
   }
 
-  let updateAsked = false;
+  // Le serveur répond avec le même build : sans téléchargement ni build en attente, rien ne sera appliqué.
+  function settle() {
+    if (!v || v.updating || v.pending !== null || v.build !== buildBefore) return;
+    updateAsked = false;
+    if (v.last_check && !v.last_check.ok) error = v.last_check.message;
+    else info = v.last_check?.message ?? '';
+  }
 
   function startRestart() {
     restarting = true;
     cut = false;
+    since = Date.now();
+  }
+
+  function endWait(msg: string) {
+    restarting = false;
+    updateAsked = false;
+    error = msg;
   }
 
   async function watch() {
+    if (Date.now() - since > WAIT_MS) {
+      return endWait('La mise à jour n’a pas abouti dans les temps : consultez le fil de notifications.');
+    }
     const b = await appHealthBuild();
     if (stopped) return;
     if (b === null) cut = true;
-    else if (cut || b !== buildBefore) location.reload();
+    else if (b !== buildBefore) location.reload();
+    else if (cut) {
+      // Revenu avec le même build : la mise à jour n'a pas été appliquée.
+      restarting = false;
+      updateAsked = false;
+      await load();
+      if (!error) info = v?.last_check?.message ?? '';
+    }
   }
 
   async function run(fn: () => Promise<unknown>) {
@@ -75,6 +107,7 @@
     error = '';
     try {
       buildBefore = v?.build ?? 0;
+      info = '';
       updateAsked = true;
       await appUpdate();
       v = await appVersion();
@@ -94,6 +127,7 @@
     try {
       buildBefore = v?.build ?? 0;
       await appRollback();
+      updateAsked = true;
       startRestart();
     } catch (e) {
       error = message(e);
@@ -113,6 +147,7 @@
 {#if v}
   <Section title="Application" text="La mise à jour remplace l’appli sans toucher à l’image ni au moteur ; elle est appliquée dès qu’aucun tour ne tourne.">
     {#if error}<Note tone="danger">{error}</Note>{/if}
+    {#if info && !restarting}<Note tone="info">{info}</Note>{/if}
     {#if restarting}
       <Note tone="info">Redémarrage… la page se recharge dès que la nouvelle version répond.</Note>
     {/if}
