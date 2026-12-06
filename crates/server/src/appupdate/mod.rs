@@ -90,6 +90,19 @@ async fn fail(state: &AppState, title: &str, message: &str) {
     );
 }
 
+/// Comme `fail`, mais un même message déjà rangé par un échec précédent n'est pas
+/// republié au fil (échec durable : disque plein, lecture seule).
+async fn fail_once(state: &AppState, title: &str, message: &str) {
+    let same = last_check(state)
+        .await
+        .is_some_and(|v| v["ok"] == false && v["message"] == message);
+    if same {
+        record(state, false, message).await;
+    } else {
+        fail(state, title, message).await;
+    }
+}
+
 pub(crate) fn cached_latest(state: &AppState) -> Option<Release> {
     state.0.app.latest.lock().expect("app").clone()
 }
@@ -273,14 +286,7 @@ pub async fn tick(state: &AppState) {
         if let Err(e) = check_and_download(state).await {
             // Même échec qu'à la vérification d'avant (GitHub injoignable, image trop
             // vieille) : pas de nouvelle note au fil toutes les 6 h.
-            let same = last_check(state)
-                .await
-                .is_some_and(|v| v["ok"] == false && v["message"] == e);
-            if same {
-                record(state, false, &e).await;
-            } else {
-                fail(state, "Mise à jour de l'appli refusée", &e).await;
-            }
+            fail_once(state, "Mise à jour de l'appli refusée", &e).await;
         }
     }
     // Une mise à jour demandée à la main applique elle-même.
@@ -297,11 +303,11 @@ async fn apply_or_report(state: &AppState) -> bool {
         Err(ApplyError::Busy) => false,
         Err(ApplyError::Refused(e)) => {
             discard_next(state);
-            fail(state, "Mise à jour de l'appli refusée", &e).await;
+            fail_once(state, "Mise à jour de l'appli refusée", &e).await;
             true
         }
         Err(ApplyError::Failed(e)) => {
-            fail(state, "Mise à jour de l'appli refusée", &e).await;
+            fail_once(state, "Mise à jour de l'appli refusée", &e).await;
             true
         }
     }

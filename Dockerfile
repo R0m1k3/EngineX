@@ -28,8 +28,6 @@ RUN set -e; for d in crates/*/; do \
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
-ARG ENGINEX_BUILD=0
-ARG ENGINEX_REVISION=dev
 # Dépendances d'abord (couche en cache). build.rs exige un web/dist.
 COPY Cargo.toml Cargo.lock ./
 COPY --from=skeleton /out/crates/ crates/
@@ -39,6 +37,8 @@ RUN mkdir -p web/dist && echo '<!doctype html>' > web/dist/index.html \
 COPY crates/ crates/
 COPY --from=web /src/web/dist web/dist
 # Sources plus récentes que les vides compilés ci-dessus.
+ARG ENGINEX_BUILD=0
+ARG ENGINEX_REVISION=dev
 RUN find crates -name '*.rs' -exec touch {} + \
     && ENGINEX_BUILD=$ENGINEX_BUILD ENGINEX_REVISION=$ENGINEX_REVISION cargo build --release --locked -p enginex-server
 

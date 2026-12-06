@@ -71,6 +71,8 @@ async fn admin_key_denied_routes() {
         ("POST", "/api/api-keys"),
         ("PUT", "/api/vault"),
         ("POST", "/api/auth/password"),
+        ("DELETE", "/api/vault/1"),
+        ("POST", "/api/push/test"),
     ] {
         let (st, body) = with_key(&e, &key, m, p, Some(json!({}))).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{m} {p}");
@@ -154,4 +156,20 @@ async fn admin_websocket_upgrade_is_traced() {
     let notes = admin_notes(&e).await;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("GET /api/sessions/{id}/terminal"), "{notes:?}");
+}
+
+#[tokio::test]
+async fn wrong_admin_key_counts_in_limiter() {
+    let e = env().await;
+    let mut limited = false;
+    // Seuil du limiteur partagé avec `/v1` : 20 échecs depuis la même adresse.
+    for _ in 0..25 {
+        let (st, _) = with_key(&e, "exa_faux", "GET", "/api/system", None).await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    assert!(limited, "jamais limité");
 }

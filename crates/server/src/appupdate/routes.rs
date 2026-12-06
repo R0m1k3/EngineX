@@ -78,8 +78,12 @@ pub async fn update(State(state): State<AppState>) -> (StatusCode, Json<Value>) 
     (StatusCode::ACCEPTED, Json(json!({"started": true})))
 }
 
-/// `POST /api/app/rollback` : 409 `nothing_to_roll_back` sans `current` ni `previous`.
+/// `POST /api/app/rollback` : 409 `nothing_to_roll_back` sans `current` ni `previous`,
+/// 409 `turn_in_progress` tant qu'un tour tourne (même condition que l'application).
 pub async fn rollback_route(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if !super::calm(&state) {
+        return Err(ApiError::TurnInProgress);
+    }
     let dir = app_dir(&state);
     if !dir.join("current").exists() && !dir.join("previous").exists() {
         return Err(ApiError::NothingToRollBack);

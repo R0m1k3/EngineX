@@ -274,6 +274,48 @@ async fn rollback_restores_previous() {
 }
 
 #[tokio::test]
+async fn rollback_refused_during_turn() {
+    let e = env_gh(vec![]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "current", &script(5));
+    put(&d, "current.build", "5\n");
+    put_exe(&d, "previous", &script(3));
+    put(&d, "previous.build", "3\n");
+    let lease = e
+        .state
+        .queue()
+        .acquire(
+            &e.state,
+            Ask {
+                who: Who::Session("tour".into()),
+                priority: USER,
+                preset: None,
+                label: "tour".into(),
+            },
+            &|_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    let r = e.send("POST", "/api/app/rollback", json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert_eq!(r.body["error"], "turn_in_progress");
+    assert!(!e.state.restart_requested());
+    assert_eq!(read(&d, "current.build"), "5");
+    // Session occupée sans bail : même refus.
+    drop(lease);
+    let hub = enginex_server::bridge::hub(&e.state, "occupée");
+    assert!(hub.verify_begin("t1"));
+    let r = e.send("POST", "/api/app/rollback", json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert!(!e.state.restart_requested());
+    hub.verify_end();
+    let r = e.send("POST", "/api/app/rollback", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(e.state.restart_requested());
+}
+
+#[tokio::test]
 async fn rollback_without_previous_removes_current() {
     let e = env_gh(vec![]).await;
     let d = app_dir(&e);

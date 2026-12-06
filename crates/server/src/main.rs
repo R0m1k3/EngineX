@@ -96,7 +96,11 @@ async fn serve() -> anyhow::Result<()> {
     {
         enginex_server::feed::emit(
             &state,
-            enginex_server::feed::Note::new("app", "warn", format!("Version {build} écartée : elle n'a pas démarré")),
+            enginex_server::feed::Note::new(
+                "app",
+                "error",
+                format!("Version {build} écartée : elle n'a pas démarré"),
+            ),
         );
     }
     if let Some(pb) = state.config().web.preview_bind {

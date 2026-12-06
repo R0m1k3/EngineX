@@ -376,8 +376,8 @@ douteux.
 
 ## Clé d'administration
 
-Une clé `exa_` créée dans **Paramètres → API** avec la case « Administration » ouvre toute l'API `/api` (en plus de
-`/v1`), avec l'en-tête `Authorization: Bearer exa_...`. Quatre familles de routes lui restent refusées : mot de passe
+Une clé `exa_` créée dans **Paramètres → API** avec la case « Administration » ouvre toute l'API `/api` (pas `/v1`, qui
+refuse une clé d'administration), avec l'en-tête `Authorization: Bearer exa_...`. Quatre familles de routes lui restent refusées : mot de passe
 et authentification, clés d'API, push, écritures du coffre. Chaque écriture, et chaque ouverture d'un terminal ou du
 navigateur, est tracée dans le fil de notifications. Pour la révoquer, supprimez la clé. Traitez-la comme le mot de
 passe : elle donne le même pouvoir.
