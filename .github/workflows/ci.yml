@@ -233,7 +233,7 @@ jobs:
       group: image-publish
       cancel-in-progress: false
     permissions:
-      contents: read
+      contents: write
       packages: write
     steps:
       - uses: actions/checkout@v4
@@ -268,3 +268,27 @@ jobs:
             ENGINEX_REVISION=${{ github.sha }}
             ENGINEX_BUILD=${{ steps.build.outputs.n }}
           cache-from: type=gha
+      # Release `app-N` : le binaire de l'image publiée, que les conteneurs en
+      # marche téléchargent pour se mettre à jour (min_image_build : image minimale requise).
+      - name: Release app-N
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          N: ${{ steps.build.outputs.n }}
+        run: |
+          set -eu
+          asset=enginex-x86_64-linux-musl
+          cid=$(docker create "ghcr.io/r0m1k3/enginex:sha-${GITHUB_SHA::7}")
+          docker cp "$cid:/usr/local/bin/enginex" "$asset"
+          docker rm "$cid"
+          sha256sum "$asset" > "$asset.sha256"
+          printf 'revision: %s\nmin_image_build: %s\n' "$GITHUB_SHA" "$(tr -d '[:space:]' < .github/min-image-build)" > notes.txt
+          if gh release view "app-$N" >/dev/null 2>&1; then
+            gh release upload "app-$N" "$asset" "$asset.sha256" --clobber
+          else
+            gh release create "app-$N" --target "$GITHUB_SHA" --title "app-$N" --latest=false \
+              --notes-file notes.txt "$asset" "$asset.sha256"
+          fi
+          # Garde les 20 releases app-* les plus hautes.
+          gh release list --limit 200 --json tagName -q '.[].tagName' \
+            | grep -E '^app-[0-9]+$' | sort -t- -k2 -n -r | tail -n +21 \
+            | while read -r tag; do gh release delete "$tag" --cleanup-tag -y; done
