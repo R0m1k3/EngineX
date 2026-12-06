@@ -34,6 +34,36 @@ pub struct Think {
     pub on: bool,
     /// Budget du preset (`--reasoning-budget`) ; `None` = illimité.
     pub budget: Option<u64>,
+    /// Niveaux d'effort propres au gabarit du modèle (`/props`,
+    /// `reasoning_effort_levels`), en masque sur [`EFFORTS`] ; 0 = aucun.
+    pub levels: u8,
+}
+
+/// Efforts connus, du plus faible au plus fort.
+pub const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Masque des niveaux d'effort annoncés par le gabarit (`off`, `none` et les
+/// inconnus ignorés).
+pub fn effort_mask<'a>(levels: impl IntoIterator<Item = &'a str>) -> u8 {
+    levels
+        .into_iter()
+        .filter_map(|l| EFFORTS.iter().position(|e| *e == l))
+        .fold(0, |m, i| m | 1 << i)
+}
+
+/// Niveau du gabarit le plus proche de l'effort demandé (à égalité, le plus
+/// fort) : Qwen4 n'a que `low`/`high`/`xhigh`, `medium` y devient `high`.
+/// `None` sans niveaux propres ou pour un effort inconnu.
+pub fn native_effort(effort: Option<&str>, levels: u8) -> Option<&'static str> {
+    let e = match effort? {
+        "ultra" => "max",
+        e => e,
+    };
+    let want = EFFORTS.iter().position(|x| *x == e)?;
+    (0..EFFORTS.len())
+        .filter(|i| levels & (1 << i) != 0)
+        .min_by_key(|i| (i.abs_diff(want), std::cmp::Reverse(*i)))
+        .map(|i| EFFORTS[i])
 }
 
 /// Début de la consigne de compactage de Codex (la sienne et celle d'EngineX).
@@ -94,11 +124,16 @@ fn apply_think(body: &mut Map<String, Value>, req: &ResponsesRequest, think: Thi
     match budget {
         Some(0) => {
             body.insert("reasoning_effort".into(), json!("none"));
+            return;
         }
         Some(n) => {
             body.insert("reasoning_budget_tokens".into(), json!(n));
         }
         None => {}
+    }
+    // Modèle à niveaux d'effort propres (Qwen4) : le niveau en plus du budget.
+    if !compaction && let Some(level) = native_effort(effort, think.levels) {
+        body.insert("reasoning_effort".into(), json!(level));
     }
 }
 

@@ -187,7 +187,20 @@ pub async fn fit_route(State(state): State<AppState>, Query(q): Query<FitQuery>)
         }
         None => 0,
     };
-    let meta = header(&state, &q.repo, &group.files[0].name).await?;
+    let mut meta = header(&state, &q.repo, &group.files[0].name)
+        .await?
+        .with_file_len(group.files[0].size);
+    // Table engram (Qwen4) : Unsloth la met dans le dernier fragment, dont
+    // l'en-tête donne la taille (hors VRAM).
+    if meta.per_layer_embd && meta.engram_bytes.is_none() {
+        for f in group.files.iter().skip(1).rev() {
+            let h = header(&state, &q.repo, &f.name).await?.with_file_len(f.size);
+            if h.engram_bytes.is_some() {
+                meta.engram_bytes = h.engram_bytes;
+                break;
+            }
+        }
+    }
     let (cards, measured_at) = cards(&state).await;
     let report = fit::estimate(
         &FitInput {
@@ -202,6 +215,7 @@ pub async fn fit_route(State(state): State<AppState>, Query(q): Query<FitQuery>)
             flash_attn: true,
             ubatch: 0,
             mtp: false,
+            engram_bytes: meta.engram_bytes.unwrap_or(0),
         },
         &cards,
     );
@@ -820,6 +834,7 @@ pub async fn local_fit(
             flash_attn: s.flash_attn,
             ubatch: s.ubatch.unwrap_or(0),
             mtp: s.spec.draft == enginex_engine::args::DraftKind::Mtp && meta.has_mtp(),
+            engram_bytes: meta.engram_bytes.unwrap_or(0),
         },
         &cards,
     ))

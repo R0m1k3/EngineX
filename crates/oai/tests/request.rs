@@ -17,6 +17,7 @@ fn ctx() -> Ctx {
         think: Think {
             on: true,
             budget: Some(16384),
+            levels: 0,
         },
     }
 }
@@ -445,5 +446,41 @@ fn preset_without_thinking_sends_nothing() {
     c.think.on = false;
     let v = json!({"stream": true, "reasoning": {"effort": "none"}, "input": "x"});
     let b = to_chat(&req(v), &c).unwrap().body;
+    assert!(b.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn template_effort_levels_are_sent_with_the_budget() {
+    use enginex_oai::{effort_mask, native_effort};
+    // Qwen4 : xhigh / high / low / off.
+    let q4 = effort_mask(["xhigh", "high", "low", "off"]);
+    assert_eq!(native_effort(Some("low"), q4), Some("low"));
+    assert_eq!(native_effort(Some("medium"), q4), Some("high"));
+    assert_eq!(native_effort(Some("high"), q4), Some("high"));
+    assert_eq!(native_effort(Some("xhigh"), q4), Some("xhigh"));
+    assert_eq!(native_effort(Some("minimal"), q4), Some("low"));
+    assert_eq!(native_effort(Some("none"), q4), None);
+    assert_eq!(native_effort(None, q4), None);
+    // Gabarit sans niveaux : rien.
+    assert_eq!(native_effort(Some("medium"), 0), None);
+
+    let mut c = ctx();
+    c.think.levels = q4;
+    let body = |effort: &str, user: &str| {
+        let v = json!({"stream": true, "reasoning": {"effort": effort},
+            "input": [{"type": "message", "role": "user", "content": user}]});
+        to_chat(&req(v), &c).unwrap().body
+    };
+    let b = body("medium", "salut");
+    assert_eq!(
+        (b["reasoning_effort"].as_str(), b["reasoning_budget_tokens"].as_u64()),
+        (Some("high"), Some(16384))
+    );
+    // Sans réflexion et pour un compactage : « none », comme avant.
+    assert_eq!(body("none", "salut")["reasoning_effort"], "none");
+    let b = body("high", "You are performing a CONTEXT CHECKPOINT COMPACTION. Résume");
+    assert_eq!(b["reasoning_effort"], "none");
+    // Sans niveaux propres : budget seul.
+    let b = think_body(json!({"reasoning": {"effort": "medium"}}), "salut");
     assert!(b.get("reasoning_effort").is_none());
 }

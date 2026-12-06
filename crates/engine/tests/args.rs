@@ -12,6 +12,7 @@ fn launch<'a>(model: &'a Path, mmproj: Option<&'a Path>, port: u16, caps: Caps) 
         mmproj,
         draft: None,
         has_mtp: false,
+        engram: false,
         port,
         caps,
         extra_margin_mib: 0,
@@ -324,4 +325,27 @@ fn reasoning_budget_and_max_output() {
         .invalid(),
         Some("max_output")
     );
+}
+
+#[test]
+fn engram_stays_in_ram_read_on_demand() {
+    let p = PresetSettings::default();
+    let m = Path::new("/models/q4.gguf");
+    let mut l = launch(m, None, 8081, Caps::ALL);
+    assert!(!build_argv(&p, &l).iter().any(|x| x == "per_layer_token_embd=CPU"));
+    l.engram = true;
+    let a = build_argv(&p, &l);
+    assert!(has(&a, &["-ot", "per_layer_token_embd=CPU"]));
+    assert!(has(&a, &["--lazy-mode", "on"]));
+    // Placement imposé par EngineX, pas par l'utilisateur : la file CUDA
+    // élargie reste (2 cartes, découpe par couches).
+    assert!(!launch_env(&p, &l, 2).is_empty());
+    // Moteur sans `--lazy-mode` : placement seul.
+    l.caps = Caps {
+        lazy: false,
+        ..Caps::ALL
+    };
+    let a = build_argv(&p, &l);
+    assert!(has(&a, &["-ot", "per_layer_token_embd=CPU"]));
+    assert!(!a.iter().any(|x| x == "--lazy-mode"));
 }

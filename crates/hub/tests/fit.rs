@@ -47,6 +47,7 @@ fn run(ctx: u64, cards: &[CardVram]) -> enginex_hub::fit::FitReport {
             flash_attn: true,
             ubatch: 0,
             mtp: false,
+            engram_bytes: 0,
         },
         cards,
     )
@@ -115,6 +116,7 @@ fn unknown_without_metadata_or_cards() {
         flash_attn: true,
         ubatch: 0,
         mtp: false,
+        engram_bytes: 0,
     };
     assert_eq!(estimate(&input, &CARDS).verdict, Verdict::Unknown);
     assert_eq!(run(1024, &[]).verdict, Verdict::Unknown);
@@ -141,6 +143,7 @@ fn moe_too_big_offloads_and_draft_counts() {
         flash_attn: true,
         ubatch: 0,
         mtp: false,
+        engram_bytes: 0,
     };
     assert_eq!(estimate(&input(&dense), &CARDS).verdict, Verdict::NoFit);
     assert_eq!(estimate(&input(&moe), &CARDS).verdict, Verdict::Offload);
@@ -160,6 +163,7 @@ fn moe_too_big_offloads_and_draft_counts() {
             flash_attn: true,
             ubatch: 0,
             mtp: false,
+            engram_bytes: 0,
         },
         &CARDS,
     );
@@ -190,6 +194,7 @@ fn flash_attention_off_and_mtp_cost_vram() {
         flash_attn: fa,
         ubatch,
         mtp,
+        engram_bytes: 0,
     };
     let on = estimate(&input(true, false, 0), &CARDS);
     assert_eq!((on.no_fa_mib, on.cpu_mib), (0, 0));
@@ -257,6 +262,7 @@ fn inkling_mask_on_first_card() {
         flash_attn: true,
         ubatch,
         mtp: false,
+        engram_bytes: 0,
     };
     // Relevé réel : -ub 1024 -c 65536 → 20 650 Mio sur CUDA0, plus que la carte.
     let r = estimate(&input(65536, 1024), &CARDS);
@@ -268,4 +274,53 @@ fn inkling_mask_on_first_card() {
     assert_eq!(r.verdict, Verdict::Fits);
     // Les autres architectures n'ont pas ce masque.
     assert_eq!(run(65536, &CARDS).mask_mib, 0);
+}
+
+#[test]
+fn engram_stays_off_the_cards() {
+    // Qwen4-35B-A3B UD-IQ2_XXS : 11,06 Gio de modèle + 10,73 Gio d'engram
+    // (second fragment), 40 couches dont une sur 4 d'attention (2 têtes KV de
+    // 256), le reste en Gated DeltaNet.
+    let m = GgufMeta {
+        arch: "qwen4exp".into(),
+        block_count: Some(41),
+        nextn_predict_layers: Some(1),
+        full_attention_interval: Some(4),
+        head_count: Some(16),
+        head_count_kv: Some(2),
+        embedding_length: Some(2048),
+        key_length: Some(256),
+        value_length: Some(256),
+        vocab_size: Some(248_320),
+        expert_count: Some(256),
+        ssm: Some(enginex_hub::gguf::SsmMeta {
+            conv_kernel: 4,
+            state_size: 128,
+            group_count: 16,
+            time_step_rank: 32,
+            inner_size: 4096,
+        }),
+        ..Default::default()
+    };
+    let gib = |g: f64| (g * (1u64 << 30) as f64) as u64;
+    let input = |engram| FitInput {
+        meta: &m,
+        weights_bytes: gib(11.06 + 10.73),
+        mmproj_bytes: 0,
+        ctx: 262_144,
+        parallel: 1,
+        kv: KvType::Q8_0,
+        fit_target_mib: 1024,
+        draft_bytes: 0,
+        flash_attn: true,
+        ubatch: 0,
+        mtp: true,
+        engram_bytes: engram,
+    };
+    let with = estimate(&input(gib(10.73)), &CARDS);
+    assert_eq!(with.verdict, Verdict::Fits, "{with:?}");
+    assert_eq!(with.engram_mib, 10_987);
+    // Compté sur les cartes (avant le correctif) : 256k ne passait pas.
+    let without = estimate(&input(0), &CARDS);
+    assert_ne!(without.verdict, Verdict::Fits, "{without:?}");
 }

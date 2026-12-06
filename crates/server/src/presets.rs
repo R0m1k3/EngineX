@@ -165,6 +165,11 @@ pub async fn create_auto(state: &AppState, model_id: i64) -> anyhow::Result<i64>
     // Couches MTP dans le GGUF : brouillon MTP actif d'office (désactivable).
     if meta.has_mtp() {
         s.spec.draft = DraftKind::Mtp;
+        // Qwen4 : 2 jetons par étape (mesures d'Unsloth : acceptation 0,68 à
+        // 2, 0,5 à 3 ; 3 et 4 plus lents que 2).
+        if meta.arch == "qwen4exp" {
+            s.spec.draft_max = 2;
+        }
     }
     // Modèle dense qui ne tient pas : contexte réduit (jusqu'à 16k) plutôt
     // que des couches calculées par le processeur.

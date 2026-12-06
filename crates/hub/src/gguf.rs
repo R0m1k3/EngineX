@@ -78,6 +78,19 @@ pub struct GgufMeta {
     /// État des couches récurrentes (`ssm.*`) : taille fixe par séquence.
     #[serde(default)]
     pub ssm: Option<SsmMeta>,
+    /// Table n-gram (« engram » de Qwen4, tenseur `per_layer_token_embd`) :
+    /// llama.cpp la garde en RAM et la lit sur disque à la demande, hors VRAM.
+    /// Octets du tenseur, tous fragments confondus.
+    #[serde(default)]
+    pub engram_bytes: Option<u64>,
+    /// Début du tenseur engram dans son fichier quand il en est le dernier :
+    /// sa taille vient alors de celle du fichier (`with_file_len`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram_start: Option<u64>,
+    /// Embeddings par couche (`embedding_length_per_layer_input`) : le GGUF
+    /// peut porter une table engram, à chercher dans tous ses fragments.
+    #[serde(default)]
+    pub per_layer_embd: bool,
     /// Clés `general.sampling.*` (suffixe → valeur).
     pub sampling: BTreeMap<String, f64>,
 }
@@ -122,7 +135,21 @@ impl Value {
 }
 
 struct Reader<R> {
+    r: Counting<R>,
+}
+
+/// Compte les octets lus : la fin de l'en-tête donne le début des poids.
+struct Counting<R> {
     r: R,
+    n: u64,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let k = self.r.read(buf)?;
+        self.n += k as u64;
+        Ok(k)
+    }
 }
 
 impl<R: Read> Reader<R> {
@@ -226,7 +253,9 @@ impl<R: Read> Reader<R> {
 
 /// Lit l'en-tête et les métadonnées d'un flux GGUF.
 pub fn parse(r: impl Read) -> Result<GgufMeta, GgufError> {
-    let mut rd = Reader { r };
+    let mut rd = Reader {
+        r: Counting { r, n: 0 },
+    };
     if &rd.bytes::<4>()? != MAGIC {
         return Err(GgufError::NotGguf);
     }
@@ -252,33 +281,83 @@ pub fn parse(r: impl Read) -> Result<GgufMeta, GgufError> {
         kv.insert(key, v);
     }
     let mut meta = meta_from(&kv);
-    // Table des tenseurs : seuls les noms comptent. Un flux coupé ici (en-tête
-    // partiel lu sur HF) laisse simplement `mtp_block` inconnu.
-    meta.mtp_block = mtp_block(&mut rd, tensors).unwrap_or(None);
+    let alignment = kv
+        .get("general.alignment")
+        .and_then(Value::as_u64)
+        .filter(|a| *a > 0)
+        .unwrap_or(32);
+    // Table des tenseurs : noms et décalages. Un flux coupé ici (en-tête
+    // partiel lu sur HF) laisse simplement `mtp_block` et l'engram inconnus.
+    if let Ok(t) = scan_tensors(&mut rd, tensors) {
+        meta.mtp_block = t.mtp_block;
+        if let Some(start) = t.engram {
+            // Taille = écart jusqu'au tenseur suivant ; dernier du fichier :
+            // jusqu'à la fin, connue avec la taille du fichier.
+            match t.offsets.iter().copied().filter(|o| *o > start).min() {
+                Some(next) => meta.engram_bytes = Some(next - start),
+                None => meta.engram_start = Some(rd.r.n.div_ceil(alignment) * alignment + start),
+            }
+        }
+    }
     Ok(meta)
 }
 
-fn mtp_block<R: Read>(rd: &mut Reader<R>, tensors: u64) -> Result<Option<u64>, GgufError> {
-    let mut best = None;
+/// Tenseur de la table n-gram (« engram » de Qwen4).
+pub const ENGRAM_TENSOR: &str = "per_layer_token_embd.weight";
+
+struct Tensors {
+    mtp_block: Option<u64>,
+    /// Décalage du tenseur engram dans la zone des poids.
+    engram: Option<u64>,
+    offsets: Vec<u64>,
+}
+
+fn scan_tensors<R: Read>(rd: &mut Reader<R>, tensors: u64) -> Result<Tensors, GgufError> {
+    let mut t = Tensors {
+        mtp_block: None,
+        engram: None,
+        offsets: Vec::new(),
+    };
     for _ in 0..tensors.min(MAX_KV) {
         let name = rd.string()?;
         let dims = rd.u32()?;
         if dims > 8 {
             return Err(GgufError::TooLarge("dimensions de tenseur"));
         }
-        rd.skip(u64::from(dims) * 8 + 4 + 8)?;
+        rd.skip(u64::from(dims) * 8 + 4)?;
+        let offset = rd.u64()?;
+        t.offsets.push(offset);
+        if name == ENGRAM_TENSOR {
+            t.engram = Some(offset);
+        }
         let n = name
             .strip_prefix("blk.")
             .and_then(|r| r.strip_suffix(".nextn.eh_proj.weight"))
             .and_then(|n| n.parse::<u64>().ok());
         if let Some(n) = n {
-            best = best.max(Some(n));
+            t.mtp_block = t.mtp_block.max(Some(n));
         }
     }
-    Ok(best)
+    Ok(t)
 }
 
 impl GgufMeta {
+    /// Complète la taille de l'engram, dernier tenseur de son fichier, avec
+    /// la taille de ce fichier.
+    pub fn with_file_len(mut self, len: u64) -> Self {
+        if self.engram_bytes.is_none()
+            && let Some(start) = self.engram_start
+        {
+            self.engram_bytes = len.checked_sub(start).filter(|b| *b > 0);
+        }
+        self
+    }
+
+    /// Octets de poids chargés sur les cartes : tout le GGUF sauf l'engram.
+    pub fn gpu_weights(&self, file_bytes: u64) -> u64 {
+        file_bytes.saturating_sub(self.engram_bytes.unwrap_or(0))
+    }
+
     /// MTP utilisable : la clé `nextn_predict_layers` ET le tenseur du dernier
     /// bloc (même règle que Loki).
     pub fn has_mtp(&self) -> bool {
@@ -294,6 +373,9 @@ pub fn read_shards(paths: &[std::path::PathBuf]) -> Result<GgufMeta, GgufError> 
     for p in &paths[1..] {
         if let Ok(m) = read_file(p) {
             meta.mtp_block = meta.mtp_block.max(m.mtp_block);
+            if let Some(b) = m.engram_bytes {
+                meta.engram_bytes = Some(meta.engram_bytes.unwrap_or(0) + b);
+            }
         }
     }
     Ok(meta)
@@ -302,7 +384,8 @@ pub fn read_shards(paths: &[std::path::PathBuf]) -> Result<GgufMeta, GgufError> 
 /// Lit les métadonnées d'un fichier local.
 pub fn read_file(path: &Path) -> Result<GgufMeta, GgufError> {
     let f = std::fs::File::open(path).map_err(|e| GgufError::Io(e.to_string()))?;
-    parse(io::BufReader::with_capacity(1 << 20, f))
+    let len = f.metadata().map_err(|e| GgufError::Io(e.to_string()))?.len();
+    Ok(parse(io::BufReader::with_capacity(1 << 20, f))?.with_file_len(len))
 }
 
 fn meta_from(kv: &HashMap<String, Value>) -> GgufMeta {
@@ -338,6 +421,9 @@ fn meta_from(kv: &HashMap<String, Value>) -> GgufMeta {
         expert_used_count: a("expert_used_count").filter(|n| *n > 0),
         nextn_predict_layers: a("nextn_predict_layers").filter(|n| *n > 0),
         mtp_block: None,
+        engram_bytes: None,
+        engram_start: None,
+        per_layer_embd: a("embedding_length_per_layer_input").is_some(),
         full_attention_interval: a("full_attention_interval").filter(|n| *n > 1),
         ssm: (|| {
             Some(SsmMeta {

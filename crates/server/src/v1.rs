@@ -203,11 +203,23 @@ async fn queue_slot(state: &AppState, caller: Option<&Caller>) -> Result<Option<
 
 // ---- Preset actif ----
 
-/// Réflexion du preset pour la traduction (budget réglé ensuite par requête).
-fn think(s: &PresetSettings) -> enginex_oai::Think {
+/// Réflexion du preset pour la traduction (budget réglé ensuite par requête),
+/// avec les niveaux d'effort du gabarit relevés au chargement.
+fn think(state: &AppState, p: &Active) -> enginex_oai::Think {
+    let levels = state
+        .0
+        .probe
+        .lock()
+        .expect("sonde")
+        .as_ref()
+        .filter(|x| x.preset_id == p.id)
+        .map_or(0, |x| {
+            enginex_oai::effort_mask(x.effort_levels.iter().map(String::as_str))
+        });
     enginex_oai::Think {
-        on: s.reasoning == enginex_engine::args::Reasoning::On,
-        budget: s.reasoning_budget,
+        on: p.settings.reasoning == enginex_engine::args::Reasoning::On,
+        budget: p.settings.reasoning_budget,
+        levels,
     }
 }
 
@@ -502,7 +514,7 @@ pub async fn responses(
         sampling: p.as_ref().map(|p| p.settings.sampling.clone()).unwrap_or_default(),
         // Sans preset la requête finit en 503 : ne pas refuser ses images avant.
         vision: p.as_ref().is_none_or(|p| p.vision),
-        think: p.as_ref().map(|p| think(&p.settings)).unwrap_or_default(),
+        think: p.as_ref().map(|p| think(&state, p)).unwrap_or_default(),
     };
     let translated = match enginex_oai::parse_and_translate(&body, &ctx(&preset)) {
         Ok(t) => t,
@@ -624,7 +636,7 @@ async fn relay_served(
                 model_name: p.name.clone(),
                 sampling: p.settings.sampling.clone(),
                 vision: p.vision,
-                think: think(&p.settings),
+                think: think(state, &p),
             };
             match enginex_oai::parse_and_translate(raw, &ctx) {
                 Ok(t) => t.body,

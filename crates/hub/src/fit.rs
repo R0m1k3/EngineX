@@ -75,6 +75,9 @@ pub struct FitInput<'a> {
     pub ubatch: u64,
     /// Brouillon MTP : un contexte de plus (KV d'une couche, tampons).
     pub mtp: bool,
+    /// Table n-gram (engram) comprise dans `weights_bytes` : llama.cpp la
+    /// garde en RAM et la lit sur disque à la demande, jamais sur les cartes.
+    pub engram_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +114,9 @@ pub struct FitReport {
     /// Masque d'attention d'Inkling 2, réservé sur la première carte.
     #[serde(default)]
     pub mask_mib: u64,
+    /// Table n-gram (engram) laissée sur disque, lue à la demande.
+    #[serde(default)]
+    pub engram_mib: u64,
 }
 
 /// Octets du cache KV pour `ctx × parallel` jetons, `None` si les
@@ -147,6 +153,7 @@ pub fn estimate(input: &FitInput, cards: &[CardVram]) -> FitReport {
         cpu_mib: 0,
         no_fa_mib: 0,
         mask_mib: 0,
+        engram_mib: input.engram_bytes / MIB,
     };
     let Some(kv) = kv_bytes(input.meta, input.ctx, input.parallel, input.kv) else {
         return unknown(0);
@@ -160,7 +167,8 @@ pub fn estimate(input: &FitInput, cards: &[CardVram]) -> FitReport {
     if total_avail == 0 {
         return unknown(kv / MIB);
     }
-    let layer = input.weights_bytes / layers;
+    let weights = input.weights_bytes.saturating_sub(input.engram_bytes);
+    let layer = weights / layers;
     let ub = if input.ubatch == 0 { UBATCH } else { input.ubatch };
     let vocab = input.meta.vocab_size.unwrap_or(VOCAB_FALLBACK);
     let logits = ub * vocab * 4;
@@ -183,7 +191,7 @@ pub fn estimate(input: &FitInput, cards: &[CardVram]) -> FitReport {
         .iter()
         .enumerate()
         .map(|(i, &a)| {
-            let mut need = share(input.weights_bytes + input.draft_bytes, a)
+            let mut need = share(weights + input.draft_bytes, a)
                 + layer
                 + share(kv, a)
                 + compute
@@ -226,5 +234,6 @@ pub fn estimate(input: &FitInput, cards: &[CardVram]) -> FitReport {
         cpu_mib,
         no_fa_mib: no_fa.div_ceil(MIB),
         mask_mib: mask.div_ceil(MIB),
+        engram_mib: input.engram_bytes / MIB,
     }
 }

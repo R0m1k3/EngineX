@@ -204,6 +204,7 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
         mmproj: mmproj.as_deref(),
         draft: draft.as_deref(),
         has_mtp,
+        engram: meta.engram_bytes.is_some(),
         port: state.config().llama_port,
         caps,
         extra_margin_mib,
@@ -219,7 +220,8 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
         .start(LaunchSpec {
             bin,
             argv,
-            model_bytes: m.size_bytes.max(1) as u64,
+            // L'engram reste sur disque : hors de la progression du chargement.
+            model_bytes: meta.gpu_weights(m.size_bytes.max(0) as u64).max(1),
             preset_id: id,
             env,
             fallback_argv,
@@ -262,11 +264,23 @@ fn watch_engine(state: &AppState) {
                     let build = props
                         .as_ref()
                         .and_then(|p| p.get("build_info")?.as_str().map(str::to_string));
+                    let effort_levels = props
+                        .as_ref()
+                        .and_then(|p| {
+                            p.pointer("/chat_template_caps/reasoning_effort_levels")?
+                                .as_array()
+                                .cloned()
+                        })
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
                     *s.0.probe.lock().expect("sonde") = Some(EngineProbe {
                         preset_id,
                         n_ctx,
                         tools_ok: tools,
                         build,
+                        effort_levels,
                     });
                 }
                 EngineState::Stopped => measure_vram_others(&s).await,

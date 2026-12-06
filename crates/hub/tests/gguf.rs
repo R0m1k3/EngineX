@@ -6,7 +6,7 @@ use enginex_hub::gguf::{GgufError, is_mmproj, parse, read_file, read_shards};
 struct Gguf {
     kv: Vec<u8>,
     n: u64,
-    tensors: Vec<String>,
+    tensors: Vec<(String, u64)>,
 }
 
 impl Gguf {
@@ -64,8 +64,11 @@ impl Gguf {
         }
         self
     }
-    fn tensor(mut self, name: &str) -> Self {
-        self.tensors.push(name.into());
+    fn tensor(self, name: &str) -> Self {
+        self.tensor_at(name, 0)
+    }
+    fn tensor_at(mut self, name: &str, offset: u64) -> Self {
+        self.tensors.push((name.into(), offset));
         self
     }
     fn bytes(&self) -> Vec<u8> {
@@ -74,14 +77,14 @@ impl Gguf {
         b.extend((self.tensors.len() as u64).to_le_bytes());
         b.extend(self.n.to_le_bytes());
         b.extend(&self.kv);
-        for t in &self.tensors {
+        for (t, offset) in &self.tensors {
             b.extend((t.len() as u64).to_le_bytes());
             b.extend(t.as_bytes());
             b.extend(2u32.to_le_bytes()); // dimensions
             b.extend(4096u64.to_le_bytes());
             b.extend(4096u64.to_le_bytes());
             b.extend(8u32.to_le_bytes()); // type
-            b.extend(0u64.to_le_bytes()); // décalage
+            b.extend(offset.to_le_bytes()); // décalage
         }
         b.extend([0u8; 64]); // table des tenseurs, poids : jamais lus
         b
@@ -240,4 +243,47 @@ fn mtp_needs_the_last_block_tensor() {
     .unwrap();
     assert!(!read_file(&a).unwrap().has_mtp());
     assert!(read_shards(&[a, b]).unwrap().has_mtp());
+}
+
+#[test]
+fn engram_size_from_offsets_or_file_length() {
+    // Suivi d'un autre tenseur : écart entre les décalages.
+    let m = parse(
+        &Gguf::new()
+            .str("general.architecture", "qwen4exp")
+            .tensor_at("token_embd.weight", 0)
+            .tensor_at("per_layer_token_embd.weight", 4096)
+            .tensor_at("output.weight", 4096 + 1000)
+            .bytes()[..],
+    )
+    .unwrap();
+    assert_eq!(m.engram_bytes, Some(1000));
+    assert_eq!(m.gpu_weights(10_000), 9000);
+    // Fragments Unsloth : le second ne contient que l'engram, sa taille vient
+    // de celle du fichier (en-tête aligné sur 32 octets).
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("m-00001-of-00002.gguf");
+    let b = dir.path().join("m-00002-of-00002.gguf");
+    std::fs::write(
+        &a,
+        Gguf::new()
+            .str("general.architecture", "qwen4exp")
+            .u32("qwen4exp.block_count", 4)
+            .tensor("blk.0.attn_q.weight")
+            .bytes(),
+    )
+    .unwrap();
+    let engram = Gguf::new().u32("split.no", 1).tensor("per_layer_token_embd.weight");
+    let mut bytes = engram.bytes();
+    bytes.truncate(bytes.len() - 64);
+    let header = bytes.len() as u64;
+    bytes.resize(header.div_ceil(32) as usize * 32, 0);
+    bytes.extend(vec![7u8; 5000]);
+    std::fs::write(&b, &bytes).unwrap();
+    assert_eq!(read_file(&a).unwrap().engram_bytes, None);
+    assert_eq!(read_file(&b).unwrap().engram_bytes, Some(5000));
+    let m = read_shards(&[a, b]).unwrap();
+    assert_eq!(m.engram_bytes, Some(5000));
+    // Modèle sans engram : tout va sur les cartes.
+    assert_eq!(parse(&qwen().bytes()[..]).unwrap().gpu_weights(10_000), 10_000);
 }

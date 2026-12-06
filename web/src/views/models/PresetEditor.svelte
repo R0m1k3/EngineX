@@ -118,6 +118,9 @@
       total_mib: 0,
       note: f.cpu_mib > 0 ? `${gb(f.cpu_mib)} Go` : 'rien',
     });
+    if (f.engram_mib) {
+      out.push({ label: 'Disque', sub: 'table engram', total_mib: 0, note: `${gb(f.engram_mib)} Go, lue à la demande` });
+    }
     return out;
   });
   // Seuil de compactage de Codex (miroir de `codex_config::compact_limit`) : contexte

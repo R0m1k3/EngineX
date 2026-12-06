@@ -146,6 +146,8 @@ export interface FitReport {
   no_fa_mib: number;
   /** Masque d'attention d'Inkling 2, sur la première carte. */
   mask_mib?: number;
+  /** Table n-gram (engram, Qwen4) laissée sur disque, lue à la demande. */
+  engram_mib?: number;
 }
 
 export interface FitResult {

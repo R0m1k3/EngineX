@@ -135,6 +135,9 @@
                     {f.report.cards.map((c, i) => `CUDA${i} ${gb(c.need_mib)} / ${gb(c.avail_mib)}`).join(', ')} Go
                   </span>
                 {/if}
+                {#if f.report.engram_mib}
+                  <span class="muted num">+ engram {gb(f.report.engram_mib)} Go sur disque</span>
+                {/if}
               {/if}
             </div>
             <Button icon={Download} disabled={r.gated} onclick={() => download(g.quant)}>Télécharger</Button>

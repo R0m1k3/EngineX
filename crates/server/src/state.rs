@@ -35,6 +35,9 @@ pub struct EngineProbe {
     pub n_ctx: Option<u64>,
     pub tools_ok: Option<bool>,
     pub build: Option<String>,
+    /// Niveaux d'effort du gabarit (`chat_template_caps.reasoning_effort_levels`).
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
 }
 
 #[derive(Clone)]

@@ -196,6 +196,8 @@ pub struct Caps {
     pub moe: bool,
     /// Budget de réflexion en jetons avec message (`--reasoning-budget-message`).
     pub budget: bool,
+    /// Lecture à la demande de grosses tables (`--lazy-mode`).
+    pub lazy: bool,
 }
 
 impl Caps {
@@ -204,12 +206,14 @@ impl Caps {
         spec: true,
         moe: true,
         budget: true,
+        lazy: true,
     };
     pub const NONE: Caps = Caps {
         fit: false,
         spec: false,
         moe: false,
         budget: false,
+        lazy: false,
     };
 }
 
@@ -222,6 +226,8 @@ pub struct Launch<'a> {
     pub draft: Option<&'a Path>,
     /// Le GGUF contient des couches MTP.
     pub has_mtp: bool,
+    /// Le GGUF contient une table engram (`per_layer_token_embd`, Qwen4).
+    pub engram: bool,
     pub port: u16,
     pub caps: Caps,
     /// Marge VRAM ajoutée à `fit_target_mib` (brouillon, que `--fit` ne
@@ -315,6 +321,16 @@ pub fn build_argv(p: &PresetSettings, l: &Launch) -> Vec<String> {
     }
     if let Some(u) = p.ubatch {
         a.extend(["-ub".into(), u.to_string()]);
+    }
+    // Table engram (Qwen4) : en RAM, lue sur disque à la demande (réglage
+    // d'Unsloth). llama.cpp le fait déjà par défaut (tenseur d'entrée,
+    // `--lazy-mode auto` au-delà de 4 Gio) : on l'impose quelle que soit la
+    // taille de la table.
+    if l.engram {
+        a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
+        if l.caps.lazy {
+            a.extend(["--lazy-mode".into(), "on".into()]);
+        }
     }
     if let (true, Some(mm)) = (p.mmproj, l.mmproj) {
         a.extend(["--mmproj".into(), mm.display().to_string()]);
