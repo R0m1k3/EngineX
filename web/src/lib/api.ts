@@ -347,6 +347,37 @@ export const rollbackVersion = () => request('POST', '/api/engine/versions/rollb
 export const deleteVersion = (tag: string) => request('DELETE', `/api/engine/versions/${q(tag)}`);
 export const setAutoUpdate = (on: boolean) => request<{ on: boolean }>('PUT', '/api/engine/auto-update', { on });
 
+// ---- Mise à jour de l'appli (dans le conteneur) ----
+
+export interface AppVersion {
+  build: number;
+  revision: string;
+  /** Build du binaire de l'image (celui qui lance l'appli). */
+  image_build: number;
+  /** Vrai si l'appli tourne depuis une mise à jour et non depuis l'image. */
+  from_update: boolean;
+  auto: boolean;
+  latest: { build: number; revision: string; min_image_build: number; blocked: boolean } | null;
+  /** Build téléchargé, appliqué dès qu'aucun tour ne tourne. */
+  pending: number | null;
+  previous: number | null;
+  skipped: number[];
+  last_check: { at: number; ok: boolean; message: string } | null;
+  updating: boolean;
+}
+
+export const appVersion = () => request<AppVersion>('GET', '/api/app/version');
+export const appCheck = () => request<AppVersion>('POST', '/api/app/check');
+export const appUpdate = () => request<{ started: boolean }>('POST', '/api/app/update');
+export const appRollback = () => request<{ restarting: boolean }>('POST', '/api/app/rollback');
+export const appAuto = (enabled: boolean) => request<{ enabled: boolean }>('PUT', '/api/app/auto', { enabled });
+/** Build en cours d'après `/api/health` ; `null` si le serveur ne répond pas (redémarrage). */
+export const appHealthBuild = (): Promise<number | null> =>
+  fetch('/api/health', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => (d && typeof d.build === 'number' ? (d.build as number) : null))
+    .catch(() => null);
+
 // ---- API pour EX ----
 
 export interface ApiKey {

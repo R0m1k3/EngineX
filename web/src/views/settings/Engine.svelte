@@ -12,6 +12,7 @@
   import ProgressBar from '../../lib/ui/ProgressBar.svelte';
   import Section from './Section.svelte';
   import Note from './Note.svelte';
+  import AppUpdate from './AppUpdate.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
     versions, engine, checkVersion, installVersion, useVersion, rollbackVersion, deleteVersion, setAutoUpdate,
@@ -75,6 +76,8 @@
 {#if error}<div class="err"><Note tone="danger">{error}</Note></div>{/if}
 
 {#if v && info}
+  <AppUpdate />
+
   <Section title="Mise à jour automatique" text="Une nouvelle version n’est installée qu’au repos : 10 min sans requête.">
     <Switch checked={info.auto_update} disabled={v.env_override} onchange={(c) => run(() => setAutoUpdate(c))}>
       Installer les nouvelles versions de llama.cpp toute seule
