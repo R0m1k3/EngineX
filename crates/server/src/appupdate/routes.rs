@@ -18,6 +18,10 @@ use crate::{
 async fn view(state: &AppState) -> Value {
     let c = state.config();
     let dir = app_dir(state);
+    // `last_check` avant `latest` : un contrôle qui finit entre les deux lectures
+    // ne doit pas montrer son résultat sans la version trouvée.
+    let last_check = last_check(state).await;
+    let auto = auto_enabled(state).await;
     let latest = cached_latest(state).map(|r| {
         let mut v = serde_json::to_value(&r).expect("json");
         v["blocked"] = json!(blocked(state, r.min_image_build));
@@ -33,12 +37,12 @@ async fn view(state: &AppState) -> Value {
         "revision": build_info::REVISION,
         "image_build": c.image_build,
         "from_update": build_info::running_from_update(),
-        "auto": auto_enabled(state).await,
+        "auto": auto,
         "latest": latest,
         "pending": pending(state),
         "previous": previous,
         "skipped": launcher::read_skipped(&dir),
-        "last_check": last_check(state).await,
+        "last_check": last_check,
         "updating": state.0.app.job.load(Ordering::SeqCst),
     })
 }
