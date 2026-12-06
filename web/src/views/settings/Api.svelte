@@ -96,9 +96,11 @@
 <Section title="Clés d’API" text="EX et les autres clients OpenAI s’identifient avec une clé. Sa valeur n’est montrée qu’à la création.">
   <p class="hint">Adresse : <code>{config?.base_url ?? '/v1'}</code>. Une clé perdue se remplace par une nouvelle.</p>
   <form class="newkey" onsubmit={create}>
-    <Input label="Nom de la clé" bind:value={name} placeholder="ex-portable" maxlength={50} required />
+    <div class="newrow">
+      <Input label="Nom de la clé" bind:value={name} placeholder="ex-portable" maxlength={50} required />
+      <Button type="submit" variant="primary" icon={Plus} disabled={!name.trim()}>Nouvelle clé</Button>
+    </div>
     <Switch checked={admin} onchange={(c) => (admin = c)}>Administration (accès complet à EngineX, à garder comme un mot de passe)</Switch>
-    <Button type="submit" variant="primary" icon={Plus} disabled={!name.trim()}>Nouvelle clé</Button>
   </form>
   {#if created}
     <div class="created" role="status">
@@ -153,8 +155,9 @@
 <style>
   .err { padding: var(--s4) var(--s6) 0; }
   .hint { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
-  .newkey { display: flex; gap: var(--s2); align-items: flex-end; max-width: 520px; }
-  .newkey > :global(.f) { flex: 1; }
+  .newkey { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s2); max-width: 520px; }
+  .newrow { display: flex; gap: var(--s2); align-items: flex-end; align-self: stretch; }
+  .newrow > :global(.f) { flex: 1; }
   .created {
     display: flex;
     flex-direction: column;
