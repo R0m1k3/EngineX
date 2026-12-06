@@ -41,11 +41,45 @@ pub(super) fn waits_on_user(st: &HubState) -> bool {
     blocks_idle(st) || st.skill.as_ref().is_some_and(|c| c.waiting > 0)
 }
 
-fn unwait(st: &mut HubState, key: &str) {
-    if let Some(c) = st.skill.as_mut()
-        && c.key == key
-    {
+/// Appel dans la boucle d'attente d'une carte `skill:` : retiré du compteur à
+/// sa sortie, normale ou non (le futur de la requête HTTP est jeté quand Codex
+/// abandonne l'appel). Le dernier à partir traite une réponse restée sans
+/// preneur, comme `answer` sans appel en attente.
+struct Waiter<'a> {
+    hub: &'a Hub,
+    state: AppState,
+    key: String,
+    done: bool,
+}
+
+impl Waiter<'_> {
+    /// Sortie, sous le verrou (une seule fois) : rend le contenu d'un accord
+    /// resté sans preneur, à enregistrer.
+    fn leave(&mut self, st: &mut HubState) -> Option<Prepared> {
+        if std::mem::replace(&mut self.done, true) {
+            return None;
+        }
+        let c = st.skill.as_mut().filter(|c| c.key == self.key)?;
         c.waiting = c.waiting.saturating_sub(1);
+        if c.waiting > 0 {
+            return None;
+        }
+        let ok = st.consents.remove(&self.key)?;
+        let card = st.skill.take();
+        if ok { card.and_then(|c| c.prepared) } else { None }
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let hub = self.hub;
+        let p = self.leave(&mut hub.st.lock().expect("verrou"));
+        if let Some(p) = p {
+            spawn_save(&self.state, &hub.id, p);
+        }
     }
 }
 
@@ -157,6 +191,13 @@ impl Hub {
             }
             ask
         };
+        // Aucun point d'attente entre l'incrément et le garde.
+        let mut w = Waiter {
+            hub: self,
+            state: state.clone(),
+            key: key.to_string(),
+            done: false,
+        };
         if let Some((rid, stale)) = ask {
             for old in stale {
                 self.emit("request_resolved", json!({ "rid": old }));
@@ -173,22 +214,26 @@ impl Hub {
             // Dernier contrôle et retrait du drapeau d'attente dans la même
             // section critique : une réponse est soit vue ici, soit traitée
             // par `answer` comme sans appel en attente.
-            let mut st = self.st.lock().expect("verrou");
-            if let Some(c) = taken(&mut st) {
-                unwait(&mut st, key);
-                return c;
+            let (out, orphan) = {
+                let mut st = self.st.lock().expect("verrou");
+                let out = if let Some(c) = taken(&mut st) {
+                    c
+                } else if !st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
+                    // Carte partie entre-temps (tour interrompu…). Une carte
+                    // `skill:` remplacée par un contenu plus récent n'est pas un refus.
+                    let replaced = key.starts_with(SKILL_KEY) && st.requests.iter().any(is_skill);
+                    Err(if replaced { Consent::Pending } else { Consent::No })
+                } else if Instant::now() >= until {
+                    Err(Consent::Pending)
+                } else {
+                    continue;
+                };
+                (out, w.leave(&mut st))
+            };
+            if let Some(p) = orphan {
+                spawn_save(state, &self.id, p);
             }
-            // Carte partie entre-temps (tour interrompu…). Une carte `skill:`
-            // remplacée par un contenu plus récent n'est pas un refus.
-            if !st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
-                unwait(&mut st, key);
-                let replaced = key.starts_with(SKILL_KEY) && st.requests.iter().any(is_skill);
-                return Err(if replaced { Consent::Pending } else { Consent::No });
-            }
-            if Instant::now() >= until {
-                unwait(&mut st, key);
-                return Err(Consent::Pending);
-            }
+            return out;
         }
     }
 
@@ -228,8 +273,7 @@ impl Hub {
                 drop(st);
                 self.emit("request_resolved", json!({ "rid": rid }));
                 if let Some(p) = save {
-                    let (state, sid) = (state.clone(), self.id.clone());
-                    tokio::spawn(async move { save_accepted(&state, &sid, p).await });
+                    spawn_save(state, &self.id, p);
                 }
                 return Ok(());
             }
@@ -243,6 +287,17 @@ impl Hub {
             .map_err(|e| ApiError::Internal(anyhow::anyhow!("réponse à Codex : {e}")))?;
         self.emit("request_resolved", json!({ "rid": rid }));
         Ok(())
+    }
+}
+
+/// Lance l'enregistrement d'une carte acceptée sans appel pour le faire.
+fn spawn_save(state: &AppState, sid: &str, p: Prepared) {
+    let (state, sid) = (state.clone(), sid.to_string());
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => {
+            rt.spawn(async move { save_accepted(&state, &sid, p).await });
+        }
+        Err(_) => tracing::error!("session {sid} : compétence acceptée non enregistrée (arrêt d'EngineX)"),
     }
 }
 

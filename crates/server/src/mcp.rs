@@ -818,7 +818,17 @@ async fn skill_save(state: &AppState, who: &Caller, hub: &bridge::Hub, args: &Va
         return Ok(t);
     }
     match hub.consent_skill(state, prepared).await {
-        Ok(p) => save::commit(state, &who.session_id, p).await,
+        // Dans une tâche : l'accord est consommé, l'enregistrement doit aller
+        // au bout même si Codex abandonne l'appel.
+        Ok(p) => {
+            let (st, sid) = (state.clone(), who.session_id.clone());
+            tokio::spawn(async move { save::commit(&st, &sid, p).await })
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!("skill_save : enregistrement interrompu : {e}");
+                    Err("erreur interne d'EngineX".into())
+                })
+        }
         Err(bridge::Consent::Pending) => Err(save::PENDING.into()),
         Err(c) => Err(consent_text(c, save::ELSE_DO).err().unwrap_or_default()),
     }

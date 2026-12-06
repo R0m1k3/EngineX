@@ -1029,3 +1029,83 @@ async fn accepted_always_skill_reaches_the_next_session() {
     assert!(instr.contains("dates en ISO"), "{instr}");
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
+
+/// `skill_save` dans une tâche, comme le futur de la requête HTTP que Codex
+/// peut abandonner (`abort` = connexion fermée).
+fn spawn_skill_save(e: &Env, key: &str, args: Value) -> tokio::task::JoinHandle<Value> {
+    let (router, key) = (e.router.clone(), key.to_string());
+    tokio::spawn(async move {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "skill_save", "arguments": args}});
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "enginex:8090")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = router.oneshot(req).await.unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    })
+}
+
+async fn wait_for_waiter(hub: &enginex_server::bridge::Hub) {
+    for _ in 0..100 {
+        if hub.waiting_on_user() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("aucun appel en attente");
+}
+
+/// L'appel est abandonné pendant l'attente : il ne compte plus comme en
+/// attente, et l'accord donné ensuite enregistre la compétence une fois.
+#[tokio::test]
+async fn skill_call_dropped_while_waiting_then_accept_saves() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "appel abandonné");
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    let call = spawn_skill_save(&e, &key, json!({"names": ["demo"]}));
+    wait_for_waiter(&hub).await;
+    call.abort();
+    let _ = call.await;
+    assert!(!hub.waiting_on_user());
+    let reqs = pending(&e, &sid);
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    hub.answer(
+        &e.state,
+        reqs[0]["rid"].as_str().unwrap(),
+        json!({"decision": "accept"}),
+    )
+    .unwrap();
+    wait_saved(&e, "demo", "appel abandonné").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(versions_of(&e, "demo").await.len(), 1);
+    assert!(pending(&e, &sid).is_empty());
+    assert!(!hub.waiting_on_user());
+}
+
+/// Accord rangé pour l'appel en attente, puis appel abandonné avant de l'avoir
+/// vu : la compétence est enregistrée une fois quand même.
+#[tokio::test]
+async fn skill_accept_then_call_dropped_saves_once() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "accord puis abandon");
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    let call = spawn_skill_save(&e, &key, json!({"names": ["demo"]}));
+    wait_for_waiter(&hub).await;
+    let rid = pending(&e, &sid)[0]["rid"].as_str().unwrap().to_string();
+    hub.answer(&e.state, &rid, json!({"decision": "accept"})).unwrap();
+    call.abort();
+    let _ = call.await;
+    wait_saved(&e, "demo", "accord puis abandon").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(versions_of(&e, "demo").await.len(), 1);
+    assert!(pending(&e, &sid).is_empty());
+    assert!(!hub.waiting_on_user());
+}
