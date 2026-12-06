@@ -3,6 +3,7 @@
 //! livrées (`memory`, `memory-compaction`) sont posées au démarrage si elles
 //! manquent, jamais écrasées.
 
+pub mod stage;
 pub mod store;
 
 use std::{
@@ -33,13 +34,13 @@ pub const SHIPPED: &[(&str, &str)] = &[
 ];
 
 const DISABLED_KEY: &str = "skills.disabled";
-const MAX_SKILL: usize = 64 * 1024;
+pub(crate) const MAX_SKILL: usize = 64 * 1024;
 
 pub fn dir(state: &AppState) -> PathBuf {
     state.config().data_dir.join("workspace/skills")
 }
 
-fn valid_name(n: &str) -> bool {
+pub(crate) fn valid_name(n: &str) -> bool {
     slugify(n).as_deref() == Some(n)
 }
 
