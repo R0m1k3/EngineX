@@ -354,3 +354,39 @@ async fn unreadable_before_history_version_is_skipped() {
     assert_eq!(vs[0].author, "michael");
     assert!(!root.join("demo/img.png").exists());
 }
+
+#[tokio::test]
+async fn put_keeps_top_level_dot_entries_out_of_versions() {
+    let e = env().await;
+    let root = e.dir.path().join("data/workspace/skills");
+    std::fs::create_dir_all(root.join("demo/.git/refs")).unwrap();
+    std::fs::write(root.join("demo/SKILL.md"), DEMO).unwrap();
+    std::fs::write(root.join("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(root.join("demo/.git/refs/x"), [0xff, 0]).unwrap();
+    std::fs::write(root.join("demo/.env"), "A=1").unwrap();
+    let v2 = DEMO.replace("# Demo", "# Demo v2");
+    for content in [&v2, &DEMO.to_string()] {
+        let r = e.send("PUT", "/api/skills/demo", json!({"content": content})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(
+            std::fs::read_to_string(root.join("demo/.git/HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        assert_eq!(std::fs::read(root.join("demo/.git/refs/x")).unwrap(), [0xff, 0]);
+        assert_eq!(std::fs::read_to_string(root.join("demo/.env")).unwrap(), "A=1");
+    }
+    assert_eq!(e.get("/api/skills/demo").await.body["content"], DEMO);
+    let vs = enginex_server::skills::store::versions(&e.state, "demo");
+    assert_eq!(vs.len(), 3);
+    for v in vs {
+        let d = root.join(format!(".versions/demo/{}/tree", v.id));
+        assert!(!d.join(".git").exists() && !d.join(".env").exists(), "{d:?}");
+    }
+    // Rien ne traîne à la racine (corbeille, dossier temporaire).
+    let stray: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|n| n.starts_with(".tmp-") || n.starts_with(".trash-"))
+        .collect();
+    assert!(stray.is_empty(), "{stray:?}");
+}

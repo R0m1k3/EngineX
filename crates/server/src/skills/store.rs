@@ -167,7 +167,31 @@ fn record(state: &AppState, name: &str, files: &Files, author: &str) -> io::Resu
     Ok(id)
 }
 
-/// Écrit la compétence `name` (arbre complet) et enregistre sa version.
+/// Reporte dans le nouveau dossier les entrées de premier niveau en point de
+/// l'ancien (`.git` d'une compétence clonée…), par `rename` : jamais lues ni
+/// gardées dans les versions, mais pas effacées par une écriture.
+fn carry_dot_entries(old: &Path, new: &Path) {
+    let Ok(entries) = std::fs::read_dir(old) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let to = new.join(&name);
+        if std::fs::symlink_metadata(&to).is_ok() {
+            tracing::warn!("compétence : {} déjà présent, ancien non reporté", to.display());
+            continue;
+        }
+        if let Err(e) = std::fs::rename(entry.path(), &to) {
+            tracing::warn!("compétence : {} non reporté : {e}", to.display());
+        }
+    }
+}
+
+/// Écrit la compétence `name` (arbre complet, entrées de premier niveau en
+/// point de l'ancien dossier reportées) et enregistre sa version.
 pub async fn save(state: &AppState, name: &str, files: &Files, author: &str) -> io::Result<i64> {
     let _guard = LOCK.lock().await;
     let root = dir(state);
@@ -206,6 +230,7 @@ pub async fn save(state: &AppState, name: &str, files: &Files, author: &str) -> 
         return Err(e);
     }
     if existing {
+        carry_dot_entries(&trash, &target);
         let _ = std::fs::remove_dir_all(&trash);
     }
     record(state, name, files, author)
