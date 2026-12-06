@@ -919,9 +919,58 @@ export interface Skill {
   valid: boolean;
   shipped: boolean;
   enabled: boolean;
+  /** Dans la liste « toujours actives » (instructions de chaque tour). */
+  always: boolean;
+  /** Entre réellement dans le bloc (sous le plafond). */
+  always_included: boolean;
 }
 
-export const skills = () => request<{ skills: Skill[] }>('GET', '/api/skills').then((r) => r.skills);
+export interface SkillList {
+  skills: Skill[];
+  always_bytes: number;
+  always_max: number;
+}
+
+export interface SkillVersion {
+  id: number;
+  author: string;
+  files: number;
+  bytes: number;
+}
+
+export interface SkillReviewFile {
+  path: string;
+  change: 'new' | 'modified' | 'removed' | 'unchanged';
+  bytes: number;
+  script: boolean;
+  text?: string;
+  diff?: string;
+}
+
+export interface SkillReviewItem {
+  name: string;
+  status: 'new' | 'modified' | 'unchanged';
+  files: SkillReviewFile[];
+  ignored: string[];
+  scripts: string[];
+  skill_md_bytes: number;
+}
+
+export interface SkillAlways {
+  name: string;
+  bytes: number;
+  included: boolean;
+}
+
+export const skills = () => request<SkillList>('GET', '/api/skills');
+export const setSkillAlways = (name: string, always: boolean) =>
+  request('PUT', `/api/skills/${q(name)}/always`, { always });
+export const skillVersions = (name: string) =>
+  request<{ versions: SkillVersion[] }>('GET', `/api/skills/${q(name)}/versions`).then((r) => r.versions);
+export const skillVersion = (name: string, id: number) =>
+  request<{ files: Record<string, string> }>('GET', `/api/skills/${q(name)}/versions/${id}`);
+export const restoreSkill = (name: string, id: number) =>
+  request<{ ok: boolean; version: number }>('POST', `/api/skills/${q(name)}/versions/${id}/restore`, {});
 export const skill = (name: string) =>
   request<{ name: string; content: string; shipped: boolean; enabled: boolean }>('GET', `/api/skills/${q(name)}`);
 export const saveSkill = (name: string, content: string) => request('PUT', `/api/skills/${q(name)}`, { content });
@@ -1387,6 +1436,8 @@ export interface BenchRunSummary {
   preset_id: number;
   preset: string;
   status: 'running' | 'done' | 'stopped';
+  /** Série lancée avec les compétences activées. */
+  skills: boolean;
   started_at: number;
   finished_at: number | null;
   summary: BenchSummary;
@@ -1399,6 +1450,7 @@ export interface BenchRun extends BenchRunSummary {
 export interface BenchCompare {
   preset_id: number;
   preset: string;
+  skills: boolean;
   runs: number;
   summary: BenchSummary;
   cases: { key: string; samples: number; result: number | null; passed: number; visual: number | null }[];
@@ -1407,7 +1459,8 @@ export interface BenchCompare {
 export const benchCases = () => request<BenchCaseDef[]>('GET', '/api/bench/cases');
 export const benchRuns = () => request<BenchRunSummary[]>('GET', '/api/bench/runs');
 export const benchRun = (id: number) => request<BenchRun>('GET', `/api/bench/runs/${id}`);
-export const startBench = (cases?: string[]) => request<{ id: number }>('POST', '/api/bench/runs', { cases });
+export const startBench = (cases?: string[], skills = false) =>
+  request<{ id: number }>('POST', '/api/bench/runs', { cases, skills });
 export const stopBench = (id: number) => request('POST', `/api/bench/runs/${id}/stop`, {});
 export const deleteBench = (id: number) => request('DELETE', `/api/bench/runs/${id}`);
 export const rateBench = (run: number, caseId: number, b: { visual?: number; comment?: string }) =>

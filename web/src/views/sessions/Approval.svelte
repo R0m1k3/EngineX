@@ -6,6 +6,7 @@
   import X from '@lucide/svelte/icons/x';
   import Button from '../../lib/ui/Button.svelte';
   import Icon from '../../lib/ui/Icon.svelte';
+  import SkillReview from './SkillReview.svelte';
   import { screen } from './phone.svelte';
 
   let { req, sessionId }: { req: PendingRequest; sessionId: string } = $props();
@@ -33,8 +34,11 @@
   }
 
   let isQuestion = $derived(req.method === 'item/tool/requestUserInput');
+  let isSkills = $derived(req.method === 'enginex/consent' && req.params.kind === 'skills');
   let title = $derived(
-    req.method === 'item/commandExecution/requestApproval'
+    isSkills
+      ? 'EX veut enregistrer des compétences'
+      : req.method === 'item/commandExecution/requestApproval'
       ? 'EX veut lancer une commande'
       : req.method === 'item/fileChange/requestApproval'
         ? 'EX veut modifier des fichiers'
@@ -47,9 +51,11 @@
 
 <section class="approval" class:phone={screen.phone} aria-label={title}>
   <div class="ah"><Icon icon={isQuestion ? CircleQuestion : Shield} />{title}</div>
-  {#if req.params.command}<pre class="cmd">{req.params.command}</pre>{/if}
-  {#if req.params.cwd}<p class="why">Dossier : <code>{req.params.cwd}</code></p>{/if}
   {#if req.params.reason}<p class="why">{req.params.reason}</p>{/if}
+  {#if isSkills}
+    <SkillReview skills={req.params.skills ?? []} always={req.params.always ?? []} total={req.params.always_total ?? 0} max={req.params.always_max ?? 0} />
+  {:else if req.params.command}<pre class="cmd">{req.params.command}</pre>{/if}
+  {#if req.params.cwd}<p class="why">Dossier : <code>{req.params.cwd}</code></p>{/if}
   {#if req.params.grantRoot}<p class="why">Demande l’écriture sous <code>{req.params.grantRoot}</code>.</p>{/if}
 
   {#if isQuestion}
@@ -74,6 +80,21 @@
         <Button {size} disabled={sending} onclick={() => send({ answers: {} })}>Passer</Button>
       </div>
     </form>
+  {:else if isSkills}
+    <div class={screen.phone ? 'big' : 'acts'}>
+      {#if screen.phone}
+        <Button icon={X} size="lg" disabled={sending} onclick={() => send({ decision: 'decline' })}>Refuser</Button>
+        <Button variant="primary" icon={Check} size="lg" disabled={sending} onclick={() => send({ decision: 'accept' })}>Accepter</Button>
+      {:else}
+        <Button variant="primary" icon={Check} disabled={sending} onclick={() => send({ decision: 'accept' })}>Accepter</Button>
+        <Button icon={X} disabled={sending} onclick={() => send({ decision: 'decline' })}>Refuser</Button>
+        <span class="grow"></span>
+        <Button variant="ghost" size="sm" disabled={sending} onclick={() => send({ decision: 'cancel' })}>Arrêter le tour</Button>
+      {/if}
+    </div>
+    {#if screen.phone}
+      <div class="acts small-acts"><Button variant="ghost" size="lg" disabled={sending} onclick={() => send({ decision: 'cancel' })}>Arrêter le tour</Button></div>
+    {/if}
   {:else if screen.phone}
     <div class="big">
       <Button icon={X} size="lg" disabled={sending} onclick={() => send({ decision: 'decline' })}>Refuser</Button>

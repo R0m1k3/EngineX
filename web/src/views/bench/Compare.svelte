@@ -1,11 +1,12 @@
 <script lang="ts">
   // Comparaison des presets : mêmes chiffres que le résumé d'un run, cumulés.
   import type { BenchCaseDef, BenchCompare } from '../../lib/api';
-  import { EmptyState } from '../../lib/ui';
+  import { EmptyState, Badge } from '../../lib/ui';
   import FlaskConical from '@lucide/svelte/icons/flask-conical';
   import { FAMILY, dur, pct, visual } from './shared';
 
   let { rows, defs }: { rows: BenchCompare[]; defs: BenchCaseDef[] } = $props();
+  const key = (p: BenchCompare) => `${p.preset_id}:${p.skills}`;
   const avgDur = (p: BenchCompare) => (p.summary.audited ? Math.round(p.summary.duration_s / p.summary.audited) : 0);
 </script>
 
@@ -19,9 +20,9 @@
         <tr><th>Preset</th><th class="num">Runs</th><th class="num">Réussis</th><th class="num">Résultat</th><th class="num">Visuel</th><th class="num">Durée moy.</th><th class="num">t/s</th></tr>
       </thead>
       <tbody>
-        {#each rows as p (p.preset_id)}
+        {#each rows as p (key(p))}
           <tr>
-            <td>{p.preset}</td>
+            <td>{p.preset}{#if p.skills} <Badge>avec compétences</Badge>{/if}</td>
             <td class="num">{p.runs}</td>
             <td class="num">{p.summary.passed} / {p.summary.audited}</td>
             <td class="num"><strong>{pct(p.summary.result)}</strong></td>
@@ -38,7 +39,7 @@
   <div class="scroll">
     <table class="grid">
       <thead>
-        <tr><th>Test</th>{#each rows as p (p.preset_id)}<th class="num">{p.preset}</th>{/each}</tr>
+        <tr><th>Test</th>{#each rows as p (key(p))}<th class="num">{p.preset}{#if p.skills}<br /><span class="faint small">avec compétences</span>{/if}</th>{/each}</tr>
       </thead>
       <tbody>
         {#each (['visual', 'code', 'tools'] as const) as fam (fam)}
@@ -46,7 +47,7 @@
           {#each defs.filter((d) => d.family === fam) as d (d.key)}
             <tr>
               <td>{d.title}</td>
-              {#each rows as p (p.preset_id)}
+              {#each rows as p (key(p))}
                 {@const x = p.cases.find((k) => k.key === d.key)}
                 <td class="num" title={x ? `${x.passed} réussi(s) sur ${x.samples}` : ''}>
                   {x ? pct(x.result) : '—'}{#if x && fam === 'visual' && x.visual != null}<span class="faint">&nbsp;· {visual(x.visual)}</span>{/if}
@@ -68,5 +69,6 @@
   .grid th, .grid td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); }
   .grid .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .fam td { font-weight: 600; color: var(--muted); padding-top: 14px; }
+  .small { font-size: var(--fs-xs, 0.75rem); font-weight: 400; }
   .faint { color: var(--faint, var(--muted)); }
 </style>

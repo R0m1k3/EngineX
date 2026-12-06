@@ -58,10 +58,11 @@
   const clock = setInterval(() => { if (live) nowS = Math.floor(Date.now() / 1000); }, 1000);
   onDestroy(() => { stopPoll(); clearInterval(clock); });
 
+  let withSkills = $state(false);
   async function launch(keys?: string[]) {
     busy = true;
     try {
-      const { id } = await startBench(keys);
+      const { id } = await startBench(keys, withSkills);
       toast(keys?.length === 1 ? 'Test lancé.' : 'Lot lancé.');
       await refresh();
       await open(id);
@@ -132,6 +133,9 @@
     {#if active}
       <Button variant="danger" icon={Square} onclick={stop}>Stop</Button>
     {:else}
+      <label class="skl" title="Les compétences toujours actives et celles du dossier sont fournies au modèle pendant la série.">
+        <input type="checkbox" bind:checked={withSkills} />Activer les compétences
+      </label>
       <Button variant="primary" icon={Play} onclick={() => launch()} disabled={busy}>Tout lancer ({defs?.length ?? 15})</Button>
     {/if}
   {/snippet}
@@ -197,7 +201,7 @@
           {#each runs as r (r.id)}
             <li class:sel={current?.id === r.id}>
               <button type="button" class="runbtn" onclick={() => open(r.id)}>
-                <strong>Run {r.id}</strong> · {r.preset}
+                <strong>Run {r.id}</strong> · {r.preset}{#if r.skills} <Badge>avec compétences</Badge>{/if}
                 <span class="faint small">{stamp(r.started_at)}</span>
                 <span class="small num">{line(r.summary)}</span>
               </button>
@@ -262,6 +266,8 @@
   .plain { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
   .split { display: grid; grid-template-columns: minmax(240px, 320px) 1fr; gap: 16px; padding: 0 var(--sp-4, 16px) var(--sp-4, 16px); }
   @media (max-width: 800px) { .split { grid-template-columns: 1fr; } }
+  .skl { display: inline-flex; flex-direction: row; white-space: nowrap; align-items: center; gap: var(--s2, 8px); font-size: var(--fs-sm); color: var(--muted); cursor: pointer; min-height: 32px; }
+  .skl input { accent-color: var(--accent); }
   .runs { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; align-content: start; }
   .runs li { display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: var(--r); padding: 6px 8px; }
   .runs li.sel { border-color: var(--accent); }
