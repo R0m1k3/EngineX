@@ -20,6 +20,9 @@ pub enum ApiError {
     BadCredentials,
     #[error("bad_setup_code")]
     BadSetupCode,
+    /// Route que la clé d'administration n'ouvre pas.
+    #[error("forbidden_for_key")]
+    ForbiddenForKey,
     #[error("forbidden_origin")]
     ForbiddenOrigin,
     #[error("not_found")]
@@ -125,7 +128,7 @@ impl ApiError {
         match self {
             Self::BadRequest | Self::PasswordTooShort => StatusCode::BAD_REQUEST,
             Self::Unauthorized | Self::BadCredentials => StatusCode::UNAUTHORIZED,
-            Self::BadSetupCode | Self::ForbiddenOrigin => StatusCode::FORBIDDEN,
+            Self::BadSetupCode | Self::ForbiddenOrigin | Self::ForbiddenForKey => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::AlreadySetup

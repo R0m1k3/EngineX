@@ -83,6 +83,8 @@ pub(crate) struct Inner {
     pub auto: crate::autoupdate::AutoState,
     /// Échecs de clé d'API par IP, séparé de celui de la connexion.
     pub v1_limiter: Mutex<Limiter>,
+    /// Dernière note au fil par (clé d'administration, méthode, route).
+    pub admin_traces: Mutex<crate::admin_key::TraceMap>,
     /// Réponses de Hugging Face gardées un moment (clé → date, valeur).
     pub hf_cache: Mutex<HashMap<String, (Instant, serde_json::Value)>>,
     pub vault: crate::vault::Vault,
@@ -150,6 +152,7 @@ impl AppState {
             last_done_ms: AtomicI64::new(0),
             auto: Default::default(),
             v1_limiter: Mutex::new(Limiter::new(V1_MAX_FAILURES, crate::limiter::WINDOW)),
+            admin_traces: Default::default(),
             vault: Default::default(),
             masker: Default::default(),
             sandboxes: Default::default(),

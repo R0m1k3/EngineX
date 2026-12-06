@@ -354,6 +354,8 @@ export interface ApiKey {
   name: string;
   created_at: number;
   last_used_at: number | null;
+  /** `v1` (clé `ex_`) ou `admin` (clé `exa_`, accès à /api). */
+  scope: 'v1' | 'admin';
 }
 
 export interface CodexConfig {
@@ -363,7 +365,8 @@ export interface CodexConfig {
 }
 
 export const apiKeys = () => request<ApiKey[]>('GET', '/api/api-keys');
-export const createApiKey = (name: string) => request<ApiKey & { key: string }>('POST', '/api/api-keys', { name });
+export const createApiKey = (name: string, admin = false) =>
+  request<ApiKey & { key: string }>('POST', '/api/api-keys', { name, admin });
 export const deleteApiKey = (id: number) => request('DELETE', `/api/api-keys/${id}`);
 export const codexConfig = () => request<CodexConfig>('GET', '/api/codex-config');
 

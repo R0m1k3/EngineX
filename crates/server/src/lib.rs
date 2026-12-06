@@ -1,5 +1,6 @@
 //! EngineX : serveur de l'API et de l'UI embarquée.
 
+pub mod admin_key;
 pub mod agents;
 pub mod api_keys;
 pub mod appgate;
@@ -9,8 +10,8 @@ pub mod autoupdate;
 pub mod bench;
 pub mod board;
 pub mod bridge;
-pub mod build_info;
 pub mod browser;
+pub mod build_info;
 pub mod client_ip;
 pub mod codex_config;
 pub mod config;

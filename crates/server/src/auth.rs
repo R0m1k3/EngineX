@@ -269,8 +269,53 @@ pub async fn require_session(State(state): State<AppState>, mut req: Request, ne
             req.extensions_mut().insert(SessionId(hash));
             next.run(req).await
         }
-        Ok(None) => ApiError::Unauthorized.into_response(),
+        Ok(None) => by_admin_key(&state, req, next).await,
         Err(e) => e.into_response(),
+    }
+}
+
+/// Sans cookie valide : `Authorization: Bearer exa_…` (clé d'administration).
+async fn by_admin_key(state: &AppState, mut req: Request, next: Next) -> Response {
+    let Some(key) = crate::v1::bearer(req.headers()).filter(|k| k.starts_with(crate::admin_key::PREFIX)) else {
+        return ApiError::Unauthorized.into_response();
+    };
+    let peer = crate::v1::peer_of(req.extensions());
+    let ip = ip_of(state, &peer, req.headers());
+    let wait = state
+        .0
+        .v1_limiter
+        .lock()
+        .expect("verrou")
+        .locked_for(&ip, Instant::now());
+    if !wait.is_zero() {
+        return ApiError::RateLimited(wait.as_secs().max(1)).into_response();
+    }
+    match crate::admin_key::find(state, key).await {
+        Ok(Some((id, name))) => {
+            state.0.v1_limiter.lock().expect("verrou").clear(&ip);
+            let path = req
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| req.uri().path().to_string());
+            if crate::admin_key::denied(req.method(), &path) {
+                return ApiError::ForbiddenForKey.into_response();
+            }
+            let admin = crate::admin_key::AdminKey { id, name };
+            crate::admin_key::trace(state, &admin, req.method(), &path);
+            req.extensions_mut().insert(admin);
+            next.run(req).await
+        }
+        Ok(None) => {
+            state
+                .0
+                .v1_limiter
+                .lock()
+                .expect("verrou")
+                .record_failure(&ip, Instant::now());
+            ApiError::Unauthorized.into_response()
+        }
+        Err(e) => ApiError::from(e).into_response(),
     }
 }
 

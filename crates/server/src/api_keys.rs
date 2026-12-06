@@ -18,14 +18,14 @@ const NAME_MAX: usize = 50;
 pub const PREFIX: &str = "ex_";
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<(i64, String, i64, Option<i64>)> = sqlx::query_as(
-        "SELECT id, name, created_at, last_used_at FROM api_keys WHERE internal = 0 ORDER BY created_at, id",
+    let rows: Vec<(i64, String, i64, Option<i64>, String)> = sqlx::query_as(
+        "SELECT id, name, created_at, last_used_at, scope FROM api_keys WHERE internal = 0 ORDER BY created_at, id",
     )
     .fetch_all(state.db())
     .await?;
     Ok(Json(Value::Array(
         rows.into_iter()
-            .map(|(id, name, c, u)| json!({"id": id, "name": name, "created_at": c, "last_used_at": u}))
+            .map(|(id, name, c, u, scope)| json!({"id": id, "name": name, "created_at": c, "last_used_at": u, "scope": scope}))
             .collect(),
     )))
 }
@@ -33,6 +33,9 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
 #[derive(Deserialize)]
 pub struct CreateBody {
     name: String,
+    /// Clé d'administration (`exa_`) au lieu d'une clé `/v1`.
+    #[serde(default)]
+    admin: bool,
 }
 
 /// Crée une clé ; seule réponse qui contient sa valeur.
@@ -41,13 +44,19 @@ pub async fn create(State(state): State<AppState>, ApiJson(b): ApiJson<CreateBod
     if name.is_empty() || name.chars().count() > NAME_MAX {
         return Err(ApiError::BadRequest);
     }
-    let key = format!("{PREFIX}{}", random_token());
+    let (prefix, scope) = if b.admin {
+        (crate::admin_key::PREFIX, "admin")
+    } else {
+        (PREFIX, "v1")
+    };
+    let key = format!("{prefix}{}", random_token());
     let t = now();
     let res: Result<i64, sqlx::Error> =
-        sqlx::query_scalar("INSERT INTO api_keys (name, hash, created_at) VALUES (?, ?, ?) RETURNING id")
+        sqlx::query_scalar("INSERT INTO api_keys (name, hash, created_at, scope) VALUES (?, ?, ?, ?) RETURNING id")
             .bind(name)
             .bind(sha256(key.as_bytes()))
             .bind(t)
+            .bind(scope)
             .fetch_one(state.db())
             .await;
     let id = match res {
@@ -56,7 +65,9 @@ pub async fn create(State(state): State<AppState>, ApiJson(b): ApiJson<CreateBod
         Err(e) => return Err(e.into()),
     };
     tracing::info!("clé d'API « {name} » créée");
-    Ok(Json(json!({"id": id, "name": name, "key": key, "created_at": t})))
+    Ok(Json(
+        json!({"id": id, "name": name, "key": key, "created_at": t, "scope": scope}),
+    ))
 }
 
 pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {
@@ -74,7 +85,7 @@ pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) ->
 /// `(id, internal, name)` de la clé, si elle existe (recherche du hash) ;
 /// pose `last_used_at`.
 pub(crate) async fn find(state: &AppState, key: &str) -> Result<Option<(i64, bool, String)>, sqlx::Error> {
-    sqlx::query_as("UPDATE api_keys SET last_used_at = ? WHERE hash = ? RETURNING id, internal, name")
+    sqlx::query_as("UPDATE api_keys SET last_used_at = ? WHERE hash = ? AND scope = 'v1' RETURNING id, internal, name")
         .bind(now())
         .bind(sha256(key.as_bytes()))
         .fetch_optional(state.db())

@@ -15,7 +15,9 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
-    let migrator = sqlx::migrate!("./migrations");
+    let mut migrator = sqlx::migrate!("./migrations");
+    // Une base migrée par une version plus récente reste ouverte (retour arrière).
+    migrator.set_ignore_missing(true);
     backup_before_pending(&pool, data_dir, &migrator).await?;
     migrator.run(&pool).await?;
     // Page Tester : un run interrompu par un arrêt du serveur ne reprend pas.

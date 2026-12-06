@@ -5,6 +5,8 @@
   import Check from '@lucide/svelte/icons/check';
   import Button from '../../lib/ui/Button.svelte';
   import Input from '../../lib/ui/Input.svelte';
+  import Switch from '../../lib/ui/Switch.svelte';
+  import Badge from '../../lib/ui/Badge.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import { toast } from '../../lib/ui/toast.svelte';
   import Section from './Section.svelte';
@@ -19,6 +21,7 @@
   let configError = $state('');
   let error = $state('');
   let name = $state('');
+  let admin = $state(false);
   // Valeur de la clé créée : montrée une seule fois.
   let created = $state<{ name: string; key: string } | null>(null);
   let copied = $state('');
@@ -45,9 +48,10 @@
     e.preventDefault();
     error = '';
     try {
-      const r = await createApiKey(name.trim());
+      const r = await createApiKey(name.trim(), admin);
       created = { name: r.name, key: r.key };
       name = '';
+      admin = false;
       await load();
     } catch (err) {
       error = message(err);
@@ -93,6 +97,7 @@
   <p class="hint">Adresse : <code>{config?.base_url ?? '/v1'}</code>. Une clé perdue se remplace par une nouvelle.</p>
   <form class="newkey" onsubmit={create}>
     <Input label="Nom de la clé" bind:value={name} placeholder="ex-portable" maxlength={50} required />
+    <Switch checked={admin} onchange={(c) => (admin = c)}>Administration (accès complet à EngineX, à garder comme un mot de passe)</Switch>
     <Button type="submit" variant="primary" icon={Plus} disabled={!name.trim()}>Nouvelle clé</Button>
   </form>
   {#if created}
@@ -110,7 +115,7 @@
       {#each keys as k (k.id)}
         <li>
           <div class="rmain">
-            <span class="rname">{k.name}</span>
+            <span class="rname">{k.name}{#if k.scope === 'admin'} <Badge>admin</Badge>{/if}</span>
             <span class="rmeta">Créée le {date(k.created_at)}, dernière utilisation : {date(k.last_used_at)}</span>
           </div>
           <Button variant="danger" size="sm" onclick={() => revoke(k)}>Révoquer</Button>
