@@ -28,6 +28,8 @@ RUN set -e; for d in crates/*/; do \
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /src
+ARG ENGINEX_BUILD=0
+ARG ENGINEX_REVISION=dev
 # Dépendances d'abord (couche en cache). build.rs exige un web/dist.
 COPY Cargo.toml Cargo.lock ./
 COPY --from=skeleton /out/crates/ crates/
@@ -38,7 +40,7 @@ COPY crates/ crates/
 COPY --from=web /src/web/dist web/dist
 # Sources plus récentes que les vides compilés ci-dessus.
 RUN find crates -name '*.rs' -exec touch {} + \
-    && cargo build --release --locked -p enginex-server
+    && ENGINEX_BUILD=$ENGINEX_BUILD ENGINEX_REVISION=$ENGINEX_REVISION cargo build --release --locked -p enginex-server
 
 # Runtime : image officielle llama.cpp CUDA (llama-server dans /app).
 FROM ghcr.io/ggml-org/llama.cpp:server-cuda AS runtime

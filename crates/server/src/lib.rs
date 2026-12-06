@@ -9,6 +9,7 @@ pub mod autoupdate;
 pub mod bench;
 pub mod board;
 pub mod bridge;
+pub mod build_info;
 pub mod browser;
 pub mod client_ip;
 pub mod codex_config;
@@ -62,7 +63,12 @@ pub use crate::{config::Config, state::AppState};
 const CSP: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src 'self' http: https:; frame-ancestors 'none'";
 
 async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+    Json(serde_json::json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": build_info::BUILD,
+        "revision": build_info::REVISION,
+    }))
 }
 
 /// Hors `/api` : fichiers de l'UI, sinon 405 (méthode) ou 404.

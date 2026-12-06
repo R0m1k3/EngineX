@@ -144,6 +144,14 @@ async fn health_is_public() {
 }
 
 #[tokio::test]
+async fn health_reports_build() {
+    let e = env().await;
+    let res = call(&router(&e.state, [10, 0, 0, 1]), "GET", "/api/health", None, None, &[]).await;
+    assert_eq!(res.body["build"], 0);
+    assert_eq!(res.body["revision"], "dev");
+}
+
+#[tokio::test]
 async fn fresh_db_requires_setup() {
     let e = env().await;
     let res = call(
