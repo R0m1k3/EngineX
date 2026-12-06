@@ -3,6 +3,7 @@
 //! livrées (`memory`, `memory-compaction`) sont posées au démarrage si elles
 //! manquent, jamais écrasées.
 
+pub mod save;
 pub mod stage;
 pub mod store;
 

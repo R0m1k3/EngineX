@@ -79,6 +79,9 @@ struct PendingReq {
 /// Méthode des demandes d'accord d'EngineX (carte d'approbation de l'UI).
 pub const CONSENT_METHOD: &str = "enginex/consent";
 
+/// Préfixe des clés d'accord de `skill_save` (suivi de l'empreinte du contenu).
+pub const SKILL_KEY: &str = "skill:";
+
 /// Réponse de Michael à une demande d'accord d'un outil MCP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consent {
@@ -1086,10 +1089,15 @@ impl Hub {
     }
 
     /// Accord de Michael pour une action qui sort du projet de la session
-    /// (outils MCP). Affiche la carte d'approbation et attend un moment ;
+    /// (outils MCP). Affiche la carte d'approbation (`params` : `reason`,
+    /// `command`, et d'autres champs selon la carte) et attend un moment ;
     /// sans réponse, rend `Pending` et laisse la carte : la réponse servira
     /// au prochain appel du même outil.
-    pub async fn consent(&self, state: &AppState, key: &str, reason: &str, detail: &str) -> Consent {
+    ///
+    /// Clés `skill:<empreinte>` : une nouvelle demande retire les autres
+    /// cartes `skill:` en attente et les accords `skill:` pas encore
+    /// consommés (contenu périmé), sous le même verrou que l'ajout.
+    pub async fn consent_with(&self, state: &AppState, key: &str, params: Value) -> Consent {
         let taken = |st: &mut HubState| {
             if st.grants.contains(key) {
                 return Some(Consent::Yes);
@@ -1109,8 +1117,18 @@ impl Hub {
             if st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
                 None
             } else {
+                let mut stale = Vec::new();
+                if key.starts_with(SKILL_KEY) {
+                    st.requests.retain(|r| {
+                        let old = r.local.as_deref().is_some_and(|k| k.starts_with(SKILL_KEY));
+                        if old {
+                            stale.push(r.rid.clone());
+                        }
+                        !old
+                    });
+                    st.consents.retain(|k, _| !k.starts_with(SKILL_KEY));
+                }
                 let rid = format!("ex-{}", uuid::Uuid::new_v4().simple());
-                let params = json!({"reason": reason, "command": detail});
                 st.requests.push(PendingReq {
                     rid: rid.clone(),
                     id: Value::Null,
@@ -1119,10 +1137,13 @@ impl Hub {
                     local: Some(key.to_string()),
                 });
                 st.last_activity = Instant::now();
-                Some((rid, params))
+                Some((rid, stale))
             }
         };
-        if let Some((rid, params)) = ask {
+        if let Some((rid, stale)) = ask {
+            for old in stale {
+                self.emit("request_resolved", json!({ "rid": old }));
+            }
             crate::feed::waiting_answer(state, &self.id, CONSENT_METHOD);
             self.emit(
                 "request",
@@ -1136,9 +1157,15 @@ impl Hub {
             if let Some(c) = taken(&mut st) {
                 return c;
             }
-            // Tour fini ou interrompu entre-temps : la carte est partie.
+            // Tour fini ou interrompu entre-temps : la carte est partie. Une
+            // carte `skill:` remplacée par un contenu plus récent n'est pas un refus.
             if !st.requests.iter().any(|r| r.local.as_deref() == Some(key)) {
-                return Consent::No;
+                let replaced = key.starts_with(SKILL_KEY)
+                    && st
+                        .requests
+                        .iter()
+                        .any(|r| r.local.as_deref().is_some_and(|k| k.starts_with(SKILL_KEY)));
+                return if replaced { Consent::Pending } else { Consent::No };
             }
         }
         Consent::Pending
@@ -1158,10 +1185,11 @@ impl Hub {
                 let r = st.requests.remove(pos);
                 let key = r.local.unwrap_or_default();
                 match result["decision"].as_str() {
-                    Some("acceptForSession") => {
+                    // Une compétence : l'accord ne vaut que pour ce contenu-là.
+                    Some("acceptForSession") if !key.starts_with(SKILL_KEY) => {
                         st.grants.insert(key);
                     }
-                    Some("accept") => {
+                    Some("accept" | "acceptForSession") => {
                         st.consents.insert(key, true);
                     }
                     _ => {

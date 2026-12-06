@@ -308,11 +308,24 @@ pub fn tools() -> Vec<Value> {
             }),
             &["name", "message"],
         ),
+        tool(
+            "skill_save",
+            "Enregistre une ou plusieurs compétences préparées dans /workspace/.skills/<nom>/, après accord de Michael. Seulement quand Michael le demande.",
+            json!({
+                "names": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                          "maxItems": crate::skills::save::MAX_NAMES,
+                          "description": "noms des dossiers de /workspace/.skills à enregistrer"},
+                "always": {"type": "array", "items": {"type": "string"},
+                           "maxItems": crate::skills::save::MAX_NAMES,
+                           "description": "parmi names : compétences à appliquer dans toutes les sessions"},
+            }),
+            &["names"],
+        ),
     ]
 }
 
 /// Contrôle des arguments selon le schéma (objet, clés connues, requis,
-/// types `string`/`integer`, `enum`, bornes).
+/// types `string`/`integer`/`array` de textes, `enum`, bornes).
 pub fn validate(args: &Value, schema: &Value) -> Result<(), String> {
     let Some(obj) = args.as_object() else {
         return Err("arguments : objet attendu".into());
@@ -348,6 +361,19 @@ pub fn validate(args: &Value, schema: &Value) -> Result<(), String> {
                 };
                 if p["minimum"].as_i64().is_some_and(|m| n < m) || p["maximum"].as_i64().is_some_and(|m| n > m) {
                     return Err(format!("{k} : hors des bornes"));
+                }
+            }
+            Some("array") => {
+                let Some(a) = v.as_array() else {
+                    return Err(format!("{k} : liste attendue"));
+                };
+                if p["minItems"].as_u64().is_some_and(|m| (a.len() as u64) < m)
+                    || p["maxItems"].as_u64().is_some_and(|m| a.len() as u64 > m)
+                {
+                    return Err(format!("{k} : nombre d'éléments hors des bornes"));
+                }
+                if p["items"]["type"] == "string" && !a.iter().all(Value::is_string) {
+                    return Err(format!("{k} : liste de textes attendue"));
                 }
             }
             _ => {}
@@ -447,15 +473,8 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// Demande l'accord de Michael (carte dans la session) ; `else_do` dit au
 /// modèle quoi faire s'il ne l'a pas.
-async fn consent(
-    state: &AppState,
-    hub: &bridge::Hub,
-    key: &str,
-    reason: &str,
-    detail: &str,
-    else_do: &str,
-) -> Result<(), String> {
-    match hub.consent(state, key, reason, detail).await {
+async fn consent(state: &AppState, hub: &bridge::Hub, key: &str, params: Value, else_do: &str) -> Result<(), String> {
+    match hub.consent_with(state, key, params).await {
         bridge::Consent::Yes => Ok(()),
         bridge::Consent::No => Err(format!(
             "refusé par Michael : rien n'a été fait. N'insiste pas ; {else_do}."
@@ -494,8 +513,7 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
             state,
             &hub,
             "mem:global",
-            "EX veut écrire dans la mémoire globale (lue par tous les projets)",
-            &detail,
+            json!({"reason": "EX veut écrire dans la mémoire globale (lue par tous les projets)", "command": detail}),
             "note le fait au niveau du projet ou du topic (level=project ou topic) s'il doit être gardé",
         )
         .await?;
@@ -752,16 +770,50 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
                     state,
                     &hub,
                     &format!("agent:{aid}"),
-                    &format!("EX veut confier un travail à l'agent « {aname} », qui appartient à un autre projet"),
-                    &truncate(&state.masker().mask(message), 600),
+                    json!({
+                        "reason": format!("EX veut confier un travail à l'agent « {aname} », qui appartient à un autre projet"),
+                        "command": truncate(&state.masker().mask(message), 600),
+                    }),
                     "fais le travail toi-même ou confie-le à un agent de ce projet",
                 )
                 .await?;
             }
             crate::agents::send_from_session(state, &who.session_id, name, message).await
         }
+        "skill_save" => skill_save(state, who, &hub, args).await,
         _ => Err(format!("outil inconnu : {name}")),
     }
+}
+
+/// `skill_save` : seulement dans un tour de Michael, carte d'accord sur le
+/// contenu lu par cet appel, puis enregistrement de ce même contenu.
+async fn skill_save(state: &AppState, who: &Caller, hub: &bridge::Hub, args: &Value) -> Result<String, String> {
+    use crate::skills::save;
+    if !save::allowed_origin(hub.turn_origin()) {
+        return Err(save::NOBODY.into());
+    }
+    let list = |k: &str| -> Vec<String> {
+        args[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    };
+    let (names, always) = (list("names"), list("always"));
+    save::check_names(&names, &always)?;
+    let internal = |e: crate::error::ApiError| {
+        tracing::error!("skill_save : {e}");
+        "erreur interne d'EngineX".to_string()
+    };
+    let row = sessions::row(state, &who.session_id).await.map_err(internal)?;
+    let work = crate::snapshots::folder(state, &row).await.map_err(internal)?.work;
+    let prepared = save::prepare(state, &work, &names, &always).await?;
+    if let Some(t) = prepared.nothing_to_do() {
+        return Ok(t);
+    }
+    consent(state, hub, &prepared.key, prepared.params.clone(), save::ELSE_DO).await?;
+    save::commit(state, &who.session_id, prepared).await
 }
 
 #[cfg(test)]
@@ -785,6 +837,14 @@ mod tests {
         assert!(validate(&json!({"query": "a", "limit": 20}), &r).is_ok());
         assert!(validate(&json!({"query": "a", "limit": 21}), &r).is_err());
         assert!(validate(&json!({"query": "a", "limit": "3"}), &r).is_err());
+        let k = schema("skill_save");
+        assert!(validate(&json!({"names": ["a"]}), &k).is_ok());
+        assert!(validate(&json!({"names": ["a"], "always": []}), &k).is_ok());
+        assert!(validate(&json!({"names": "a"}), &k).is_err());
+        assert!(validate(&json!({"names": []}), &k).is_err());
+        assert!(validate(&json!({"names": [1]}), &k).is_err());
+        assert!(validate(&json!({"names": vec!["a"; 11]}), &k).is_err());
+        assert!(validate(&json!({"always": ["a"]}), &k).is_err());
     }
 
     #[test]

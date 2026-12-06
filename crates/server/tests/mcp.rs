@@ -154,7 +154,8 @@ async fn keys_and_protocol() {
             "tasks_add",
             "tasks_update",
             "agent_list",
-            "agent_send"
+            "agent_send",
+            "skill_save"
         ]
     );
     assert_eq!(rpc(&e, &key, "ping", json!({})).await["result"], json!({}));
@@ -411,7 +412,9 @@ async fn a_bench_session_has_no_memory_tools() {
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect()
     };
-    assert!(names(&rpc(&e, &key, "tools/list", json!({})).await).contains(&"mem_read".to_string()));
+    let normal = names(&rpc(&e, &key, "tools/list", json!({})).await);
+    assert!(normal.contains(&"mem_read".to_string()));
+    assert!(normal.contains(&"skill_save".to_string()), "{normal:?}");
     // La même session rattachée à un cas Tester perd mémoire et historique.
     sqlx::query("INSERT INTO bench_runs (id, preset_id, status, started_at) VALUES (1, 1, 'running', 1)")
         .execute(e.state.db())
@@ -524,4 +527,294 @@ async fn global_memory_needs_consent() {
     )
     .await;
     assert!(!err, "{t}");
+}
+
+// ---- skill_save ----
+
+/// Dossier de travail (`/workspace`) d'une session, côté hôte.
+async fn workspace_of(e: &Env, sid: &str) -> std::path::PathBuf {
+    let row = enginex_server::sessions::row(&e.state, sid).await.unwrap();
+    enginex_server::snapshots::folder(&e.state, &row).await.unwrap().work
+}
+
+/// Prépare `/workspace/.skills/<name>/SKILL.md` comme le ferait le modèle.
+fn stage_skill(work: &std::path::Path, name: &str, body: &str) {
+    let d = work.join(".skills").join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: essai\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+/// Session neuve avec un tour de l'origine donnée en cours : `(sid, clé, dossier)`.
+async fn session_in_turn(e: &Env, origin: &'static str) -> (String, String, std::path::PathBuf) {
+    let sid = new_session(e, "auto").await;
+    let key = sandbox_key(e, &sid).await;
+    enginex_server::bridge::hub(&e.state, &sid)
+        .begin(json!({"type": "userMessage", "id": "u1", "content": []}), origin)
+        .unwrap();
+    let work = workspace_of(e, &sid).await;
+    (sid, key, work)
+}
+
+fn pending(e: &Env, sid: &str) -> Vec<Value> {
+    let snap = enginex_server::bridge::hub(&e.state, sid).snapshot(json!({}));
+    snap["requests"].as_array().cloned().unwrap_or_default()
+}
+
+/// Accepte la prochaine carte qui apparaît ; rend ses paramètres.
+fn accept_next(e: &Env, sid: &str) -> tokio::task::JoinHandle<Value> {
+    let (st, sid) = (e.state.clone(), sid.to_string());
+    tokio::spawn(async move {
+        let hub = enginex_server::bridge::hub(&st, &sid);
+        for _ in 0..100 {
+            let snap = hub.snapshot(json!({}));
+            if let Some(rid) = snap["requests"][0]["rid"].as_str() {
+                hub.answer(rid, json!({"decision": "accept"})).unwrap();
+                return snap["requests"][0]["params"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("pas de demande d'accord");
+    })
+}
+
+fn saved_skill(e: &Env, name: &str) -> Option<String> {
+    std::fs::read_to_string(e.dir.path().join(format!("data/workspace/skills/{name}/SKILL.md"))).ok()
+}
+
+/// Une compétence proposée par EX n'est enregistrée qu'après l'accord de
+/// Michael, telle qu'il l'a vue (masquée), une fois.
+#[tokio::test]
+async fn skill_save_needs_consent_and_saves() {
+    let e = env().await;
+    let r = e
+        .send(
+            "PUT",
+            "/api/vault",
+            json!({"scope": "global", "name": "MY_TOKEN", "value": "secret-de-michael-42"}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "Toujours relire. Jeton : secret-de-michael-42");
+    let save = || tool(&e, &key, "skill_save", json!({"names": ["demo"]}));
+
+    // Sans réponse : une carte, rien d'enregistré.
+    let (t, err) = save().await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    let reqs = pending(&e, &sid);
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    let p = &reqs[0]["params"];
+    assert_eq!(reqs[0]["method"], "enginex/consent");
+    assert_eq!(p["kind"], "skills");
+    assert_eq!(p["skills"][0]["status"], "new");
+    assert_eq!(p["skills"][0]["name"], "demo");
+    let text = p["skills"][0]["files"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Toujours relire") && !text.contains("secret-de-michael-42"),
+        "{text}"
+    );
+    assert!(p["command"].as_str().unwrap().contains("demo"), "{p}");
+    assert_eq!(p["always_max"], 8192);
+    assert!(saved_skill(&e, "demo").is_none());
+
+    // Accord : enregistré, masqué, version de la session.
+    let accept = accept_next(&e, &sid);
+    let (t, err) = save().await;
+    accept.await.unwrap();
+    assert!(!err && t.starts_with("Enregistré : demo (nouvelle)"), "{t}");
+    assert!(t.contains("/workspace/.skills/demo/SKILL.md"), "{t}");
+    let saved = saved_skill(&e, "demo").unwrap();
+    assert!(
+        saved.contains("Toujours relire") && !saved.contains("secret-de-michael-42"),
+        "{saved}"
+    );
+    let vs = e.get("/api/skills/demo/versions").await.body["versions"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(vs.len(), 1, "{vs:?}");
+    assert_eq!(vs[0]["author"], format!("session:{sid}"));
+    assert!(pending(&e, &sid).is_empty());
+
+    // Même contenu : rien à enregistrer, aucune carte.
+    let (t, err) = save().await;
+    assert!(!err && t.contains("rien à enregistrer"), "{t}");
+    assert!(pending(&e, &sid).is_empty());
+    assert_eq!(
+        e.get("/api/skills/demo/versions").await.body["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Le modèle change ses fichiers pendant que la carte est affichée : la
+/// nouvelle carte remplace l'ancienne, et un accord ne couvre jamais un autre
+/// contenu que celui montré.
+#[tokio::test]
+async fn skill_save_new_content_replaces_the_card() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    let save = || tool(&e, &key, "skill_save", json!({"names": ["demo"]}));
+    let card_text = |r: &Value| {
+        r["params"]["skills"][0]["files"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    stage_skill(&work, "demo", "version A");
+    let (t, err) = save().await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    let a = pending(&e, &sid);
+    assert_eq!(a.len(), 1);
+    let rid_a = a[0]["rid"].as_str().unwrap().to_string();
+
+    stage_skill(&work, "demo", "version B");
+    let (t, err) = save().await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    let b = pending(&e, &sid);
+    assert_eq!(b.len(), 1, "{b:?}");
+    let rid_b = b[0]["rid"].as_str().unwrap().to_string();
+    assert_ne!(rid_a, rid_b);
+    assert!(card_text(&b[0]).contains("version B"));
+    let r = e
+        .send(
+            "POST",
+            &format!("/api/sessions/{sid}/requests/{rid_a}"),
+            json!({"decision": "accept"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    // B accepté, puis changé avant l'appel suivant : rien n'est enregistré,
+    // nouvelle carte ; revenir à B ne profite pas de l'ancien accord.
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    hub.answer(&rid_b, json!({"decision": "accept"})).unwrap();
+    stage_skill(&work, "demo", "version C");
+    let (t, err) = save().await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    assert!(saved_skill(&e, "demo").is_none());
+    let c = pending(&e, &sid);
+    assert_eq!(c.len(), 1);
+    assert!(card_text(&c[0]).contains("version C"));
+    stage_skill(&work, "demo", "version B");
+    let (t, err) = save().await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    assert!(saved_skill(&e, "demo").is_none());
+    assert_eq!(pending(&e, &sid).len(), 1);
+
+    // « Pour la session » ne vaut que pour cet accord-là.
+    let rid = pending(&e, &sid)[0]["rid"].as_str().unwrap().to_string();
+    hub.answer(&rid, json!({"decision": "acceptForSession"})).unwrap();
+    let (t, err) = save().await;
+    assert!(!err && t.starts_with("Enregistré : demo (nouvelle)"), "{t}");
+    assert!(saved_skill(&e, "demo").unwrap().contains("version B"));
+    stage_skill(&work, "demo", "version D");
+    let (t, err) = save().await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    assert!(saved_skill(&e, "demo").unwrap().contains("version B"));
+    assert_eq!(pending(&e, &sid)[0]["params"]["skills"][0]["status"], "modified");
+}
+
+#[tokio::test]
+async fn skill_save_with_always() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "règle de style");
+
+    // `always` hors de `names`, doublon, nom invalide : erreur sans carte.
+    for args in [
+        json!({"names": ["demo"], "always": ["autre"]}),
+        json!({"names": ["demo", "demo"]}),
+        json!({"names": ["Pas Bon"]}),
+        json!({"names": ["absente"]}),
+    ] {
+        let (t, err) = tool(&e, &key, "skill_save", args.clone()).await;
+        assert!(err, "{args} : {t}");
+        assert!(pending(&e, &sid).is_empty(), "{args}");
+    }
+
+    let accept = accept_next(&e, &sid);
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"], "always": ["demo"]})).await;
+    let card = accept.await.unwrap();
+    assert!(!err && t.starts_with("Enregistré : demo (nouvelle)"), "{t}");
+    assert!(t.contains("Toujours actives : demo"), "{t}");
+    assert_eq!(card["always"][0]["name"], "demo");
+    assert_eq!(card["always"][0]["included"], true);
+    assert!(card["always_total"].as_u64().unwrap() > 0, "{card}");
+    let list = e.get("/api/skills").await.body;
+    let demo = list["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "demo")
+        .cloned()
+        .unwrap();
+    assert_eq!(demo["always"], true, "{demo}");
+
+    // Déjà enregistrée et déjà toujours active : rien à faire.
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"], "always": ["demo"]})).await;
+    assert!(!err && t.contains("rien à enregistrer"), "{t}");
+}
+
+/// Un tour sans Michael devant l'écran (cron, agent, mémoire, hors tour) :
+/// refus immédiat, aucune carte.
+#[tokio::test]
+async fn skill_save_refused_without_michael() {
+    let e = env().await;
+    let sid = new_session(&e, "auto").await;
+    let key = sandbox_key(&e, &sid).await;
+    let work = workspace_of(&e, &sid).await;
+    stage_skill(&work, "demo", "x");
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"]})).await;
+    assert!(err && t.contains("devant l'écran"), "{t}");
+    assert!(pending(&e, &sid).is_empty());
+    for origin in ["cron", "agent", "memory"] {
+        let (sid, key, work) = session_in_turn(&e, origin).await;
+        stage_skill(&work, "demo", "x");
+        let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"]})).await;
+        assert!(err && t.contains("devant l'écran"), "{origin} : {t}");
+        assert!(pending(&e, &sid).is_empty(), "{origin}");
+    }
+    assert!(saved_skill(&e, "demo").is_none());
+}
+
+/// Une compétence toujours active trop grosse pour le plafond : la carte et
+/// la réponse le disent.
+#[tokio::test]
+async fn skill_save_always_over_the_cap() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "grosse", &"x".repeat(9 * 1024));
+    let accept = accept_next(&e, &sid);
+    let (t, err) = tool(
+        &e,
+        &key,
+        "skill_save",
+        json!({"names": ["grosse"], "always": ["grosse"]}),
+    )
+    .await;
+    let card = accept.await.unwrap();
+    assert!(!err && t.contains("plafond de 8 Kio"), "{t}");
+    assert_eq!(card["always"][0]["included"], false, "{card}");
+    assert_eq!(card["always_total"], 0);
+}
+
+/// La consigne de l'outil est dans les instructions des sessions, jamais dans
+/// celles du Tester.
+#[tokio::test]
+async fn skill_save_is_explained_outside_the_bench() {
+    let e = env().await;
+    let (all, _) = enginex_server::memory::instructions(&e.state, "general", "inbox").await;
+    assert!(all.contains("mcp__enginex__skill_save"));
+    for skills in [false, true] {
+        let b = enginex_server::memory::bench_instructions(&e.state, skills).await;
+        assert!(!b.contains("skill_save"), "{b}");
+    }
 }

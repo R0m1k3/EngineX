@@ -389,6 +389,8 @@ pub async fn instructions(state: &AppState, p: &str, t: &str) -> (String, String
     }
     s.push_str("\n\n");
     s.push_str(&fixed);
+    s.push_str("\n\n");
+    s.push_str(crate::skills::save::TOOL_TEXT);
     if !b.is_empty() {
         s.push_str("\n\n");
         s.push_str(&b);
@@ -414,8 +416,16 @@ pub const MEMORY_TOOLS: [&str; 6] = [
 ];
 
 /// Autres outils retirés des sessions Tester : un test n'a pas à toucher au
-/// tableau des tâches de Michael ni à lancer ses agents.
-pub const BENCH_OFF_TOOLS: [&str; 5] = ["tasks_list", "tasks_add", "tasks_update", "agent_list", "agent_send"];
+/// tableau des tâches de Michael, ni à lancer ses agents, ni à enregistrer une
+/// compétence.
+pub const BENCH_OFF_TOOLS: [&str; 6] = [
+    "tasks_list",
+    "tasks_add",
+    "tasks_update",
+    "agent_list",
+    "agent_send",
+    "skill_save",
+];
 
 /// Instructions d'une session Tester : comme `instructions`, sans la mémoire.
 /// `skills` ajoute le bloc des compétences toujours actives.
