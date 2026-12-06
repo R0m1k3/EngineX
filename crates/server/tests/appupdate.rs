@@ -336,3 +336,70 @@ async fn background_held_while_update_pending() {
     appupdate::hold_background(&e.state).await;
     assert!(t.elapsed() < Duration::from_millis(200));
 }
+
+#[tokio::test]
+async fn update_waits_for_busy_session() {
+    let e = env_gh(vec![rel(5)]).await;
+    // Session occupée sans bail (comme un tour en attente d'un accord de Michael).
+    let hub = enginex_server::bridge::hub(&e.state, "occupée");
+    assert!(hub.verify_begin("t1"));
+    assert!(e.state.queue().is_idle());
+    let r = e.send("POST", "/api/app/update", json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    e.until("/api/app/version", |v| v["pending"] == 5).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!e.state.restart_requested(), "appliquée pendant un tour");
+    appupdate::tick(&e.state).await;
+    assert!(!e.state.restart_requested(), "appliquée par le tick pendant un tour");
+    hub.verify_end();
+    wait_restart(&e).await;
+    assert_eq!(read(&app_dir(&e), "current.build"), "5");
+}
+
+#[tokio::test]
+async fn apply_without_meta_is_refused() {
+    let e = env_gh(vec![]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "next", &script(5));
+    put(&d, "next.build", "5\n");
+    assert!(appupdate::apply(&e.state).await.is_err());
+    appupdate::tick(&e.state).await;
+    assert!(!e.state.restart_requested());
+    assert!(!d.join("current").exists() && !d.join("trial").exists());
+    assert!(!d.join("next").exists(), "next sans méta gardé");
+    let v = e.get("/api/app/version").await.body;
+    assert_eq!(v["last_check"]["ok"], false, "{v}");
+    assert!(
+        v["last_check"]["message"].as_str().unwrap().contains("métadonnées"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn bench_start_not_held() {
+    let e = env_gh(vec![]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "next", &script(5));
+    put(&d, "next.build", "5\n");
+    let t = std::time::Instant::now();
+    appupdate::hold_start(&e.state, "bench").await;
+    assert!(t.elapsed() < Duration::from_millis(200), "Tester retenu");
+    let t = std::time::Instant::now();
+    appupdate::hold_start(&e.state, "cron").await;
+    assert!(t.elapsed() >= e.state.config().timings.background_hold);
+}
+
+#[tokio::test]
+async fn no_hold_when_auto_off_and_no_update_asked() {
+    let e = env_gh(vec![]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "next", &script(5));
+    put(&d, "next.build", "5\n");
+    e.send("PUT", "/api/app/auto", json!({"enabled": false})).await;
+    let t = std::time::Instant::now();
+    appupdate::hold_background(&e.state).await;
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "retenue sans application prévue"
+    );
+}

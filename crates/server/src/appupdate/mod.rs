@@ -15,15 +15,18 @@ mod routes;
 use std::{
     fs,
     path::PathBuf,
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant};
 
+use files::{ApplyError, discard_next, try_apply, write_atomic};
 pub use files::{apply, rollback};
-use files::{discard_next, write_atomic};
 pub use github::{ASSET, Release};
 pub use routes::{auto, check, rollback_route, update, version};
 
@@ -141,6 +144,16 @@ pub async fn download(state: &AppState, rel: &Release) -> Result<(), String> {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
+    // Méta d'abord : un `next` sans méta serait refusé par `apply`.
+    let meta = NextMeta {
+        build: rel.build,
+        revision: rel.revision.clone(),
+        min_image_build: rel.min_image_build,
+    };
+    if let Err(e) = set_setting(state, "app.next", Some(&serde_json::to_string(&meta).expect("json"))).await {
+        let _ = fs::remove_file(&part);
+        return Err(format!("mise en attente impossible : {e}"));
+    }
     {
         let _g = state.0.app.files.lock().expect("app");
         let _ = fs::remove_file(dir.join("next.build"));
@@ -150,12 +163,6 @@ pub async fn download(state: &AppState, rel: &Release) -> Result<(), String> {
             return Err(format!("mise en attente impossible : {e}"));
         }
     }
-    let meta = NextMeta {
-        build: rel.build,
-        revision: rel.revision.clone(),
-        min_image_build: rel.min_image_build,
-    };
-    let _ = set_setting(state, "app.next", Some(&serde_json::to_string(&meta).expect("json"))).await;
     tracing::info!("mise à jour de l'appli : build {} téléchargé", rel.build);
     Ok(())
 }
@@ -181,8 +188,9 @@ async fn check_and_download(state: &AppState) -> Result<Option<u64>, String> {
     Ok(Some(rel.build))
 }
 
-/// Rien ne tourne : file des tours vide, aucune requête `/v1` depuis `idle_for`, aucun
-/// téléchargement de modèle, aucune tâche ni chargement moteur.
+/// Rien ne tourne : file des tours vide, aucune session occupée (tour, attente d'un
+/// accord, vérification), aucune requête `/v1` depuis `idle_for`, aucun téléchargement
+/// de modèle, aucune tâche ni chargement moteur.
 pub fn calm(state: &AppState) -> bool {
     use enginex_engine::supervisor::EngineState;
     let idle = state.config().timings.auto.idle_for.as_millis() as i64;
@@ -194,6 +202,7 @@ pub fn calm(state: &AppState) -> bool {
         .as_ref()
         .is_some_and(|j| !j.finished);
     state.queue().is_idle()
+        && !crate::bridge::any_busy(state)
         && now_ms() - state.last_done_ms() >= idle
         && !state.0.downloads.busy()
         && !job
@@ -203,12 +212,22 @@ pub fn calm(state: &AppState) -> bool {
         )
 }
 
+/// Départ de fond d'origine `origin` : retenu par `hold_background`, sauf le Tester
+/// (lancé à la main par Michael).
+pub async fn hold_start(state: &AppState, origin: &str) {
+    if origin != "bench" {
+        hold_background(state).await;
+    }
+}
+
 /// En tête des départs de fond (crons, agents) : attend, par pas de 250 ms, tant qu'une
-/// version attend son application, `background_hold` au plus par version.
+/// version attend une application voulue (auto, ou demandée à la main),
+/// `background_hold` au plus par version.
 pub async fn hold_background(state: &AppState) {
     let limit = state.config().timings.background_hold;
     loop {
-        let Some(b) = pending(state) else {
+        let wanted = state.0.app.job.load(Ordering::SeqCst) || auto_enabled(state).await;
+        let Some(b) = pending(state).filter(|_| wanted) else {
             *state.0.app.hold.lock().expect("app") = None;
             return;
         };
@@ -265,14 +284,26 @@ pub async fn tick(state: &AppState) {
         }
     }
     // Une mise à jour demandée à la main applique elle-même.
-    let job = state.0.app.job.load(std::sync::atomic::Ordering::SeqCst);
-    if pending(state).is_some()
-        && calm(state)
-        && !job
-        && let Err(e) = apply(state).await
-    {
-        discard_next(state);
-        fail(state, "Mise à jour de l'appli refusée", &e).await;
+    let job = state.0.app.job.load(Ordering::SeqCst);
+    if pending(state).is_some() && calm(state) && !job {
+        apply_or_report(state).await;
+    }
+}
+
+/// Application ; `true` si c'est fini (appliquée ou refusée), `false` : à retenter.
+async fn apply_or_report(state: &AppState) -> bool {
+    match try_apply(state).await {
+        Ok(()) => true,
+        Err(ApplyError::Busy) => false,
+        Err(ApplyError::Refused(e)) => {
+            discard_next(state);
+            fail(state, "Mise à jour de l'appli refusée", &e).await;
+            true
+        }
+        Err(ApplyError::Failed(e)) => {
+            fail(state, "Mise à jour de l'appli refusée", &e).await;
+            true
+        }
     }
 }
 
@@ -307,10 +338,7 @@ async fn update_job(state: &AppState) {
             )
             .await;
         }
-        if calm(state) {
-            if let Err(e) = apply(state).await {
-                fail(state, "Mise à jour de l'appli refusée", &e).await;
-            }
+        if calm(state) && apply_or_report(state).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;

@@ -199,6 +199,11 @@ pub fn hubs(state: &AppState) -> Vec<Arc<Hub>> {
     state.0.hubs.lock().expect("verrou").values().cloned().collect()
 }
 
+/// Une session est occupée : tour (même en attente d'un accord), vérification, fin de tour.
+pub fn any_busy(state: &AppState) -> bool {
+    hubs(state).iter().any(|h| h.busy_or_settling())
+}
+
 pub fn forget(state: &AppState, session_id: &str) {
     state.0.hubs.lock().expect("verrou").remove(session_id);
 }
@@ -354,7 +359,7 @@ impl Hub {
     }
 
     /// Ouvre une vérification (refus si tour ou vérification en cours).
-    pub(crate) fn verify_begin(&self, turn_id: &str) -> bool {
+    pub fn verify_begin(&self, turn_id: &str) -> bool {
         let mut st = self.st.lock().expect("verrou");
         if st.turn.is_some() || st.verify.is_some() {
             return false;
@@ -390,7 +395,7 @@ impl Hub {
             .is_none_or(|v| v.cancelled)
     }
 
-    pub(crate) fn verify_end(&self) {
+    pub fn verify_end(&self) {
         let mut st = self.st.lock().expect("verrou");
         st.verify = None;
         st.last_activity = Instant::now();

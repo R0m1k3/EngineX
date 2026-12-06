@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{NextMeta, app_dir, blocked, blocked_message, pending, record};
+use super::{NextMeta, app_dir, blocked, blocked_message, calm, pending, record};
 use crate::{
     feed, launcher,
     state::AppState,
@@ -47,32 +47,72 @@ async fn backup_db(state: &AppState, build: u64) {
     }
 }
 
+/// Échec d'une mise en service.
+pub(super) enum ApplyError {
+    /// Plus calme (tour démarré pendant la copie de la base) : `next` gardé, nouvel essai.
+    Busy,
+    /// `next` inutilisable (image trop vieille, méta absente…) : à jeter.
+    Refused(String),
+    /// Échec passager (fichiers) : `next` gardé.
+    Failed(String),
+}
+
+impl ApplyError {
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Busy => "EngineX occupé : application au prochain moment calme".into(),
+            Self::Refused(m) | Self::Failed(m) => m.clone(),
+        }
+    }
+}
+
 /// Met `next` en service : `current*` → `previous*`, `next*` → `current*`, `trial`
 /// armé, relance demandée. Refusé si l'image est trop vieille.
 pub async fn apply(state: &AppState) -> Result<(), String> {
+    try_apply(state).await.map_err(|e| e.message())
+}
+
+pub(super) async fn try_apply(state: &AppState) -> Result<(), ApplyError> {
     if state.config().build == 0 {
-        return Err("build local : pas de mise à jour".into());
+        return Err(ApplyError::Refused("build local : pas de mise à jour".into()));
     }
-    let n = pending(state).ok_or("aucune version téléchargée en attente")?;
+    let n = pending(state).ok_or_else(|| ApplyError::Failed("aucune version téléchargée en attente".into()))?;
+    // Téléchargement en cours : il remplacera `next` (et sa méta).
+    if state.0.app.download.try_lock().is_err() {
+        return Err(ApplyError::Busy);
+    }
     let meta: Option<NextMeta> = setting(state, "app.next")
         .await
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_str(&v).ok());
-    if let Some(m) = meta.filter(|m| m.build == n)
-        && blocked(state, m.min_image_build)
-    {
-        return Err(blocked_message(state, n, m.min_image_build));
+    // Sans méta, l'image requise est inconnue : refus (nouveau téléchargement ensuite).
+    let Some(m) = meta.filter(|m| m.build == n) else {
+        return Err(ApplyError::Refused(format!(
+            "build {n} : métadonnées du téléchargement absentes, nouveau téléchargement à la prochaine vérification"
+        )));
+    };
+    if blocked(state, m.min_image_build) {
+        return Err(ApplyError::Refused(blocked_message(state, n, m.min_image_build)));
     }
     backup_db(state, n).await;
     let dir = app_dir(state);
     {
         let _g = state.0.app.files.lock().expect("app");
-        if pending(state) != Some(n) {
-            return Err("la version en attente a changé".into());
+        // La copie de la base a pris du temps : un tour a pu démarrer.
+        if !calm(state) {
+            return Err(ApplyError::Busy);
         }
-        swap_in(&dir).map_err(|e| format!("mise en service impossible : {e}"))?;
-        launcher::arm_trial(&dir, n).map_err(|e| format!("marqueur d'essai : {e}"))?;
+        if pending(state) != Some(n) {
+            return Err(ApplyError::Failed("la version en attente a changé".into()));
+        }
+        // Marqueur avant l'échange : un arrêt avant l'échange laisse un marqueur dont le
+        // build n'est pas `current.build`, que le lanceur retire.
+        launcher::arm_trial(&dir, n).map_err(|e| ApplyError::Failed(format!("marqueur d'essai : {e}")))?;
+        if let Err(e) = swap_in(&dir) {
+            let _ = fs::remove_file(dir.join("trial"));
+            return Err(ApplyError::Failed(format!("mise en service impossible : {e}")));
+        }
     }
     let _ = set_setting(state, "app.next", None).await;
     let msg = format!("Build {n} appliqué : redémarrage");
