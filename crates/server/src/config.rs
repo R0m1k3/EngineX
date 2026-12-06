@@ -25,6 +25,8 @@ pub struct Timings {
     pub sandbox: SandboxTimings,
     /// Période du planificateur des crons.
     pub cron_tick: Duration,
+    /// Fenêtre d'essai d'une version mise à jour, après l'écoute du serveur HTTP.
+    pub app_trial: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +147,7 @@ impl Default for Timings {
             },
             sandbox: SandboxTimings::default(),
             cron_tick: Duration::from_secs(20),
+            app_trial: Duration::from_secs(60),
         }
     }
 }
@@ -158,6 +161,8 @@ pub struct Config {
     pub llama_bin: Option<PathBuf>,
     /// Binaire llama-server de l'image.
     pub image_bin: PathBuf,
+    /// Binaire de l'image, lanceur des versions de `<data>/app` (`ENGINEX_LAUNCHER`).
+    pub launcher_bin: PathBuf,
     /// llama-server patché pour l'architecture `maxwell-moe` (Maxwell-V1-Flash),
     /// que llama.cpp officiel ne charge pas : pris d'office pour ces modèles.
     pub maxwell_bin: PathBuf,
@@ -248,6 +253,7 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
             image_bin: var("ENGINEX_IMAGE_LLAMA_BIN", "/app/llama-server").into(),
+            launcher_bin: var("ENGINEX_LAUNCHER", "/usr/local/bin/enginex").into(),
             maxwell_bin: var("ENGINEX_MAXWELL_LLAMA_BIN", "/opt/llama-maxwell/llama-server").into(),
             nvidia_smi: var("ENGINEX_NVIDIA_SMI", "nvidia-smi").into(),
             trust_proxy: legacy || !trusted_proxies.is_empty(),

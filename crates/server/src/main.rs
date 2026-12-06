@@ -9,7 +9,11 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!("enginex {} {}", enginex_server::build_info::BUILD, enginex_server::build_info::REVISION);
+        println!(
+            "enginex {} {}",
+            enginex_server::build_info::BUILD,
+            enginex_server::build_info::REVISION
+        );
         return Ok(());
     }
     tracing_subscriber::fmt()
@@ -26,8 +30,55 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Au démarrage : une version plus récente de `<data>/app` prend la place de ce binaire.
+/// Retourne seulement si on continue avec ce binaire. Rend le build écarté, s'il y en a un.
+fn launch_newer(config: &Config) -> Option<u64> {
+    use enginex_server::{
+        build_info,
+        launcher::{self, Choice},
+    };
+    use std::os::unix::process::CommandExt;
+    if build_info::running_from_update() {
+        return None;
+    }
+    let app_dir = config.data_dir.join("app");
+    let mut rolled = None;
+    for _ in 0..2 {
+        match launcher::choose(&app_dir, build_info::BUILD) {
+            Choice::RunSelf => break,
+            Choice::RolledBack { build } => {
+                tracing::warn!("version {build} écartée : elle n'a pas démarré");
+                rolled = Some(build);
+            }
+            Choice::Exec(path) => {
+                tracing::info!("démarrage de la version mise à jour {}", path.display());
+                let err = std::process::Command::new(&path)
+                    .arg("serve")
+                    .env("ENGINEX_LAUNCHED", "1")
+                    .env("ENGINEX_IMAGE_BUILD", build_info::BUILD.to_string())
+                    .exec();
+                tracing::error!("exec de {} impossible : {err}", path.display());
+                break;
+            }
+        }
+    }
+    rolled
+}
+
+/// Relance après une mise à jour : le lanceur de l'image décide à nouveau de la version.
+fn exec_launcher(config: &Config) -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new(&config.launcher_bin)
+        .arg("serve")
+        .env_remove("ENGINEX_LAUNCHED")
+        .env_remove("ENGINEX_IMAGE_BUILD")
+        .exec();
+    anyhow::anyhow!("relance par {} impossible : {err}", config.launcher_bin.display())
+}
+
 async fn serve() -> anyhow::Result<()> {
     let config = Config::from_env()?;
+    let rolled_back = launch_newer(&config);
     config.check_data_dir()?;
     let pool = db::open(&config.data_dir).await?;
     let bind = config.bind;
@@ -36,6 +87,18 @@ async fn serve() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("lecture de la base : {e}"))?;
     state.start_background().await?;
+    // Pas de rolled-back lu deux fois : le fichier est supprimé à la lecture.
+    let app_dir = state.config().data_dir.join("app");
+    for build in rolled_back
+        .into_iter()
+        .chain(enginex_server::launcher::take_rolled_back(&app_dir))
+        .take(1)
+    {
+        enginex_server::feed::emit(
+            &state,
+            enginex_server::feed::Note::new("app", "warn", format!("Version {build} écartée : elle n'a pas démarré")),
+        );
+    }
     if let Some(pb) = state.config().web.preview_bind {
         let l = tokio::net::TcpListener::bind(pb).await?;
         tracing::info!("aperçu des apps sur {pb}");
@@ -48,12 +111,28 @@ async fn serve() -> anyhow::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("EngineX {} écoute sur {bind}", env!("CARGO_PKG_VERSION"));
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(state.config().timings.app_trial).await;
+            let build = enginex_server::build_info::BUILD;
+            if enginex_server::launcher::mark_healthy(&state.config().data_dir.join("app"), build) {
+                enginex_server::feed::emit(
+                    &state,
+                    enginex_server::feed::Note::new("app", "info", format!("Mise à jour appliquée : build {build}")),
+                );
+            }
+        });
+    }
     axum::serve(
         listener,
         app(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(state))
+    .with_graceful_shutdown(shutdown_signal(state.clone()))
     .await?;
+    if state.restart_requested() {
+        return Err(exec_launcher(state.config()));
+    }
     Ok(())
 }
 
@@ -72,7 +151,7 @@ async fn shutdown_signal(state: AppState) {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    tokio::select! { _ = ctrl_c => {}, _ = term => {}, _ = state.restart_notified() => {} }
     tracing::info!("arrêt demandé");
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(25)).await;

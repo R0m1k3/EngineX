@@ -24,6 +24,7 @@ pub mod feed;
 pub mod files;
 pub mod forge;
 pub mod git;
+pub mod launcher;
 pub mod limiter;
 pub mod mask;
 pub mod mcp;

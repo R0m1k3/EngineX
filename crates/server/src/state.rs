@@ -107,6 +107,9 @@ pub(crate) struct Inner {
     pub gates: crate::appgate::Gates,
     /// Onglets des sessions sur le navigateur de la stack.
     pub browser: enginex_browser::Browser,
+    /// Relance demandée (mise à jour téléchargée) : `main` arrête proprement puis `exec`.
+    pub restart: AtomicBool,
+    pub restart_notify: tokio::sync::Notify,
 }
 
 impl AppState {
@@ -165,6 +168,8 @@ impl AppState {
             previews: Default::default(),
             gates: Default::default(),
             browser,
+            restart: AtomicBool::new(false),
+            restart_notify: tokio::sync::Notify::new(),
         }))
     }
 
@@ -185,6 +190,24 @@ impl AppState {
     /// Les sas d'app ouverts au navigateur (voir `appgate`).
     pub fn gates(&self) -> &crate::appgate::Gates {
         &self.0.gates
+    }
+
+    /// Demande l'arrêt propre puis la relance du processus par le lanceur.
+    pub fn request_restart(&self) {
+        self.0.restart.store(true, Ordering::SeqCst);
+        self.0.restart_notify.notify_one();
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.0.restart.load(Ordering::SeqCst)
+    }
+
+    /// Résolu quand une relance est demandée (même avant l'appel).
+    pub async fn restart_notified(&self) {
+        let n = self.0.restart_notify.notified();
+        if !self.restart_requested() {
+            n.await;
+        }
     }
 
     pub fn config(&self) -> &Config {

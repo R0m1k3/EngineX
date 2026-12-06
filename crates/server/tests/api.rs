@@ -35,6 +35,7 @@ async fn env_proxies(proxies: &str) -> Env {
         llama_bin: Some(fixture.clone()),
         maxwell_bin: "/nonexistent/llama-server-maxwell".into(),
         image_bin: fixture,
+        launcher_bin: "/nonexistent/enginex".into(),
         nvidia_smi: "/nonexistent/nvidia-smi".into(),
         trust_proxy: !trusted_proxies.is_empty(),
         trusted_proxies,

@@ -340,6 +340,7 @@ pub fn test_timings() -> Timings {
             memory_turn_timeout: Duration::from_secs(600),
         },
         cron_tick: Duration::from_millis(100),
+        app_trial: Duration::from_millis(200),
     }
 }
 
@@ -454,6 +455,7 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         llama_bin: None,
         maxwell_bin: dir.path().join("llama-server-maxwell"),
         image_bin,
+        launcher_bin: dir.path().join("enginex-launcher"),
         nvidia_smi: "/nonexistent/nvidia-smi".into(),
         trust_proxy: false,
         trusted_proxies: Vec::new(),
