@@ -17,8 +17,8 @@
   const CHANGE = { new: 'nouveau', modified: 'modifié', removed: 'supprimé', unchanged: 'inchangé' } as const;
   const open = $derived(skills.reduce((n, s) => n + s.files.length, 0) <= 3);
 
+  // Diff sans en-tête de fichier (`stage::review`) : `+++` ou `---` est une vraie ligne ajoutée ou supprimée.
   function lineClass(l: string): string {
-    if (l.startsWith('+++') || l.startsWith('---')) return '';
     if (l.startsWith('@@')) return 'hunk';
     if (l.startsWith('+')) return 'add';
     if (l.startsWith('-')) return 'del';
