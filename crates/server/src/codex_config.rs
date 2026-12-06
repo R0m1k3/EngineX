@@ -66,6 +66,18 @@ Files are on disk and intact. The next LLM must NOT rewrite a file marked COMPLE
 slices (wc -l, grep -n, sed -n 'a,bp') and continue a PARTIAL file from its last section. Be concise and \
 structured.";
 
+/// Outils et compétences de Codex inutiles sur un llama-server à une file :
+/// sous-agents (`multi_agent`, ~3 100 jetons d'outils), objectifs (`goals`,
+/// ~900) et compétences OpenAI livrées avec Codex (imagegen, openai-docs…,
+/// ~400). Mesuré sur Codex 0.174 : 13,9k jetons envoyés à chaque appel avant
+/// le premier message, dont ~4,4k pour ces trois-là.
+const TRIM: &str = "[features]\n\
+                    multi_agent = false\n\
+                    goals = false\n\
+                    \n\
+                    [skills.bundled]\n\
+                    enabled = false\n";
+
 /// Texte du `config.toml` (sans la clé, lue dans `ENGINEX_API_KEY`).
 /// Config Codex ; `mcp` : URL du serveur MCP d'EngineX (sandboxes seulement,
 /// il exige leur clé interne).
@@ -84,7 +96,9 @@ pub fn render(model: &str, ctx: u64, reserve: u64, base_url: &str, mcp: Option<&
          [model_providers.enginex]\n\
          name = \"EngineX\"\n\
          base_url = {base}\n\
-         env_key = \"{ENV_KEY}\"\n",
+         env_key = \"{ENV_KEY}\"\n\
+         \n\
+         {TRIM}",
         model = toml_str(model),
         base = toml_str(base_url),
         prompt = toml_str(COMPACT_PROMPT),
@@ -139,6 +153,16 @@ mod tests {
         assert_eq!(compact_limit(16384, 26624), 8192);
         // Inkling 40k + 16k de réflexion : 14336 bouclait, 20480 désormais.
         assert_eq!(compact_limit(40960, 26624), 20480);
+    }
+
+    #[test]
+    fn toml_drops_tools_useless_on_one_local_slot() {
+        let t = super::render("qwen", 65536, 0, "http://x/v1", Some("http://m/mcp"));
+        let v: toml::Value = toml::from_str(&t).expect("TOML valide");
+        assert_eq!(v["features"]["multi_agent"].as_bool(), Some(false));
+        assert_eq!(v["features"]["goals"].as_bool(), Some(false));
+        assert_eq!(v["skills"]["bundled"]["enabled"].as_bool(), Some(false));
+        assert!(v["mcp_servers"]["enginex"]["url"].is_str());
     }
 
     #[test]
