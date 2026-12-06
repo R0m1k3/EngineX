@@ -960,3 +960,72 @@ async fn skill_save_is_explained_outside_the_bench() {
         assert!(!b.contains("skill_save"), "{b}");
     }
 }
+
+/// Un secret ajouté au coffre entre la carte et l'accord change le contenu
+/// masqué : nouvelle carte, l'ancienne ne vaut plus.
+#[tokio::test]
+async fn skill_card_follows_the_mask() {
+    let e = env().await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "jeton secret-tardif-77");
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"]})).await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    let first = pending(&e, &sid);
+    assert!(
+        first[0]["params"]["skills"][0]["files"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("secret-tardif-77")
+    );
+    let r = e
+        .send(
+            "PUT",
+            "/api/vault",
+            json!({"scope": "global", "name": "LATE", "value": "secret-tardif-77"}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"]})).await;
+    assert!(err && t.starts_with("[attente]"), "{t}");
+    let second = pending(&e, &sid);
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_ne!(second[0]["rid"], first[0]["rid"]);
+    let text = second[0]["params"]["skills"][0]["files"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("secret-tardif-77"), "{text}");
+}
+
+/// De bout en bout : compétence acceptée « toujours active », puis nouvelle
+/// session : copiée dans `CODEX_HOME/skills` et jointe aux instructions.
+#[tokio::test]
+async fn accepted_always_skill_reaches_the_next_session() {
+    let steps = script_with("text", |_| {});
+    let end = step_pos(&steps, 0, is_send("turn/completed"));
+    let (e, fake) = env_sessions(&steps[..=end]).await;
+    make_active_preset(&e).await;
+    let (sid, key, work) = session_in_turn(&e, "user").await;
+    stage_skill(&work, "demo", "Toujours écrire les dates en ISO.");
+    let accept = accept_next(&e, &sid);
+    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"], "always": ["demo"]})).await;
+    accept.await.unwrap();
+    assert!(!err, "{t}");
+
+    let sid2 = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid2}/events")).await;
+    turn(&e, &sid2, "bonjour").await;
+    ev.until("turn_stored", |_| true).await;
+    let copied = e
+        .dir
+        .path()
+        .join(format!("data/sessions/{sid2}/codex/skills/demo/SKILL.md"));
+    assert!(
+        std::fs::read_to_string(&copied).unwrap().contains("dates en ISO"),
+        "{copied:?}"
+    );
+    let instr = fake.received("thread/start")[0]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(instr.contains("Compétences toujours actives"), "{instr}");
+    assert!(instr.contains("dates en ISO"), "{instr}");
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}

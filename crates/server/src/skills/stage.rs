@@ -525,7 +525,7 @@ mod tests {
             assert!(e.contains("caractère"), "{bad:?} : {e}");
         }
         let d = base();
-        put(d.path(), &format!("dossier\u{202a}/a.md"), b"x");
+        put(d.path(), "dossier\u{202a}/a.md", b"x");
         assert!(read_staged(d.path(), "demo").unwrap_err().contains("caractère"));
     }
 

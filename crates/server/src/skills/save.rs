@@ -56,7 +56,8 @@ struct Item {
 
 /// Compétences lues et contrôlées par un appel, avec la carte à montrer.
 pub struct Prepared {
-    /// `skill:` + empreinte du contenu brut lu et de `always`.
+    /// `skill:` + empreinte du contenu brut lu et de `always`, puis celle du
+    /// contenu masqué.
     pub key: String,
     /// Paramètres de la carte d'accord.
     pub params: Value,
@@ -212,7 +213,7 @@ pub async fn prepare(state: &AppState, work: &Path, names: &[String], asked: &[S
         tracing::error!("skill_save : lecture interrompue : {e}");
         "erreur interne d'EngineX".to_string()
     })??;
-    let key = format!("{SKILL_KEY}{}", stage::fingerprint(&raw, asked));
+    let raw_print = stage::fingerprint(&raw, asked);
     let masker = state.masker();
     let root = dir(state);
     let (mut items, mut reviews, mut lines) = (Vec::new(), Vec::new(), Vec::new());
@@ -233,6 +234,11 @@ pub async fn prepare(state: &AppState, work: &Path, names: &[String], asked: &[S
         lines.push(summary(&it, asked.contains(&it.staged.name)));
         items.push(it);
     }
+    // Empreinte du brut (ce qui a été lu) et du masqué (ce qui est montré et
+    // enregistré) : un masque changé entre la carte et l'accord fait une
+    // nouvelle carte.
+    let shown: Vec<Staged> = items.iter().map(|i| i.staged.clone()).collect();
+    let key = format!("{SKILL_KEY}{raw_print}-{}", stage::fingerprint(&shown, asked));
     let active = always(state).await;
     let nothing = items.iter().all(|i| i.status == Status::Unchanged) && asked.iter().all(|a| active.contains(a));
     let (entries, total) = projected_always(state, &active, asked, &items).await;
