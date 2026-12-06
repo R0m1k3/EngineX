@@ -130,16 +130,16 @@ async fn serve() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal(state.clone()))
     .await?;
-    if state.restart_requested() {
+    if should_exec(&state) {
         return Err(exec_launcher(state.config()));
     }
     Ok(())
 }
 
-/// SIGTERM ou SIGINT : sandboxes supprimées (8 s au plus), puis llama-server
-/// arrêté (15 s au plus), puis les requêtes en cours finissent ; sortie
-/// forcée au bout de 25 s.
-async fn shutdown_signal(state: AppState) {
+/// Un SIGTERM / SIGINT a été reçu : une relance demandée ne doit alors plus faire `exec`.
+static TERMINATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn termination_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -151,10 +151,39 @@ async fn shutdown_signal(state: AppState) {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    tokio::select! { _ = ctrl_c => {}, _ = term => {}, _ = state.restart_notified() => {} }
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Faut-il relancer par `exec` (relance demandée, aucun signal d'arrêt reçu) ?
+fn should_exec(state: &AppState) -> bool {
+    state.restart_requested() && !TERMINATED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// SIGTERM ou SIGINT, ou relance demandée : sandboxes supprimées (8 s au plus), puis
+/// llama-server arrêté (15 s au plus), puis les requêtes en cours finissent ; au bout de
+/// 25 s (flux ouverts) : `exec` du lanceur si relance, sinon sortie forcée.
+async fn shutdown_signal(state: AppState) {
+    tokio::select! {
+        _ = termination_signal() => {
+            TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+        _ = state.restart_notified() => {
+            // Un arrêt demandé pendant la relance (`docker stop`) l'emporte.
+            tokio::spawn(async {
+                termination_signal().await;
+                TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    }
     tracing::info!("arrêt demandé");
-    tokio::spawn(async {
+    let forced = state.clone();
+    tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(25)).await;
+        if should_exec(&forced) {
+            tracing::warn!("flux encore ouverts : relance forcée");
+            tracing::error!("{}", exec_launcher(forced.config()));
+            std::process::exit(1);
+        }
         std::process::exit(0);
     });
     state.shutdown_sessions().await;

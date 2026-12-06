@@ -7,7 +7,7 @@
 //! Tout passe par des fichiers : `choose` tourne avant la base et avant tout travail lourd.
 
 use std::{
-    fs,
+    fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -64,35 +64,89 @@ fn roll_back(app_dir: &Path) {
     }
 }
 
+/// Marqueur d'essai « armé » : `<build>`, écrit avant la relance. Au démarrage suivant,
+/// `choose` le passe à « démarré » (`<build> started`) juste avant d'exec la version.
+pub fn arm_trial(app_dir: &Path, build: u64) -> io::Result<()> {
+    write_trial(app_dir, &format!("{build}\n"))
+}
+
+fn write_trial(app_dir: &Path, text: &str) -> io::Result<()> {
+    let tmp = app_dir.join("trial.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, app_dir.join("trial"))
+}
+
+/// Contenu de `trial` : (build, démarré ?). Illisible = `None`.
+fn read_trial(path: &Path) -> Option<(u64, bool)> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut it = text.split_whitespace();
+    let build = it.next()?.parse().ok()?;
+    match it.next() {
+        None => Some((build, false)),
+        Some("started") => Some((build, true)),
+        _ => None,
+    }
+}
+
 pub fn choose(app_dir: &Path, own_build: u64) -> Choice {
     let trial = app_dir.join("trial");
+    let mut armed = None;
     if trial.exists() {
-        let build = read_build(&trial);
+        match read_trial(&trial) {
+            // Armé par `apply` : la relance n'a pas encore démarré cette version.
+            Some((b, false)) if read_build(&app_dir.join("current.build")) == Some(b) => armed = Some(b),
+            Some((_, false)) => {
+                // Marqueur périmé : rien à défaire.
+                let _ = fs::remove_file(&trial);
+            }
+            _ => return roll_back_trial(app_dir, read_trial(&trial).map(|t| t.0)),
+        }
+    }
+    // Un build local ou de branche (0) n'applique jamais de mise à jour.
+    if own_build == 0 {
+        if armed.is_some() {
+            let _ = fs::remove_file(&trial);
+        }
+        return Choice::RunSelf;
+    }
+    let cur = app_dir.join("current");
+    match read_build(&app_dir.join("current.build")) {
+        Some(b) if b > own_build && !skipped_list(app_dir).contains(&b) && is_executable(&cur) => {
+            if armed == Some(b) && write_trial(app_dir, &format!("{b} started\n")).is_err() {
+                return Choice::RunSelf;
+            }
+            Choice::Exec(cur)
+        }
+        _ => {
+            // Armé mais pas lancé (version non exécutable, écartée…) : plus d'essai à suivre.
+            if armed.is_some() {
+                let _ = fs::remove_file(&trial);
+            }
+            Choice::RunSelf
+        }
+    }
+}
+
+fn roll_back_trial(app_dir: &Path, build: Option<u64>) -> Choice {
+    let trial = app_dir.join("trial");
+    {
         roll_back(app_dir);
         if let Some(b) = build {
             skip(app_dir, b);
             let _ = fs::write(app_dir.join("rolled-back"), format!("{b}\n"));
         }
         let _ = fs::remove_file(&trial);
-        if let Some(build) = build {
-            return Choice::RolledBack { build };
-        }
     }
-    // Un build local ou de branche (0) n'applique jamais de mise à jour.
-    if own_build == 0 {
-        return Choice::RunSelf;
-    }
-    let cur = app_dir.join("current");
-    match read_build(&app_dir.join("current.build")) {
-        Some(b) if b > own_build && !skipped_list(app_dir).contains(&b) && is_executable(&cur) => Choice::Exec(cur),
-        _ => Choice::RunSelf,
+    match build {
+        Some(build) => Choice::RolledBack { build },
+        None => Choice::RunSelf,
     }
 }
 
 /// La version en essai a tenu : le marqueur disparaît. Vrai s'il contenait `own_build`.
 pub fn mark_healthy(app_dir: &Path, own_build: u64) -> bool {
     let trial = app_dir.join("trial");
-    if read_build(&trial) == Some(own_build) {
+    if read_trial(&trial).map(|t| t.0) == Some(own_build) {
         return fs::remove_file(&trial).is_ok();
     }
     false
@@ -159,14 +213,14 @@ mod tests {
     }
 
     #[test]
-    fn trial_left_rolls_back_and_skips() {
+    fn started_trial_rolls_back_and_skips() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
         exe(&p.join("current"));
         put(p, "current.build", "5");
         exe(&p.join("previous"));
         put(p, "previous.build", "4");
-        put(p, "trial", "5\n");
+        put(p, "trial", "5 started\n");
         assert_eq!(choose(p, 3), Choice::RolledBack { build: 5 });
         assert_eq!(read_build(&p.join("current.build")), Some(4));
         assert!(!p.join("previous").exists() && !p.join("previous.build").exists());
@@ -183,7 +237,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         exe(&d.path().join("current"));
         put(d.path(), "current.build", "5");
-        put(d.path(), "trial", "5");
+        put(d.path(), "trial", "5 started");
         choose(d.path(), 3);
         assert_eq!(read_build(&d.path().join("rolled-back")), Some(5));
     }
@@ -194,7 +248,7 @@ mod tests {
         let p = d.path();
         exe(&p.join("current"));
         put(p, "current.build", "5");
-        put(p, "trial", "5");
+        put(p, "trial", "5 started");
         assert_eq!(choose(p, 3), Choice::RolledBack { build: 5 });
         assert!(!p.join("current").exists() && !p.join("current.build").exists());
         assert_eq!(choose(p, 3), Choice::RunSelf);
@@ -210,5 +264,34 @@ mod tests {
         assert!(mark_healthy(p, 5));
         assert!(!p.join("trial").exists());
         assert!(!mark_healthy(p, 5));
+        put(p, "trial", "5 started\n");
+        assert!(!mark_healthy(p, 4));
+        assert!(mark_healthy(p, 5));
+        assert!(!p.join("trial").exists());
+    }
+
+    #[test]
+    fn armed_trial_is_started_and_execed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        exe(&p.join("current"));
+        put(p, "current.build", "5");
+        arm_trial(p, 5).unwrap();
+        assert_eq!(choose(p, 3), Choice::Exec(p.join("current")));
+        assert_eq!(fs::read_to_string(p.join("trial")).unwrap().trim(), "5 started");
+        // Le démarrage suivant sans mark_healthy : retour arrière.
+        assert_eq!(choose(p, 3), Choice::RolledBack { build: 5 });
+    }
+
+    #[test]
+    fn stale_armed_trial_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        exe(&p.join("current"));
+        put(p, "current.build", "4");
+        arm_trial(p, 5).unwrap();
+        assert_eq!(choose(p, 3), Choice::Exec(p.join("current")));
+        assert!(!p.join("trial").exists() && !p.join("rolled-back").exists());
+        assert_eq!(read_build(&p.join("current.build")), Some(4));
     }
 }
