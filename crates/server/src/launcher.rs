@@ -24,7 +24,7 @@ pub enum Choice {
 }
 
 /// Numéro écrit dans un fichier ; absent, vide ou illisible = `None`.
-fn read_build(path: &Path) -> Option<u64> {
+pub(crate) fn read_build(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
@@ -32,14 +32,14 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn skipped_list(app_dir: &Path) -> Vec<u64> {
+pub(crate) fn read_skipped(app_dir: &Path) -> Vec<u64> {
     fs::read_to_string(app_dir.join("skipped"))
         .map(|s| s.lines().filter_map(|l| l.trim().parse().ok()).collect())
         .unwrap_or_default()
 }
 
-fn skip(app_dir: &Path, build: u64) {
-    let mut list = skipped_list(app_dir);
+pub(crate) fn add_skipped(app_dir: &Path, build: u64) {
+    let mut list = read_skipped(app_dir);
     if !list.contains(&build) {
         list.push(build);
     }
@@ -48,7 +48,7 @@ fn skip(app_dir: &Path, build: u64) {
 }
 
 /// Retour arrière : `previous` redevient `current`, sinon `current` disparaît.
-fn roll_back(app_dir: &Path) {
+pub(crate) fn roll_back(app_dir: &Path) {
     let (cur, cur_b) = (app_dir.join("current"), app_dir.join("current.build"));
     let (prev, prev_b) = (app_dir.join("previous"), app_dir.join("previous.build"));
     let _ = fs::remove_file(&cur_b);
@@ -111,7 +111,7 @@ pub fn choose(app_dir: &Path, own_build: u64) -> Choice {
     }
     let cur = app_dir.join("current");
     match read_build(&app_dir.join("current.build")) {
-        Some(b) if b > own_build && !skipped_list(app_dir).contains(&b) && is_executable(&cur) => {
+        Some(b) if b > own_build && !read_skipped(app_dir).contains(&b) && is_executable(&cur) => {
             if armed == Some(b) && write_trial(app_dir, &format!("{b} started\n")).is_err() {
                 return Choice::RunSelf;
             }
@@ -132,7 +132,7 @@ fn roll_back_trial(app_dir: &Path, build: Option<u64>) -> Choice {
     {
         roll_back(app_dir);
         if let Some(b) = build {
-            skip(app_dir, b);
+            add_skipped(app_dir, b);
             let _ = fs::write(app_dir.join("rolled-back"), format!("{b}\n"));
         }
         let _ = fs::remove_file(&trial);
@@ -224,7 +224,7 @@ mod tests {
         assert_eq!(choose(p, 3), Choice::RolledBack { build: 5 });
         assert_eq!(read_build(&p.join("current.build")), Some(4));
         assert!(!p.join("previous").exists() && !p.join("previous.build").exists());
-        assert!(skipped_list(p).contains(&5));
+        assert!(read_skipped(p).contains(&5));
         assert_eq!(take_rolled_back(p), Some(5));
         assert_eq!(take_rolled_back(p), None);
         assert!(!p.join("trial").exists());

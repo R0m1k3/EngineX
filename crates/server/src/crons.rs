@@ -517,6 +517,8 @@ pub(crate) async fn run_prompt(
     timeout: Duration,
     origin: &'static str,
 ) -> (&'static str, String) {
+    // Une mise à jour de l'appli attend le calme : départ retenu (30 min au plus).
+    crate::appupdate::hold_background(state).await;
     let started = now();
     if let Err(e) = sessions::start_turn(state, sid, text, Vec::new(), origin).await {
         return ("failed", reason(&e));

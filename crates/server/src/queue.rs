@@ -174,6 +174,12 @@ impl Queue {
         self.notify.notify_waiters();
     }
 
+    /// Aucun bail tenu, aucune demande en attente.
+    pub fn is_idle(&self) -> bool {
+        let g = self.inner.lock().expect("file");
+        g.holders.is_empty() && g.waiting.is_empty()
+    }
+
     pub fn holds(&self, who: &Who) -> bool {
         self.inner.lock().expect("file").holders.contains_key(who)
     }

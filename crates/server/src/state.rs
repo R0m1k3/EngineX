@@ -81,6 +81,8 @@ pub(crate) struct Inner {
     /// Fin de la dernière requête `/v1` (ms Unix ; 0 = jamais).
     pub last_done_ms: AtomicI64,
     pub auto: crate::autoupdate::AutoState,
+    /// Mise à jour de l'appli (releases `app-N`).
+    pub app: crate::appupdate::AppUpdate,
     /// Échecs de clé d'API par IP, séparé de celui de la connexion.
     pub v1_limiter: Mutex<Limiter>,
     /// Dernière note au fil par (clé d'administration, méthode, route).
@@ -154,6 +156,7 @@ impl AppState {
             feed: Default::default(),
             last_done_ms: AtomicI64::new(0),
             auto: Default::default(),
+            app: Default::default(),
             v1_limiter: Mutex::new(Limiter::new(V1_MAX_FAILURES, crate::limiter::WINDOW)),
             admin_traces: Default::default(),
             vault: Default::default(),
@@ -278,6 +281,7 @@ impl AppState {
         crate::feed::spawn(self);
         if self.config().timings.auto_loop {
             tokio::spawn(crate::autoupdate::run(self.clone()));
+            tokio::spawn(crate::appupdate::run(self.clone()));
         }
         Ok(())
     }

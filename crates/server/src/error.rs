@@ -95,6 +95,9 @@ pub enum ApiError {
     RecipeExists,
     #[error("no_recipe")]
     NoRecipe,
+    /// Ni `current` ni `previous` dans `<data>/app`.
+    #[error("nothing_to_roll_back")]
+    NothingToRollBack,
     /// `true` : trop gros (413), sinon type refusé (400).
     #[error("attachment_invalid")]
     AttachmentInvalid(bool),
@@ -156,6 +159,7 @@ impl ApiError {
             | Self::NoSnapshot
             | Self::RecipeExists
             | Self::NoRecipe
+            | Self::NothingToRollBack
             | Self::MemoryChanged
             | Self::FileChanged => StatusCode::CONFLICT,
             Self::Protected => StatusCode::FORBIDDEN,

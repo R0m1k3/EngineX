@@ -1,0 +1,338 @@
+//! Mise à jour de l'appli depuis les releases GitHub `app-N` (faux GitHub local).
+
+mod common;
+
+use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+
+use axum::{Json, Router, extract::Path as UrlPath, http::StatusCode, response::IntoResponse, routing::get};
+use common::*;
+use enginex_server::{
+    appupdate,
+    queue::{Ask, USER, Who},
+};
+use serde_json::{Value, json};
+
+const ASSET: &str = "enginex-x86_64-linux-musl";
+
+/// Une release du faux GitHub.
+struct Rel {
+    build: u64,
+    min_image: u64,
+    /// Somme publiée fausse.
+    bad_sha: bool,
+}
+
+fn rel(build: u64) -> Rel {
+    Rel {
+        build,
+        min_image: 1,
+        bad_sha: false,
+    }
+}
+
+/// Faux binaire : `--version` affiche `enginex <N> <sha>`.
+fn script(build: u64) -> String {
+    format!("#!/bin/sh\necho \"enginex {build} rev{build}\"\n")
+}
+
+/// Faux GitHub : `/repos/{owner}/{repo}/releases` et les assets.
+async fn serve_github(rels: Vec<Rel>) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let list: Vec<Value> = rels
+        .iter()
+        .map(|r| {
+            json!({
+                "tag_name": format!("app-{}", r.build),
+                "draft": false,
+                "prerelease": false,
+                "body": format!("revision: rev{}\nmin_image_build: {}\n", r.build, r.min_image),
+                "assets": [
+                    {"name": ASSET, "browser_download_url": format!("{base}/dl/{}/bin", r.build)},
+                    {"name": format!("{ASSET}.sha256"), "browser_download_url": format!("{base}/dl/{}/sha", r.build)},
+                ],
+            })
+        })
+        .collect();
+    let bad: Vec<u64> = rels.iter().filter(|r| r.bad_sha).map(|r| r.build).collect();
+    let app = Router::new()
+        .route(
+            "/repos/{owner}/{repo}/releases",
+            get(move || {
+                let list = list.clone();
+                async move { Json(Value::Array(list)) }
+            }),
+        )
+        .route(
+            "/dl/{build}/{what}",
+            get(move |UrlPath((b, what)): UrlPath<(u64, String)>| {
+                let bad = bad.contains(&b);
+                async move {
+                    let body = script(b);
+                    match what.as_str() {
+                        "bin" => body.into_response(),
+                        "sha" if bad => format!("{}  {ASSET}\n", "0".repeat(64)).into_response(),
+                        "sha" => format!("{}  {ASSET}\n", sha_hex(body.as_bytes())).into_response(),
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+/// EngineX au build 2 (image 2) branché sur le faux GitHub.
+async fn env_gh(rels: Vec<Rel>) -> Env {
+    env_build(rels, 2).await
+}
+
+async fn env_build(rels: Vec<Rel>, build: u64) -> Env {
+    let gh = serve_github(rels).await;
+    env_cfg("", move |c| {
+        c.web.github_api = gh;
+        c.app_repo = "R0m1k3/EngineX".into();
+        c.build = build;
+        c.image_build = build;
+    })
+    .await
+}
+
+fn app_dir(e: &Env) -> std::path::PathBuf {
+    e.state.config().data_dir.join("app")
+}
+
+fn put(dir: &Path, name: &str, text: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(name), text).unwrap();
+}
+
+fn put_exe(dir: &Path, name: &str, text: &str) {
+    put(dir, name, text);
+    std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn read(dir: &Path, name: &str) -> String {
+    std::fs::read_to_string(dir.join(name))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+async fn wait_restart(e: &Env) {
+    for _ in 0..200 {
+        if e.state.restart_requested() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("relance jamais demandée : {}", e.get("/api/app/version").await.text);
+}
+
+#[tokio::test]
+async fn finds_newest_release() {
+    let e = env_gh(vec![rel(3), rel(5), rel(4)]).await;
+    let r = e.send("POST", "/api/app/check", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let v = e.get("/api/app/version").await.body;
+    assert_eq!(v["latest"]["build"], 5, "{v}");
+    assert_eq!(v["latest"]["revision"], "rev5");
+    assert_eq!(v["build"], 2);
+    assert_eq!(v["image_build"], 2);
+    assert_eq!(v["auto"], true);
+    assert_eq!(v["last_check"]["ok"], true);
+    assert!(v["pending"].is_null() && v["previous"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn skipped_release_ignored() {
+    let e = env_gh(vec![rel(3), rel(5), rel(4)]).await;
+    put(&app_dir(&e), "skipped", "5\n");
+    e.send("POST", "/api/app/check", json!({})).await;
+    let v = e.get("/api/app/version").await.body;
+    assert_eq!(v["latest"]["build"], 4, "{v}");
+    assert_eq!(v["skipped"], json!([5]));
+}
+
+#[tokio::test]
+async fn local_build_never_offered() {
+    let e = env_build(vec![rel(5)], 0).await;
+    e.send("POST", "/api/app/check", json!({})).await;
+    let v = e.get("/api/app/version").await.body;
+    assert!(v["latest"].is_null(), "{v}");
+    assert!(appupdate::latest(&e.state).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn bad_checksum_changes_nothing() {
+    let e = env_gh(vec![Rel {
+        bad_sha: true,
+        ..rel(5)
+    }])
+    .await;
+    let r = e.send("POST", "/api/app/update", json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let v = e.until("/api/app/version", |v| v["last_check"]["ok"] == false).await;
+    assert!(v["last_check"]["message"].as_str().unwrap().contains("SHA-256"), "{v}");
+    let d = app_dir(&e);
+    for f in ["next", "next.part", "next.build", "current"] {
+        assert!(!d.join(f).exists(), "{f} présent");
+    }
+    assert!(!e.state.restart_requested());
+}
+
+#[tokio::test]
+async fn update_waits_for_idle_queue() {
+    let e = env_gh(vec![rel(5)]).await;
+    let lease = e
+        .state
+        .queue()
+        .acquire(
+            &e.state,
+            Ask {
+                who: Who::Session("tour".into()),
+                priority: USER,
+                preset: None,
+                label: "tour".into(),
+            },
+            &|_| {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    assert!(!e.state.queue().is_idle());
+    let r = e.send("POST", "/api/app/update", json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    e.until("/api/app/version", |v| v["pending"] == 5).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!e.state.restart_requested(), "appliquée pendant un tour");
+    assert!(app_dir(&e).join("next").exists());
+    drop(lease);
+    assert!(e.state.queue().is_idle());
+    wait_restart(&e).await;
+    assert_eq!(read(&app_dir(&e), "current.build"), "5");
+}
+
+#[tokio::test]
+async fn apply_moves_files_and_requests_restart() {
+    let e = env_gh(vec![rel(5)]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "current", &script(3));
+    put(&d, "current.build", "3\n");
+    let r = e.send("POST", "/api/app/update", json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    wait_restart(&e).await;
+    assert_eq!(read(&d, "current.build"), "5");
+    assert_eq!(read(&d, "trial"), "5");
+    assert_eq!(read(&d, "current"), script(5).trim());
+    assert_eq!(read(&d, "previous.build"), "3");
+    assert_eq!(read(&d, "previous"), script(3).trim());
+    for f in ["next", "next.part", "next.build"] {
+        assert!(!d.join(f).exists(), "{f} présent");
+    }
+    assert!(d.join("db-before-5.sqlite").is_file(), "copie de la base");
+    let v = e.get("/api/app/version").await.body;
+    assert_eq!(v["previous"], 3, "{v}");
+    assert_eq!(v["last_check"]["ok"], true);
+}
+
+#[tokio::test]
+async fn min_image_build_blocks() {
+    let e = env_gh(vec![Rel {
+        min_image: 99,
+        ..rel(5)
+    }])
+    .await;
+    e.send("POST", "/api/app/update", json!({})).await;
+    let v = e.until("/api/app/version", |v| v["last_check"]["ok"] == false).await;
+    let msg = v["last_check"]["message"].as_str().unwrap();
+    assert!(msg.contains("mettez à jour le conteneur"), "{msg}");
+    assert_eq!(v["latest"]["build"], 5, "proposée quand même : {v}");
+    assert_eq!(v["latest"]["blocked"], true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!e.state.restart_requested());
+    assert!(!app_dir(&e).join("current").exists());
+}
+
+#[tokio::test]
+async fn rollback_restores_previous() {
+    let e = env_gh(vec![]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "current", &script(5));
+    put(&d, "current.build", "5\n");
+    put_exe(&d, "previous", &script(3));
+    put(&d, "previous.build", "3\n");
+    put(&d, "trial", "5 started\n");
+    let r = e.send("POST", "/api/app/rollback", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(e.state.restart_requested());
+    assert_eq!(read(&d, "current.build"), "3");
+    assert_eq!(read(&d, "current"), script(3).trim());
+    assert!(!d.join("previous").exists() && !d.join("previous.build").exists());
+    assert!(!d.join("trial").exists());
+    assert_eq!(read(&d, "skipped"), "5");
+}
+
+#[tokio::test]
+async fn rollback_without_previous_removes_current() {
+    let e = env_gh(vec![]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "current", &script(5));
+    put(&d, "current.build", "5\n");
+    let r = e.send("POST", "/api/app/rollback", json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(!d.join("current").exists() && !d.join("current.build").exists());
+    assert_eq!(read(&d, "skipped"), "5");
+}
+
+#[tokio::test]
+async fn rollback_without_anything_is_409() {
+    let e = env_gh(vec![]).await;
+    let r = e.send("POST", "/api/app/rollback", json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert_eq!(r.body["error"], "nothing_to_roll_back");
+    assert!(!e.state.restart_requested());
+}
+
+#[tokio::test]
+async fn auto_off_does_not_download() {
+    let e = env_gh(vec![rel(5)]).await;
+    let r = e.send("PUT", "/api/app/auto", json!({"enabled": false})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(e.get("/api/app/version").await.body["auto"], false);
+    appupdate::tick(&e.state).await;
+    let d = app_dir(&e);
+    assert!(!d.join("next").exists() && !d.join("current").exists());
+    assert!(!e.state.restart_requested());
+}
+
+#[tokio::test]
+async fn auto_tick_downloads_and_applies_when_calm() {
+    let e = env_gh(vec![rel(4)]).await;
+    appupdate::tick(&e.state).await;
+    assert!(e.state.restart_requested());
+    let d = app_dir(&e);
+    assert_eq!(read(&d, "current.build"), "4");
+    assert_eq!(read(&d, "trial"), "4");
+}
+
+#[tokio::test]
+async fn background_held_while_update_pending() {
+    let e = env_gh(vec![]).await;
+    // Rien en attente : pas de retenue.
+    let t = std::time::Instant::now();
+    appupdate::hold_background(&e.state).await;
+    assert!(t.elapsed() < Duration::from_millis(200));
+    let d = app_dir(&e);
+    put_exe(&d, "next", &script(5));
+    put(&d, "next.build", "5\n");
+    let t = std::time::Instant::now();
+    appupdate::hold_background(&e.state).await;
+    let held = t.elapsed();
+    let limit = e.state.config().timings.background_hold;
+    assert!(held >= limit, "{held:?}");
+    // Délai écoulé pour cette version : plus de retenue.
+    let t = std::time::Instant::now();
+    appupdate::hold_background(&e.state).await;
+    assert!(t.elapsed() < Duration::from_millis(200));
+}

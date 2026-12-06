@@ -4,6 +4,7 @@ pub mod admin_key;
 pub mod agents;
 pub mod api_keys;
 pub mod appgate;
+pub mod appupdate;
 pub mod attachments;
 pub mod auth;
 pub mod autoupdate;
@@ -120,6 +121,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/engine/force", post(engine_api::force))
         .route("/api/engine/auto-update", put(autoupdate::set_auto))
         .route("/api/engine/speedtest", post(speedtest::run))
+        .route("/api/app/version", get(appupdate::version))
+        .route("/api/app/check", post(appupdate::check))
+        .route("/api/app/update", post(appupdate::update))
+        .route("/api/app/rollback", post(appupdate::rollback_route))
+        .route("/api/app/auto", put(appupdate::auto))
         .route("/api/engine/logs", get(engine_api::logs))
         .route("/api/engine/versions", get(engine_api::versions))
         .route("/api/engine/versions/check", post(engine_api::check))

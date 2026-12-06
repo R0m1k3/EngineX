@@ -9,8 +9,7 @@ use std::{
 
 use crate::state::LOAD_LIMIT;
 
-/// Délais de l'API `/v1` et de la mise à jour automatique (les tests les
-/// raccourcissent ; pas de variable d'environnement).
+/// Délais de l'API `/v1` et des mises à jour (les tests les raccourcissent ; pas de variable d'environnement).
 #[derive(Clone, Debug)]
 pub struct Timings {
     /// Événement de maintien envoyé à Codex quand rien n'arrive.
@@ -27,6 +26,10 @@ pub struct Timings {
     pub cron_tick: Duration,
     /// Fenêtre d'essai d'une version mise à jour, après l'écoute du serveur HTTP.
     pub app_trial: Duration,
+    /// Vérification des releases `app-N` (mise à jour de l'appli).
+    pub app_check: Duration,
+    /// Retenue maximale des départs de fond quand une mise à jour attend.
+    pub background_hold: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +151,8 @@ impl Default for Timings {
             sandbox: SandboxTimings::default(),
             cron_tick: Duration::from_secs(20),
             app_trial: Duration::from_secs(60),
+            app_check: Duration::from_secs(6 * 3600),
+            background_hold: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -179,6 +184,11 @@ pub struct Config {
     pub llama_port: u16,
     pub registry: String,
     pub hf_base: String,
+    /// Dépôt GitHub des releases `app-N` (`ENGINEX_APP_REPO`).
+    pub app_repo: String,
+    /// Build de ce binaire et de l'image (`build_info` ; les tests les posent).
+    pub build: u64,
+    pub image_build: u64,
     pub timings: Timings,
     pub sandbox: SandboxConfig,
     pub web: WebConfig,
@@ -264,6 +274,9 @@ impl Config {
                 .map_err(|e| anyhow::anyhow!("ENGINEX_LLAMA_PORT invalide ({port}) : {e}"))?,
             registry: var("ENGINEX_OCI_REGISTRY", "https://ghcr.io"),
             hf_base: var("ENGINEX_HF_BASE", "https://huggingface.co"),
+            app_repo: var("ENGINEX_APP_REPO", "R0m1k3/EngineX"),
+            build: crate::build_info::BUILD,
+            image_build: crate::build_info::image_build(),
             timings: Timings::default(),
             sandbox: sandbox_from_env()?,
             web: WebConfig {

@@ -341,6 +341,8 @@ pub fn test_timings() -> Timings {
         },
         cron_tick: Duration::from_millis(100),
         app_trial: Duration::from_millis(200),
+        app_check: Duration::from_secs(3600),
+        background_hold: Duration::from_millis(600),
     }
 }
 
@@ -463,6 +465,9 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         llama_port: free_port(),
         registry,
         hf_base: hf,
+        app_repo: "R0m1k3/EngineX".into(),
+        build: 0,
+        image_build: 0,
         timings: test_timings(),
         sandbox: SandboxConfig::default(),
         web: enginex_server::config::WebConfig {
