@@ -107,7 +107,9 @@ async fn install_into_copies_without_following_links() {
     std::fs::create_dir_all(&home).unwrap();
     // `skills` est un lien vers un dossier extérieur : retiré, l'extérieur intact.
     std::os::unix::fs::symlink(&outside, home.join("skills")).unwrap();
-    enginex_server::skills::install_into(&e.state, &home).await.unwrap();
+    enginex_server::skills::install_into(&e.state, &home, true)
+        .await
+        .unwrap();
     let s = home.join("skills");
     assert!(!std::fs::symlink_metadata(&s).unwrap().file_type().is_symlink());
     assert!(s.join("memory/SKILL.md").is_file());
@@ -127,7 +129,9 @@ async fn install_into_copies_without_following_links() {
     );
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
     // Deuxième passage : remplacé proprement.
-    enginex_server::skills::install_into(&e.state, &home).await.unwrap();
+    enginex_server::skills::install_into(&e.state, &home, true)
+        .await
+        .unwrap();
     assert!(s.join("demo/SKILL.md").is_file());
 }
 
@@ -157,4 +161,97 @@ async fn sandbox_start_replaces_a_config_toml_link() {
     assert!(toml.contains("/mcp\""), "{toml}");
     assert!(home.join("skills/memory/SKILL.md").is_file());
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
+#[tokio::test]
+async fn versions_and_restore() {
+    let e = env().await;
+    let root = e.dir.path().join("data/workspace/skills");
+    e.send("PUT", "/api/skills/demo", json!({"content": DEMO})).await;
+    std::fs::write(root.join("demo/notes.md"), "garde").unwrap();
+    let v2 = DEMO.replace("# Demo", "# Demo v2");
+    assert_eq!(
+        e.send("PUT", "/api/skills/demo", json!({"content": v2})).await.status,
+        StatusCode::OK
+    );
+    let vs = e.get("/api/skills/demo/versions").await.body["versions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(vs.len(), 2);
+    assert_eq!(vs[0]["author"], "michael");
+    assert_eq!(std::fs::read_to_string(root.join("demo/notes.md")).unwrap(), "garde");
+    let old = vs[1]["id"].as_i64().unwrap();
+    let f = e.get(&format!("/api/skills/demo/versions/{old}")).await.body;
+    assert_eq!(f["files"]["SKILL.md"], DEMO);
+    let r = e
+        .send("POST", &format!("/api/skills/demo/versions/{old}/restore"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(e.get("/api/skills/demo").await.body["content"], DEMO);
+    assert_eq!(
+        e.get("/api/skills/demo/versions").await.body["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    // `.versions` n'est ni listé ni copié dans les sandboxes.
+    let names: Vec<String> = e.get("/api/skills").await.body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names.iter().any(|n| n.starts_with('.')));
+    let home = e.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    enginex_server::skills::install_into(&e.state, &home, true)
+        .await
+        .unwrap();
+    assert!(!home.join("skills/.versions").exists());
+    assert_eq!(e.get("/api/skills/demo/versions/1").await.status, StatusCode::NOT_FOUND);
+    let r = e.send("POST", "/api/skills/demo/versions/1/restore", json!({})).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn existing_skill_gets_a_before_history_version() {
+    let e = env().await;
+    let root = e.dir.path().join("data/workspace/skills");
+    std::fs::create_dir_all(root.join("demo")).unwrap();
+    std::fs::write(root.join("demo/SKILL.md"), DEMO).unwrap();
+    let v2 = DEMO.replace("# Demo", "# Demo v2");
+    e.send("PUT", "/api/skills/demo", json!({"content": v2})).await;
+    let vs = e.get("/api/skills/demo/versions").await.body["versions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(vs.len(), 2);
+    assert_eq!(vs[1]["author"], "avant historique");
+}
+
+#[tokio::test]
+async fn only_twenty_versions_are_kept() {
+    let e = env().await;
+    for i in 0..23 {
+        let c = DEMO.replace("# Demo", &format!("# Demo {i}"));
+        e.send("PUT", "/api/skills/demo", json!({"content": c})).await;
+    }
+    let vs = e.get("/api/skills/demo/versions").await.body["versions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(vs.len(), 20);
+}
+
+#[tokio::test]
+async fn install_into_disabled_makes_an_empty_skills_dir() {
+    let e = env().await;
+    let home = e.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    enginex_server::skills::install_into(&e.state, &home, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_dir(home.join("skills")).unwrap().count(), 0);
 }

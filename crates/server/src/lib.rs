@@ -169,6 +169,12 @@ pub fn app(state: AppState) -> Router {
         .route("/api/bench/cases/{cid}/shots/{name}", get(bench::shot))
         .route("/api/skills", get(skills::list))
         .route("/api/skills/{name}", get(skills::get).put(skills::put))
+        .route("/api/skills/{name}/versions", get(skills::versions))
+        .route("/api/skills/{name}/versions/{id}", get(skills::version_get))
+        .route(
+            "/api/skills/{name}/versions/{id}/restore",
+            post(skills::version_restore),
+        )
         .route("/api/skills/{name}/enabled", put(skills::put_enabled))
         .route("/api/sessions", get(sessions::list).post(sessions::create))
         .route(

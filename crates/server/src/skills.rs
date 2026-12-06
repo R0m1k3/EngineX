@@ -3,6 +3,8 @@
 //! livrées (`memory`, `memory-compaction`) sont posées au démarrage si elles
 //! manquent, jamais écrasées.
 
+pub mod store;
+
 use std::{
     io,
     path::{Path, PathBuf},
@@ -130,8 +132,9 @@ fn names(root: &Path) -> Vec<String> {
 
 /// Copie les skills actives dans `codex_home/skills`, sans suivre de lien :
 /// l'ancien `skills` (dossier, fichier ou lien) est retiré, le nouveau créé
-/// par `create_dir`, chaque fichier par `File::create_new`.
-pub async fn install_into(state: &AppState, codex_home: &Path) -> io::Result<()> {
+/// par `create_dir`, chaque fichier par `File::create_new`. `enabled = false` :
+/// dossier `skills` vide.
+pub async fn install_into(state: &AppState, codex_home: &Path, enabled: bool) -> io::Result<()> {
     let off = disabled(state).await;
     let target = codex_home.join("skills");
     match std::fs::symlink_metadata(&target) {
@@ -141,6 +144,9 @@ pub async fn install_into(state: &AppState, codex_home: &Path) -> io::Result<()>
         Err(e) => return Err(e),
     }
     std::fs::create_dir(&target)?;
+    if !enabled {
+        return Ok(());
+    }
     let root = dir(state);
     for name in names(&root) {
         if off.contains(&name) {
@@ -243,8 +249,44 @@ pub async fn put(
         return Err(ApiError::InvalidSkill);
     }
     let content = state.masker().mask(&b.content).into_owned();
-    write_atomic(&d.join("SKILL.md"), &content)?;
+    // Seul SKILL.md est remplacé : les autres fichiers sont relus et gardés.
+    let mut files = if d.is_dir() {
+        store::read_tree(&d)?
+    } else {
+        store::Files::default()
+    };
+    files.0.insert("SKILL.md".into(), content);
+    store::save(&state, &name, &files, "michael").await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn versions(State(state): State<AppState>, UrlPath(name): UrlPath<String>) -> Result<Json<Value>, ApiError> {
+    if !valid_name(&name) {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(json!({ "versions": store::versions(&state, &name) })))
+}
+
+pub async fn version_get(
+    State(state): State<AppState>,
+    UrlPath((name, id)): UrlPath<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_name(&name) {
+        return Err(ApiError::NotFound);
+    }
+    let files = store::version_tree(&state, &name, id)?.ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({ "files": files.0 })))
+}
+
+pub async fn version_restore(
+    State(state): State<AppState>,
+    UrlPath((name, id)): UrlPath<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    if !valid_name(&name) {
+        return Err(ApiError::NotFound);
+    }
+    let version = store::restore(&state, &name, id).await?;
+    Ok(Json(json!({ "ok": true, "version": version })))
 }
 
 #[derive(Deserialize)]
