@@ -88,13 +88,9 @@
       {:else}
         <Button variant="primary" icon={Check} disabled={sending} onclick={() => send({ decision: 'accept' })}>Accepter</Button>
         <Button icon={X} disabled={sending} onclick={() => send({ decision: 'decline' })}>Refuser</Button>
-        <span class="grow"></span>
-        <Button variant="ghost" size="sm" disabled={sending} onclick={() => send({ decision: 'cancel' })}>Arrêter le tour</Button>
       {/if}
     </div>
-    {#if screen.phone}
-      <div class="acts small-acts"><Button variant="ghost" size="lg" disabled={sending} onclick={() => send({ decision: 'cancel' })}>Arrêter le tour</Button></div>
-    {/if}
+    <!-- Pas de « Arrêter le tour » : la carte peut rester après son tour. -->
   {:else if screen.phone}
     <div class="big">
       <Button icon={X} size="lg" disabled={sending} onclick={() => send({ decision: 'decline' })}>Refuser</Button>

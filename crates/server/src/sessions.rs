@@ -757,8 +757,9 @@ pub async fn answer(
         (None, Some(a @ Value::Object(_))) => json!({ "answers": a }),
         _ => return Err(ApiError::BadRequest),
     };
-    let stop = result["decision"] == "cancel" && rid.starts_with("ex-");
     let hub = bridge::hub(&state, &id);
+    // Une carte de compétences n'appartient à aucun tour : `cancel` y vaut un refus.
+    let stop = result["decision"] == "cancel" && rid.starts_with("ex-") && !hub.is_skill_request(&rid);
     hub.answer(&state, &rid, result)?;
     // « Arrêter le tour » sur une demande d'accord d'EngineX : Codex n'en
     // sait rien, c'est à nous d'interrompre.

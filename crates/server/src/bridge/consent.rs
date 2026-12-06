@@ -237,6 +237,12 @@ impl Hub {
         }
     }
 
+    /// `rid` est une carte `skill:` (elle peut rester après son tour).
+    pub fn is_skill_request(&self, rid: &str) -> bool {
+        let st = self.st.lock().expect("verrou");
+        st.requests.iter().any(|r| r.rid == rid && is_skill(r))
+    }
+
     /// Réponse de l'UI à une requête de Codex (ou à une demande d'accord
     /// d'EngineX). Carte `skill:` acceptée sans appel en attente : son
     /// contenu est enregistré ici, par une tâche lancée.

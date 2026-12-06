@@ -753,11 +753,9 @@ async fn versions_of(e: &Env, name: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// La carte d'une compétence survit à la fin du tour (Codex : `turn/completed`),
-/// ne bloque pas l'arrêt pour inactivité ; l'accord donné ensuite enregistre
-/// la compétence une fois, sans rappel de l'outil.
-#[tokio::test]
-async fn skill_card_survives_the_turn_and_accept_saves() {
+/// Vrai tour (faux app-server, 2,5 s avant `turn/completed`) pendant lequel
+/// EX appelle `skill_save` sur `demo` (« règle de la session ») : la carte est affichée.
+async fn turn_with_skill_card(args: Value) -> (Env, common::FakeAs, String, common::Sse) {
     let steps = script_with("text", |_| {});
     let end = step_pos(&steps, 0, is_send("turn/completed"));
     let mut script: Vec<Value> = steps[..=end].to_vec();
@@ -765,7 +763,7 @@ async fn skill_card_survives_the_turn_and_accept_saves() {
     let (e, fake) = env_sessions(&script).await;
     make_active_preset(&e).await;
     let sid = new_session(&e, "auto").await;
-    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    let ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
     let r = turn(&e, &sid, "installe la compétence demo").await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
     for _ in 0..200 {
@@ -786,9 +784,18 @@ async fn skill_card_survives_the_turn_and_accept_saves() {
     assert_eq!(n, 1);
     let work = workspace_of(&e, &sid).await;
     stage_skill(&work, "demo", "règle de la session");
-    let (t, err) = tool(&e, &key, "skill_save", json!({"names": ["demo"], "always": ["demo"]})).await;
+    let (t, err) = tool(&e, &key, "skill_save", args).await;
     assert!(err && t.starts_with("[attente] Michael relit la carte"), "{t}");
     assert!(t.contains("n'as pas besoin de rappeler"), "{t}");
+    (e, fake, sid, ev)
+}
+
+/// La carte d'une compétence survit à la fin du tour (Codex : `turn/completed`),
+/// ne bloque pas l'arrêt pour inactivité ; l'accord donné ensuite enregistre
+/// la compétence une fois, sans rappel de l'outil.
+#[tokio::test]
+async fn skill_card_survives_the_turn_and_accept_saves() {
+    let (e, fake, sid, mut ev) = turn_with_skill_card(json!({"names": ["demo"], "always": ["demo"]})).await;
     let stored = ev.until("turn_stored", |_| true).await;
     assert_eq!(stored["turn"]["status"], "completed", "{stored}");
 
@@ -1108,4 +1115,27 @@ async fn skill_accept_then_call_dropped_saves_once() {
     assert_eq!(versions_of(&e, "demo").await.len(), 1);
     assert!(pending(&e, &sid).is_empty());
     assert!(!hub.waiting_on_user());
+}
+
+/// « Arrêter le tour » (`cancel`) sur une carte de compétences : vaut un
+/// refus, sans interrompre le tour en cours.
+#[tokio::test]
+async fn skill_card_cancel_is_a_decline_without_interrupt() {
+    let (e, fake, sid, mut ev) = turn_with_skill_card(json!({"names": ["demo"]})).await;
+    let rid = pending(&e, &sid)[0]["rid"].as_str().unwrap().to_string();
+    let r = e
+        .send(
+            "POST",
+            &format!("/api/sessions/{sid}/requests/{rid}"),
+            json!({"decision": "cancel"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(pending(&e, &sid).is_empty());
+    let stored = ev.until("turn_stored", |_| true).await;
+    assert_eq!(stored["turn"]["status"], "completed", "{stored}");
+    assert!(fake.received("turn/interrupt").is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(saved_skill(&e, "demo").is_none());
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
