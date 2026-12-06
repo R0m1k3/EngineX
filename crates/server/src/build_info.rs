@@ -37,7 +37,10 @@ const fn parse(s: Option<&str>) -> u64 {
 /// Numéro de build de l'image : posé par le lanceur (`ENGINEX_IMAGE_BUILD`) quand le binaire
 /// tourne depuis une mise à jour, sinon celui du binaire.
 pub fn image_build() -> u64 {
-    std::env::var("ENGINEX_IMAGE_BUILD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(BUILD)
+    std::env::var("ENGINEX_IMAGE_BUILD")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(BUILD)
 }
 
 /// Vrai quand le lanceur a démarré ce binaire (mise à jour dans le conteneur).
