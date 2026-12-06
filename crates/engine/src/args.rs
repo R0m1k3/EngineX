@@ -322,14 +322,20 @@ pub fn build_argv(p: &PresetSettings, l: &Launch) -> Vec<String> {
     if let Some(u) = p.ubatch {
         a.extend(["-ub".into(), u.to_string()]);
     }
-    // Table engram (Qwen4) : en RAM, lue sur disque à la demande (réglage
-    // d'Unsloth). llama.cpp le fait déjà par défaut (tenseur d'entrée,
-    // `--lazy-mode auto` au-delà de 4 Gio) : on l'impose quelle que soit la
-    // taille de la table.
+    // Table engram (Qwen4) : en RAM, chargée en entier au démarrage, sans
+    // mmap. Lue à la demande (`--lazy-mode on`, ou `auto` au-delà de 4 Gio)
+    // ou laissée en mmap, chaque jeton va chercher ses lignes sur le disque :
+    // mesuré sur l'Unraid (modèles sur disque dur), 99 → 2465 t/s en lecture
+    // et 4,7 → 103 t/s en génération (Qwen4-35B-A3B IQ4_XS, 2026-12-06).
     if l.engram {
         a.extend(["-ot".into(), "per_layer_token_embd=CPU".into()]);
         if l.caps.lazy {
-            a.extend(["--lazy-mode".into(), "on".into()]);
+            a.extend([
+                "--lazy-mode".into(),
+                "off".into(),
+                "--load-mode".into(),
+                "none".into(),
+            ]);
         }
     }
     if let (true, Some(mm)) = (p.mmproj, l.mmproj) {
