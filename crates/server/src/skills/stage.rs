@@ -2,7 +2,17 @@
 //! sa sandbox (`/workspace/.skills/<nom>/`), différences avec la version
 //! enregistrée, empreinte de l'accord. Fonctions pures sur le système de fichiers.
 
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString},
+    fs::File,
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
+        unix::fs::PermissionsExt,
+    },
+    path::Path,
+};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,17 +41,94 @@ pub enum Status {
     Unchanged,
 }
 
-fn real_dir(p: &Path, label: &str) -> Result<(), String> {
-    match fs::symlink_metadata(p) {
-        Ok(m) if m.file_type().is_symlink() => Err(format!(
-            "`{label}` est un lien : remplace-le par un vrai dossier contenant tes fichiers."
-        )),
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err(format!("`{label}` n'est pas un dossier.")),
-        Err(_) => Err(format!(
-            "`{label}` est introuvable : crée le dossier et mets-y SKILL.md."
-        )),
+// Tout passe par des descripteurs ouverts avec O_NOFOLLOW et relatifs à leur
+// parent : la sandbox tourne pendant la lecture et peut remplacer une entrée
+// par un lien entre un contrôle et un usage. La décision vient toujours du
+// descripteur (fstat), jamais d'un chemin revérifié.
+
+fn cstr(name: &str) -> io::Result<CString> {
+    CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// Ouvre le dossier `base` lui-même (donné par l'hôte, pas par le modèle).
+fn open_root(base: &Path) -> io::Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let p = cstr(&base.to_string_lossy())?;
+    // SAFETY: `p` est une chaîne C valide ; le descripteur rendu est neuf et possédé.
+    let fd = unsafe { libc::open(p.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// `openat` d'un dossier relatif à `parent`, sans suivre de lien.
+fn open_dir_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    open_at(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+}
+
+/// `openat` d'une entrée (fichier ou dossier) sans suivre de lien et sans bloquer
+/// (un fifo s'ouvre, puis `fstat` le refuse).
+fn open_file_at(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    open_at(
+        parent,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    )
+}
+
+fn open_at(parent: &OwnedFd, name: &str, flags: i32) -> io::Result<OwnedFd> {
+    let c = cstr(name)?;
+    // SAFETY: `parent` est un descripteur ouvert, `c` une chaîne C valide ; le
+    // descripteur rendu est neuf et possédé.
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Noms des entrées d'un dossier ouvert (triés), lus depuis son descripteur.
+fn list_dir(dir: &OwnedFd) -> io::Result<Vec<String>> {
+    let dup = dir.try_clone()?;
+    // SAFETY: `fdopendir` prend possession de `dup` ; `closedir` le ferme. Les
+    // noms lus sont copiés avant le prochain `readdir`.
+    let d = unsafe { libc::fdopendir(dup.into_raw_fd()) };
+    if d.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = vec![];
+    loop {
+        let e = unsafe { libc::readdir(d) };
+        if e.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            out.push(name.to_string_lossy().into_owned());
+        }
+    }
+    unsafe { libc::closedir(d) };
+    out.sort();
+    Ok(out)
+}
+
+fn is_link_error(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+}
+
+fn open_dir_checked(parent: &OwnedFd, name: &str, label: &str) -> Result<OwnedFd, String> {
+    open_dir_at(parent, name).map_err(|e| {
+        if is_link_error(&e) {
+            format!("`{label}` est un lien ou n'est pas un dossier : remplace-le par un vrai dossier contenant tes fichiers.")
+        } else {
+            format!("`{label}` est illisible ou introuvable ({e}) : crée le dossier et mets-y SKILL.md.")
+        }
+    })
 }
 
 struct Walk {
@@ -51,18 +138,10 @@ struct Walk {
     total: usize,
 }
 
-fn walk(dir: &Path, rel: &str, w: &mut Walk) -> Result<(), String> {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .and_then(|r| r.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| {
-            format!(
-                "Lecture de `{}` impossible : {e}.",
-                if rel.is_empty() { "." } else { rel }
-            )
-        })?;
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let name = e.file_name().to_string_lossy().into_owned();
+fn walk(dir: &OwnedFd, rel: &str, w: &mut Walk) -> Result<(), String> {
+    let shown = if rel.is_empty() { "." } else { rel };
+    let names = list_dir(dir).map_err(|e| format!("Lecture de `{shown}` impossible : {e}."))?;
+    for name in names {
         let path = if rel.is_empty() {
             name.clone()
         } else {
@@ -72,30 +151,48 @@ fn walk(dir: &Path, rel: &str, w: &mut Walk) -> Result<(), String> {
             w.ignored.push(path);
             continue;
         }
-        let meta = fs::symlink_metadata(e.path()).map_err(|e| format!("`{path}` illisible : {e}."))?;
-        let ft = meta.file_type();
-        if ft.is_symlink() {
-            return Err(format!(
-                "`{path}` est un lien : remplace-le par une vraie copie du fichier."
-            ));
-        }
-        if ft.is_dir() {
-            walk(&e.path(), &path, w)?;
+        let fd = match open_file_at(dir, &name) {
+            Ok(fd) => fd,
+            Err(e) if is_link_error(&e) => {
+                return Err(format!(
+                    "`{path}` est un lien : remplace-le par une vraie copie du fichier."
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "`{path}` n'est pas un fichier ordinaire ou est illisible ({e}) : supprime-le."
+                ));
+            }
+        };
+        let mut file = File::from(fd);
+        let meta = file.metadata().map_err(|e| format!("`{path}` illisible : {e}."))?;
+        if meta.is_dir() {
+            walk(&OwnedFd::from(file), &path, w)?;
             continue;
         }
-        if !ft.is_file() {
+        if !meta.is_file() {
             return Err(format!("`{path}` n'est pas un fichier ordinaire : supprime-le."));
         }
         if w.files.len() >= MAX_FILES {
             return Err(format!("Plus de {MAX_FILES} fichiers : regroupe ou supprime-en."));
         }
-        if meta.len() as usize > MAX_SKILL {
-            return Err(format!(
+        let too_big = || {
+            format!(
                 "`{path}` dépasse {} Kio : raccourcis-le ou coupe-le en plusieurs fichiers.",
                 MAX_SKILL / 1024
-            ));
+            )
+        };
+        if meta.len() as usize > MAX_SKILL {
+            return Err(too_big());
         }
-        let bytes = fs::read(e.path()).map_err(|e| format!("`{path}` illisible : {e}."))?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_SKILL as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("`{path}` illisible : {e}."))?;
+        if bytes.len() > MAX_SKILL {
+            return Err(too_big());
+        }
         let text = match String::from_utf8(bytes) {
             Ok(t) if !t.contains('\0') => t,
             _ => {
@@ -132,10 +229,9 @@ pub fn read_staged(base: &Path, name: &str) -> Result<Staged, String> {
             "Le nom `{name}` n'est pas valide : lettres minuscules, chiffres et tirets seulement."
         ));
     }
-    let skills = base.join(".skills");
-    real_dir(&skills, ".skills")?;
-    let dir = skills.join(name);
-    real_dir(&dir, &format!(".skills/{name}"))?;
+    let root = open_root(base).map_err(|e| format!("Dossier de travail illisible : {e}."))?;
+    let skills = open_dir_checked(&root, ".skills", ".skills")?;
+    let dir = open_dir_checked(&skills, name, &format!(".skills/{name}"))?;
     let mut w = Walk {
         files: BTreeMap::new(),
         ignored: vec![],
@@ -241,7 +337,7 @@ pub fn fingerprint(staged: &[Staged], always: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{fs, os::unix::fs::symlink};
 
     const SKILL: &str = "---\nname: demo\ndescription: Une compétence\n---\nCorps\n";
 
@@ -292,6 +388,27 @@ mod tests {
         fs::create_dir_all(d.path().join(".skills")).unwrap();
         symlink(ailleurs.path().join("demo"), d.path().join(".skills/demo")).unwrap();
         assert!(read_staged(d.path(), "demo").unwrap_err().contains("lien"));
+    }
+
+    #[test]
+    fn refuses_a_subdirectory_replaced_by_a_link_and_fifos() {
+        let d = base();
+        put(d.path(), "sub/a.md", b"x");
+        let dehors = tempfile::tempdir().unwrap();
+        fs::write(dehors.path().join("secret.md"), "secret").unwrap();
+        let sub = d.path().join(".skills/demo/sub");
+        fs::remove_dir_all(&sub).unwrap();
+        symlink(dehors.path(), &sub).unwrap();
+        let e = read_staged(d.path(), "demo").unwrap_err();
+        assert!(e.contains("lien") && e.contains("sub"), "{e}");
+
+        let d = base();
+        let fifo = cstr(&d.path().join(".skills/demo/tube").to_string_lossy()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let t = std::time::Instant::now();
+        let e = read_staged(d.path(), "demo").unwrap_err();
+        assert!(e.contains("tube") && e.contains("ordinaire"), "{e}");
+        assert!(t.elapsed().as_millis() < 1000);
     }
 
     #[test]
