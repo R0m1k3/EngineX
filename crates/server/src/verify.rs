@@ -24,7 +24,8 @@ vérification décrite dans `.enginex/verify.toml` (ou une recette détectée) e
 ou adapte les tests du code que tu modifies et lance-les avant de dire que c'est fini. Tu peux créer ou \
 modifier `.enginex/verify.toml` (format : [[step]] name, run, timeout). Gros \
 programme : découpe-le en plusieurs fichiers de 400 lignes au plus (HTML, CSS, un module JS par fonction…), et \
-écris chaque fichier EN ENTIER en une seule commande. Ne relis pas un fichier que tu viens d'écrire ; pour en \
+écris chaque fichier EN ENTIER en une seule commande. Ne rédige jamais le code ni le contenu d'un fichier dans \
+ta réflexion : réfléchis au plan en quelques lignes, puis écris les fichiers avec tes outils. Ne relis pas un fichier que tu viens d'écrire ; pour en \
 vérifier une partie, utilise wc -l, grep -n ou sed -n 'a,bp' par tranches de 200 lignes. Dans le fil, EngineX \
 résume les écritures passées (`enginex_resume`) : le fichier est bien écrit en entier, ne le réécris pas et ne \
 recopie jamais ce résumé.";

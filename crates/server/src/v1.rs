@@ -647,20 +647,96 @@ async fn relay_served(
         Err(e) => return send(tx, tr.fail("server_error", &e.message), outcome).await,
     };
     log.sampling = sampling::describe(&body);
-    // llama-server ne répond qu'une fois le prompt lu (65k à froid : plus
-    // d'une minute). Pendant ce temps : keepalive vers le client, et s'il
-    // part, la requête est lâchée (llama-server arrête alors sa lecture et la
-    // relance de Codex n'attend pas derrière).
+    match stream_llama(state, tx, tr, &body, outcome).await {
+        Sent::Done(done) => {
+            // Réflexion seule (coupée par son budget, sans texte ni appel) :
+            // Codex finirait le tour sans rien faire. Une relance, dans la
+            // même réponse, avec une consigne d'agir et un budget court.
+            if done && tr.only_reasoning() {
+                tracing::warn!(
+                    "/v1/responses : réflexion seule ({}), relance pour agir",
+                    tr.finish_reason().unwrap_or("?")
+                );
+                if !send(tx, tr.prepare_retry(), outcome).await {
+                    return false;
+                }
+                log.sampling.push_str(" · relance après réflexion seule");
+                let again = retry_body(&body);
+                return match stream_llama(state, tx, tr, &again, outcome).await {
+                    Sent::Done(done) => send(tx, tr.finish(done), outcome).await,
+                    s => s.into(),
+                };
+            }
+            send(tx, tr.finish(done), outcome).await
+        }
+        s => s.into(),
+    }
+}
+
+/// Consigne de la relance après une réponse faite de réflexion seule.
+pub(crate) const RETRY_NOTE: &str = "[EngineX] Your reasoning reached its limit and was cut before you did \
+anything: no file was written, no command was run. Do not write code or file contents in your reasoning. Act \
+now with your tools: write each file in full with one command (400 lines at most per file), then continue the task.";
+
+/// Budget de réflexion de la relance.
+const RETRY_BUDGET: u64 = 2048;
+
+/// Corps de la relance : la consigne en dernier message, réflexion courte.
+fn retry_body(body: &Value) -> Value {
+    let mut b = body.clone();
+    if let Some(m) = b.get_mut("messages").and_then(Value::as_array_mut) {
+        m.push(json!({"role": "user", "content": RETRY_NOTE}));
+    }
+    // Budget réduit seulement s'il y en avait un (preset sans budget : inchangé).
+    if let Some(o) = b.as_object_mut()
+        && let Some(n) = o.get("reasoning_budget_tokens").and_then(Value::as_u64)
+    {
+        o.remove("reasoning_effort");
+        o.insert("reasoning_budget_tokens".into(), json!(n.min(RETRY_BUDGET)));
+    }
+    b
+}
+
+/// Issue d'une requête à llama-server relayée.
+enum Sent {
+    /// Flux lu jusqu'au bout (`true` = `[DONE]` reçu), réponse pas encore close.
+    Done(bool),
+    /// Réponse déjà close (erreur envoyée ou fin dans le flux).
+    Closed,
+    /// Client parti.
+    Gone,
+}
+
+impl From<bool> for Sent {
+    fn from(ok: bool) -> Self {
+        if ok { Sent::Closed } else { Sent::Gone }
+    }
+}
+
+impl From<Sent> for bool {
+    fn from(s: Sent) -> bool {
+        !matches!(s, Sent::Gone)
+    }
+}
+
+/// Envoie `body` à llama-server et relaie son flux dans `tr`.
+async fn stream_llama(
+    state: &AppState,
+    tx: &Tx,
+    tr: &mut Translator,
+    body: &Value,
+    outcome: &mut Option<String>,
+) -> Sent {
     let keepalive = state.config().timings.keepalive;
-    let req = state.0.http.post(chat_url(state)).json(&body).send();
+    let req = state.0.http.post(chat_url(state)).json(body).send();
     tokio::pin!(req);
     let res = loop {
         tokio::select! {
             r = &mut req => break r,
-            _ = tx.closed() => return false,
+            _ = tx.closed() => return Sent::Gone,
             _ = tokio::time::sleep(keepalive) => {
                 if tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err() {
-                    return false;
+                    return Sent::Gone;
                 }
             }
         }
@@ -669,7 +745,7 @@ async fn relay_served(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("llama-server injoignable : {e}");
-            return send(tx, tr.fail("server_error", "llama-server injoignable"), outcome).await;
+            return Sent::from(send(tx, tr.fail("server_error", "llama-server injoignable"), outcome).await);
         }
     };
     let status = res.status();
@@ -689,7 +765,7 @@ async fn relay_served(
             "server_error"
         };
         tracing::warn!("llama-server HTTP {status} : {msg}");
-        return send(tx, tr.fail(code, &msg), outcome).await;
+        return Sent::from(send(tx, tr.fail(code, &msg), outcome).await);
     }
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
@@ -697,12 +773,12 @@ async fn relay_served(
     'read: loop {
         let next = tokio::select! {
             n = tokio::time::timeout(keepalive, stream.next()) => n,
-            _ = tx.closed() => return false,
+            _ = tx.closed() => return Sent::Gone,
         };
         let chunk = match next {
             Err(_) => {
                 if tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err() {
-                    return false;
+                    return Sent::Gone;
                 }
                 continue;
             }
@@ -728,17 +804,17 @@ async fn relay_served(
             match serde_json::from_str::<Value>(data) {
                 Ok(v) => {
                     if !send(tx, tr.push_chunk(&v), outcome).await {
-                        return false;
+                        return Sent::Gone;
                     }
                     if tr.is_closed() {
-                        return true;
+                        return Sent::Closed;
                     }
                 }
                 Err(e) => tracing::warn!("morceau illisible de llama-server : {e}"),
             }
         }
     }
-    send(tx, tr.finish(done), outcome).await
+    Sent::Done(done)
 }
 
 // ---- /v1/chat/completions ----

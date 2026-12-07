@@ -671,3 +671,68 @@ async fn internal_keys_are_scoped_and_hidden() {
     let r = e.send("DELETE", &format!("/api/api-keys/{id}"), json!({})).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 }
+
+/// Réponse faite de réflexion seule (budget atteint sans rien faire) : une
+/// relance dans la même réponse, consigne d'agir en dernier message ; jamais
+/// deux.
+#[tokio::test]
+async fn reasoning_only_answer_is_retried_once_in_the_same_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("script.json");
+    std::fs::write(
+        &script,
+        json!([
+            {"reasoning": "Je rédige tout le code ici, ligne après ligne"},
+            {"reasoning": "J'écris.", "tool_calls": [{"name": "exec_command", "arguments": "{\"cmd\":\"ls\"}", "id": "call_1"}]},
+            {"reasoning": "Encore seul."},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let log = tmp.path().join("chat.log");
+    let e = env_with(&format!(
+        "FAKE_CHAT_SCRIPT={} FAKE_CHAT_LOG={}",
+        script.display(),
+        log.display()
+    ))
+    .await;
+    make_active_preset(&e).await;
+    let key = new_key(&e, "test").await;
+    let r = &e.router;
+    let mut req = request("refais le jeu");
+    req["tools"] = json!([{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]);
+
+    let res = v1(r, "POST", "/v1/responses", Some(&key), Some(req.clone()), None).await;
+    let ev = events(&res.text);
+    let last = &ev.last().unwrap().1["response"];
+    assert_eq!(last["status"], "completed", "{}", res.text);
+    let kinds: Vec<&str> = last["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["reasoning", "reasoning", "function_call"]);
+    let sent = chat_log(&log);
+    assert_eq!(sent.len(), 2, "une relance");
+    let msgs = sent[1]["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), sent[0]["messages"].as_array().unwrap().len() + 1);
+    let note = msgs.last().unwrap();
+    assert_eq!(note["role"], "user");
+    assert!(
+        note["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("[EngineX] Your reasoning reached its limit")
+    );
+    if let Some(b) = sent[0]["reasoning_budget_tokens"].as_u64() {
+        assert_eq!(sent[1]["reasoning_budget_tokens"].as_u64(), Some(b.min(2048)));
+    }
+
+    // Troisième tour du script (réflexion seule, puis le dernier tour se
+    // répète) : relance une fois, puis la réponse finit telle quelle.
+    let res = v1(r, "POST", "/v1/responses", Some(&key), Some(req), None).await;
+    let ev = events(&res.text);
+    assert_eq!(ev.last().unwrap().1["response"]["status"], "completed", "{}", res.text);
+    assert_eq!(chat_log(&log).len(), 4, "une seule relance par réponse");
+}

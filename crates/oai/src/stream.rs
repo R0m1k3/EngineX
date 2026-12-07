@@ -356,6 +356,34 @@ impl Translator {
         out
     }
 
+    /// La réponse ne contient que de la réflexion : ni texte ni appel d'outil.
+    /// Codex finirait le tour sans rien faire (réflexion coupée par son budget
+    /// alors que le modèle y rédigeait le code au lieu de l'écrire).
+    pub fn only_reasoning(&self) -> bool {
+        if self.closed || !self.calls.is_empty() {
+            return false;
+        }
+        let open_ok = match &self.open {
+            Some(Open::Reasoning { .. }) => true,
+            Some(Open::Message { .. }) => return false,
+            None => false,
+        };
+        let done_ok = self
+            .output
+            .values()
+            .all(|i| i.get("type").and_then(Value::as_str) == Some("reasoning"));
+        done_ok && (open_ok || !self.output.is_empty())
+    }
+
+    /// Prépare une seconde requête dans la même réponse : la réflexion en
+    /// cours est close, la suite du flux ouvre de nouveaux éléments.
+    pub fn prepare_retry(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        self.close_open(&mut out);
+        self.finish_reason = None;
+        out
+    }
+
     fn usage_json(&self) -> Value {
         let u = self.usage.clone().unwrap_or(Value::Null);
         let n = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);

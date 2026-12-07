@@ -177,3 +177,49 @@ fn keepalive_and_fail() {
     assert_eq!(f[0].data["response"]["error"]["code"], "context_length_exceeded");
     assert!(t.finish(true).is_empty(), "rien après la fin");
 }
+
+fn chunk(delta: Value, finish: Option<&str>) -> Value {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+}
+
+#[test]
+fn only_reasoning_then_retry_continues_the_same_response() {
+    let mut t = Translator::new("resp_1".into(), "qwen".into(), names(), counter_ids());
+    t.start();
+    assert!(!t.only_reasoning(), "rien encore");
+    t.push_chunk(&chunk(json!({"reasoning_content": "je rédige le code ici"}), None));
+    t.push_chunk(&chunk(json!({}), Some("stop")));
+    assert!(t.only_reasoning());
+    let closed = t.prepare_retry();
+    assert_eq!(closed[0].data["type"], "response.reasoning_text.done");
+    assert_eq!(t.finish_reason(), None);
+    assert!(t.only_reasoning(), "toujours rien d'autre que la réflexion close");
+    // Seconde requête : un appel d'outil, la réponse finit avec les deux.
+    t.push_chunk(&chunk(json!({"reasoning_content": "j'écris"}), None));
+    t.push_chunk(&chunk(
+        json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+            "function": {"name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"}}]}),
+        None,
+    ));
+    t.push_chunk(&chunk(json!({}), Some("tool_calls")));
+    assert!(!t.only_reasoning());
+    let end = t.finish(true);
+    let r = &end.last().unwrap().data["response"];
+    assert_eq!(r["status"], "completed");
+    let kinds: Vec<&str> = r["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["reasoning", "reasoning", "function_call"]);
+}
+
+#[test]
+fn text_or_call_is_not_only_reasoning() {
+    let mut t = Translator::new("resp_1".into(), "qwen".into(), names(), counter_ids());
+    t.start();
+    t.push_chunk(&chunk(json!({"reasoning_content": "hmm"}), None));
+    t.push_chunk(&chunk(json!({"content": "Voilà."}), Some("stop")));
+    assert!(!t.only_reasoning());
+}
