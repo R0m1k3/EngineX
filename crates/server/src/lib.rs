@@ -29,6 +29,7 @@ pub mod launcher;
 pub mod limiter;
 pub mod mask;
 pub mod mcp;
+pub mod mcp_servers;
 pub mod memory;
 pub mod model_move;
 pub mod models;
@@ -145,6 +146,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/codex-config", get(codex_config::codex_config))
         .route("/api/vault", get(vault::list).put(vault::put))
         .route("/api/vault/{id}", delete(vault::delete))
+        .route("/api/mcp-servers", get(mcp_servers::list).post(mcp_servers::create))
+        .route(
+            "/api/mcp-servers/{id}",
+            put(mcp_servers::update).delete(mcp_servers::delete),
+        )
         .route("/api/projects", get(workspace::list).post(workspace::create_project))
         .route("/api/projects/{id}", delete(workspace::delete_project))
         .route("/api/projects/{id}/topics", post(workspace::create_topic))

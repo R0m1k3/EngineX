@@ -817,6 +817,21 @@ export interface Secret {
   updated_at: number;
 }
 
+export interface McpServer {
+  id: number;
+  name: string;
+  url: string | null;
+  command: string | null;
+  args: string[];
+  token_env: string | null;
+  env_vars: string[];
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export type McpServerInput = Omit<McpServer, 'id' | 'created_at' | 'updated_at'>;
+
 export interface SandboxStatus {
   backend: 'docker' | 'local';
   available: boolean;
@@ -888,6 +903,11 @@ export const vault = () => request<{ secrets: Secret[]; locked: boolean }>('GET'
 export const putSecret = (scope: string, name: string, value: string) =>
   request<{ id: number }>('PUT', '/api/vault', { scope, name, value });
 export const deleteSecret = (id: number) => request('DELETE', `/api/vault/${id}`);
+export const mcpServers = () => request<{ servers: McpServer[] }>('GET', '/api/mcp-servers');
+export const createMcpServer = (b: McpServerInput) => request<{ id: number }>('POST', '/api/mcp-servers', b);
+export const updateMcpServer = (id: number, b: McpServerInput) =>
+  request<{ id: number }>('PUT', `/api/mcp-servers/${id}`, b);
+export const deleteMcpServer = (id: number) => request('DELETE', `/api/mcp-servers/${id}`);
 export const sandboxStatus = () => request<SandboxStatus>('GET', '/api/sandbox/status');
 export const sandboxPull = () => request<SandboxStatus>('POST', '/api/sandbox/pull');
 export const sessionSettings = () => request<SessionSettings>('GET', '/api/settings/sessions');

@@ -395,13 +395,19 @@ pub(crate) async fn start(
         }
     }
     let ctx = crate::engine_api::effective_ctx(state, active.id, active.settings.ctx);
-    let toml = crate::codex_config::render(
+    let bench = crate::bench::is_bench_session(state, session_id).await;
+    let mut toml = crate::codex_config::render(
         &active.name,
         ctx,
         crate::codex_config::reserve_for(&active.settings),
         api_url,
         Some(&mcp_url),
     );
+    //    Serveurs MCP de Paramètres → MCP (pas pour le Tester : mêmes
+    //    conditions d'une série à l'autre).
+    if !bench {
+        toml.push_str(&crate::mcp_servers::render(&crate::mcp_servers::enabled(state).await?));
+    }
     write_private(&mounts.codex_home.join("config.toml"), toml.as_bytes())?;
     //    Skills actives, copiées sans suivre de lien.
     if let Err(e) = crate::skills::install_into(
@@ -416,7 +422,7 @@ pub(crate) async fn start(
     // 5. environnement, puis conteneur.
     // Ordre : identité git, secrets (un secret GIT_* l'emporte), variables d'EngineX.
     // Les sessions de la page Tester n'ont aucun secret du coffre.
-    let secrets = if crate::bench::is_bench_session(state, session_id).await {
+    let secrets = if bench {
         Vec::new()
     } else {
         vault::env_for(state, topic.project_id).await?

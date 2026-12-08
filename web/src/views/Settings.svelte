@@ -5,12 +5,14 @@
   import KeyRound from '@lucide/svelte/icons/key-round';
   import Plug from '@lucide/svelte/icons/plug';
   import Palette from '@lucide/svelte/icons/palette';
+  import Blocks from '@lucide/svelte/icons/blocks';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Icon from '../lib/ui/Icon.svelte';
   import Page from '../lib/ui/Page.svelte';
   import Engine from './settings/Engine.svelte';
   import Api from './settings/Api.svelte';
   import Vault from './settings/Vault.svelte';
+  import Mcp from './settings/Mcp.svelte';
   import Sessions from './settings/Sessions.svelte';
   import Skills from './settings/Skills.svelte';
   import Appearance from './settings/Appearance.svelte';
@@ -20,6 +22,7 @@
     { id: 'engine', label: 'Moteur', text: 'llama.cpp, versions, mise à jour', icon: Cpu },
     { id: 'sessions', label: 'Sessions', text: 'Sandboxes, vérification, git', icon: MessageSquare },
     { id: 'skills', label: 'Skills', text: 'Fichiers SKILL.md donnés à EX', icon: Sparkles },
+    { id: 'mcp', label: 'MCP', text: 'Serveurs d’outils donnés à EX', icon: Blocks },
     { id: 'vault', label: 'Clés', text: 'Secrets des sandboxes', icon: KeyRound },
     { id: 'api', label: 'API', text: 'Clés d’API et configuration d’EX', icon: Plug },
     { id: 'appearance', label: 'Apparence', text: 'Thème et taille du texte', icon: Palette },
@@ -49,7 +52,7 @@
     <header class="ch">
       <h2 id="settings-title">{current.label}</h2>
     </header>
-    {#if tab === 'api'}<Api />{:else if tab === 'vault'}<Vault />{:else if tab === 'sessions'}<Sessions />{:else if tab === 'skills'}<Skills />{:else if tab === 'appearance'}<Appearance />{:else}<Engine />{/if}
+    {#if tab === 'api'}<Api />{:else if tab === 'mcp'}<Mcp />{:else if tab === 'vault'}<Vault />{:else if tab === 'sessions'}<Sessions />{:else if tab === 'skills'}<Skills />{:else if tab === 'appearance'}<Appearance />{:else}<Engine />{/if}
   </section>
 </div>
 </Page>
