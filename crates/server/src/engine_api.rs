@@ -142,10 +142,13 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     state.queue().note_launch(id, s.parallel);
     let m = models::model(state, p.model_id).await?;
-    let dir = &state.config().models_dir;
-    let model = model_path(dir, &m.repo, &m.file)?;
+    if state.0.stores.moving(m.id) {
+        return Err(ApiError::Invalid(format!("{} est en cours de déplacement.", m.file)));
+    }
+    let dir = m.root(state)?;
+    let model = model_path(&dir, &m.repo, &m.file)?;
     let mmproj = match (&m.mmproj, s.mmproj) {
-        (Some(f), true) => Some(model_path(dir, &m.repo, f)?),
+        (Some(f), true) => Some(model_path(&dir, &m.repo, f)?),
         _ => None,
     };
     let meta: enginex_hub::gguf::GgufMeta = serde_json::from_str(&m.meta)?;
@@ -153,7 +156,14 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
     // de `--fit` (qui ne compte que le modèle principal), répartie par carte.
     let (draft, draft_bytes) = match (s.spec.draft, s.spec.draft_model_id) {
         (DraftKind::Model, Some(did)) if did != m.id => match models::model(state, did).await {
-            Ok(d) => (Some(model_path(dir, &d.repo, &d.file)?), d.size_bytes.max(0) as u64),
+            Ok(d) if !state.0.stores.moving(did) => (
+                Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
+                d.size_bytes.max(0) as u64,
+            ),
+            Ok(_) => {
+                tracing::warn!("preset {id} : modèle brouillon {did} en cours de déplacement, ignoré");
+                (None, 0)
+            }
             Err(_) => {
                 tracing::warn!("preset {id} : modèle brouillon {did} introuvable, ignoré");
                 (None, 0)

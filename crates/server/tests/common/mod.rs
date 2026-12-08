@@ -462,6 +462,7 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         trust_proxy: false,
         trusted_proxies: Vec::new(),
         models_dir: dir.path().join("models"),
+        stores_dir: dir.path().join("stores"),
         llama_port: free_port(),
         registry,
         hf_base: hf,

@@ -168,6 +168,7 @@ export interface Download {
   state: DownloadState;
   error: string | null;
   speed_bps: number;
+  store: string | null;
 }
 
 export interface LocalModel {
@@ -179,6 +180,50 @@ export interface LocalModel {
   size_bytes: number;
   meta: GgufMeta;
   presets: number[];
+  /** Emplacement (id de `/api/stores`). */
+  store: string;
+  /** Fichier présent (faux si le disque de l'emplacement n'est pas monté). */
+  available: boolean;
+  moving: boolean;
+}
+
+export type StoreMedia = 'ssd' | 'hdd' | 'fuse' | 'unknown';
+
+export interface Store {
+  id: string;
+  name: string;
+  main: boolean;
+  default: boolean;
+  writable: boolean;
+  free_bytes: number | null;
+  total_bytes: number | null;
+  used_pct: number | null;
+  fs_type: string | null;
+  source: string | null;
+  media: StoreMedia;
+  read_mbps: number | null;
+  write_mbps: number | null;
+  direct: boolean | null;
+  measured_at: number | null;
+  models: number;
+  models_bytes: number;
+}
+
+export interface StoreJob {
+  kind: 'measure' | 'move';
+  model_id: number | null;
+  to: string | null;
+  done_bytes: number;
+  total_bytes: number;
+}
+
+export interface Stores {
+  stores: Store[];
+  suggested: string | null;
+  missing_default: string | null;
+  job: StoreJob | null;
+  warn_pct: number;
+  full_pct: number;
 }
 
 export const SAMPLING = ['temperature', 'top_p', 'top_k', 'min_p', 'presence_penalty', 'repeat_penalty'] as const;
@@ -316,13 +361,19 @@ export const hfFit = (repo: string, file: string, ctx: number, kv: string, mmpro
     `/api/hf/fit?repo=${q(repo)}&file=${q(file)}&ctx=${ctx}&kv=${kv}${mmproj ? `&mmproj=${q(mmproj)}` : ''}`,
   );
 export const downloads = () => request<Download[]>('GET', '/api/downloads');
-export const startDownload = (repo: string, quant: string, mmproj: string | null) =>
-  request<{ id: number }>('POST', '/api/downloads', { repo, quant, mmproj });
+export const startDownload = (repo: string, quant: string, mmproj: string | null, store?: string) =>
+  request<{ id: number }>('POST', '/api/downloads', { repo, quant, mmproj, store });
 export const pauseDownload = (id: number) => request('POST', `/api/downloads/${id}/pause`);
 export const resumeDownload = (id: number) => request('POST', `/api/downloads/${id}/resume`);
 export const deleteDownload = (id: number) => request('DELETE', `/api/downloads/${id}`);
 export const models = () => request<LocalModel[]>('GET', '/api/models');
 export const deleteModel = (id: number) => request('DELETE', `/api/models/${id}`);
+export const moveModel = (id: number, store: string) => request('POST', `/api/models/${id}/move`, { store });
+export const cancelMove = () => request('POST', '/api/stores/move/cancel');
+export const stores = () => request<Stores>('GET', '/api/stores');
+export const setDefaultStore = (store: string) => request('PUT', '/api/stores/default', { store });
+export const measureStore = (store: string) =>
+  request<{ read_mbps: number; write_mbps: number; direct: boolean }>('POST', '/api/stores/measure', { store });
 export const presets = () => request<Preset[]>('GET', '/api/presets');
 export const copyPreset = (from: number, name: string) => request<{ id: number }>('POST', '/api/presets', { from, name });
 export const savePreset = (id: number, name: string, settings: PresetSettings) =>
@@ -443,6 +494,7 @@ export function jobError(code: string | null): string {
   const known: Record<string, string> = {
     sha256_mismatch: 'Fichier corrompu (sha256 différent) : supprimé, relancez.',
     disk_full: 'Disque plein.',
+    store_missing: 'Emplacement absent (disque non monté).',
     network: 'Réseau coupé après plusieurs essais.',
     io: 'Erreur disque.',
     register_failed: 'Fichier reçu mais illisible.',

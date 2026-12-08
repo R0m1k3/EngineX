@@ -56,6 +56,8 @@ pub(crate) struct Inner {
     pub registry: Registry,
     pub supervisor: Supervisor,
     pub downloads: DownloadQueue,
+    /// Mesure ou déplacement de modèle en cours (emplacements).
+    pub stores: crate::stores::StoreJobs,
     /// VRAM prise par d'autres programmes (Mio par carte), avec l'heure de mesure.
     pub vram_others: Mutex<Option<(i64, Vec<u64>)>>,
     /// Dernière génération servie par /v1 : débit et brouillon accepté
@@ -143,6 +145,7 @@ impl AppState {
             sys_cache: tokio::sync::Mutex::new(SysCache::default()),
             started: Instant::now(),
             downloads: DownloadQueue::default(),
+            stores: Default::default(),
             vram_others: Mutex::new(None),
             last_gen: Mutex::new(None),
             engine_job: Mutex::new(None),

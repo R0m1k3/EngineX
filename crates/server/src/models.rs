@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::{ApiError, ApiJson},
     state::{AppState, now},
+    stores,
     system::setting,
 };
 
@@ -285,6 +286,8 @@ pub struct NewDownload {
     repo: String,
     quant: String,
     mmproj: Option<String>,
+    /// Emplacement (id de `/api/stores`) ; absent = emplacement par défaut.
+    store: Option<String>,
 }
 
 pub async fn create_download(
@@ -337,15 +340,16 @@ pub async fn create_download(
         }
     }
     let total: u64 = files.iter().map(|f| f.size).sum();
-    let dir = &state.config().models_dir;
-    let free = download::free_bytes(dir)?;
-    if !download::enough_space(free, total) {
-        return Err(ApiError::DiskFull);
-    }
+    let store = match &b.store {
+        Some(id) => stores::db_value(state.config(), id)?,
+        None => stores::default_store(&state).await?,
+    };
+    let dir = stores::root(state.config(), store.as_deref())?;
+    stores::check_room(&dir, total)?;
     let t = now();
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO downloads (repo, files, mmproj, total_bytes, state, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, 'queued', ?, ?) RETURNING id",
+        "INSERT INTO downloads (repo, files, mmproj, total_bytes, state, created_at, updated_at, store) \
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?) RETURNING id",
     )
     .bind(&b.repo)
     .bind(serde_json::to_string(&files)?)
@@ -353,6 +357,7 @@ pub async fn create_download(
     .bind(total as i64)
     .bind(t)
     .bind(t)
+    .bind(&store)
     .fetch_one(&state.0.db)
     .await?;
     state.0.downloads.notify.notify_one();
@@ -369,11 +374,12 @@ struct DownloadRow {
     total_bytes: i64,
     state: String,
     error: Option<String>,
+    store: Option<String>,
 }
 
 pub async fn list_downloads(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let rows: Vec<DownloadRow> = sqlx::query_as(
-        "SELECT id, repo, files, mmproj, received_bytes, total_bytes, state, error FROM downloads \
+        "SELECT id, repo, files, mmproj, received_bytes, total_bytes, state, error, store FROM downloads \
          ORDER BY id DESC LIMIT 50",
     )
     .fetch_all(&state.0.db)
@@ -391,7 +397,7 @@ pub async fn list_downloads(State(state): State<AppState>) -> Result<Json<Value>
         out.push(json!({
             "id": r.id, "repo": r.repo, "files": files, "mmproj": r.mmproj,
             "received_bytes": received, "total_bytes": r.total_bytes, "state": r.state,
-            "error": r.error, "speed_bps": speed,
+            "error": r.error, "speed_bps": speed, "store": r.store,
         }));
     }
     Ok(Json(Value::Array(out)))
@@ -465,13 +471,17 @@ pub async fn delete_download(
 }
 
 async fn remove_parts(state: &AppState, id: i64) -> Result<(), ApiError> {
-    let (repo, files): (String, String) = sqlx::query_as("SELECT repo, files FROM downloads WHERE id = ?")
-        .bind(id)
-        .fetch_one(&state.0.db)
-        .await?;
+    let (repo, files, store): (String, String, Option<String>) =
+        sqlx::query_as("SELECT repo, files, store FROM downloads WHERE id = ?")
+            .bind(id)
+            .fetch_one(&state.0.db)
+            .await?;
+    let Ok(dir) = stores::root(state.config(), store.as_deref()) else {
+        return Ok(());
+    };
     let specs: Vec<FileSpec> = serde_json::from_str(&files)?;
     for f in specs {
-        if let Ok(p) = model_path(&state.config().models_dir, &repo, &f.name) {
+        if let Ok(p) = model_path(&dir, &repo, &f.name) {
             let _ = tokio::fs::remove_file(part_of(&p)).await;
         }
     }
@@ -483,20 +493,29 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
     sqlx::query("UPDATE downloads SET state = 'queued' WHERE state = 'running'")
         .execute(&state.0.db)
         .await?;
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT repo, files FROM downloads WHERE state IN ('queued','paused','failed')")
+    let rows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT repo, files, store FROM downloads WHERE state IN ('queued','paused','failed')")
             .fetch_all(&state.0.db)
             .await?;
     let mut keep = HashSet::new();
-    for (repo, files) in rows {
+    for (repo, files, store) in rows {
+        let Ok(dir) = stores::root(state.config(), store.as_deref()) else {
+            continue;
+        };
         for f in serde_json::from_str::<Vec<FileSpec>>(&files)? {
-            if let Ok(p) = model_path(&state.config().models_dir, &repo, &f.name) {
+            if let Ok(p) = model_path(&dir, &repo, &f.name) {
                 keep.insert(part_of(&p));
             }
         }
     }
-    let dir = state.config().models_dir.clone();
-    tokio::task::spawn_blocking(move || remove_orphans(&dir, &keep, 0)).await?;
+    // Emplacements présents seulement : un disque absent n'est pas touché.
+    let dirs: Vec<PathBuf> = stores::list(state.config()).into_iter().map(|s| s.path).collect();
+    tokio::task::spawn_blocking(move || {
+        for d in dirs {
+            remove_orphans(&d, &keep, 0);
+        }
+    })
+    .await?;
     let r = state.clone();
     tokio::spawn(async move { refresh_meta(&r).await });
     let s = state.clone();
@@ -507,15 +526,19 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
 /// Relit l'en-tête des modèles locaux : un modèle téléchargé avant l'ajout
 /// d'un champ (experts MoE, couches MTP…) le reçoit sans retéléchargement.
 async fn refresh_meta(state: &AppState) {
-    let rows: Vec<(i64, String, String, String)> = sqlx::query_as("SELECT id, repo, shards, meta FROM models")
-        .fetch_all(&state.0.db)
-        .await
-        .unwrap_or_default();
-    for (id, repo, shards, old) in rows {
+    let rows: Vec<(i64, String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, repo, shards, meta, store FROM models")
+            .fetch_all(&state.0.db)
+            .await
+            .unwrap_or_default();
+    for (id, repo, shards, old, store) in rows {
+        let Ok(dir) = stores::root(state.config(), store.as_deref()) else {
+            continue;
+        };
         let names: Vec<String> = serde_json::from_str(&shards).unwrap_or_default();
         let Ok(paths) = names
             .iter()
-            .map(|n| model_path(&state.config().models_dir, &repo, n))
+            .map(|n| model_path(&dir, &repo, n))
             .collect::<Result<Vec<_>, _>>()
         else {
             continue;
@@ -553,7 +576,7 @@ fn remove_orphans(dir: &Path, keep: &HashSet<PathBuf>, depth: usize) {
 async fn download_loop(state: AppState) {
     loop {
         let next: Result<Option<DownloadRow>, _> = sqlx::query_as(
-            "SELECT id, repo, files, mmproj, received_bytes, total_bytes, state, error FROM downloads \
+            "SELECT id, repo, files, mmproj, received_bytes, total_bytes, state, error, store FROM downloads \
              WHERE state = 'queued' ORDER BY id LIMIT 1",
         )
         .fetch_optional(&state.0.db)
@@ -578,6 +601,7 @@ fn error_code(e: &DownloadError) -> String {
         DownloadError::Status(s) => format!("http_{s}"),
         DownloadError::Network(_) => "network".into(),
         DownloadError::Io(m) if m == "disk_full" => "disk_full".into(),
+        DownloadError::Io(m) if m == "store_missing" => "store_missing".into(),
         DownloadError::Io(_) => "io".into(),
     }
 }
@@ -644,7 +668,8 @@ async fn run_download(state: &AppState, row: DownloadRow) {
 
 async fn download_files(state: &AppState, row: &DownloadRow, token: &CancellationToken) -> Result<(), DownloadError> {
     let files: Vec<FileSpec> = serde_json::from_str(&row.files).map_err(|e| DownloadError::Io(e.to_string()))?;
-    let dir = &state.config().models_dir;
+    let dir =
+        &stores::root(state.config(), row.store.as_deref()).map_err(|_| DownloadError::Io("store_missing".into()))?;
     let mut done: u64 = 0;
     for f in &files {
         let dest =
@@ -688,9 +713,10 @@ async fn finish(state: &AppState, row: &DownloadRow) -> anyhow::Result<()> {
     let main = shards
         .first()
         .ok_or_else(|| anyhow::anyhow!("aucun fichier de poids"))?;
+    let dir = stores::root(state.config(), row.store.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let paths = shards
         .iter()
-        .map(|f| model_path(&state.config().models_dir, &row.repo, &f.name))
+        .map(|f| model_path(&dir, &row.repo, &f.name))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let meta = tokio::task::spawn_blocking(move || gguf::read_shards(&paths)).await??;
@@ -698,8 +724,8 @@ async fn finish(state: &AppState, row: &DownloadRow) -> anyhow::Result<()> {
     let names: Vec<&str> = shards.iter().map(|f| f.name.as_str()).collect();
     let size: u64 = shards.iter().map(|f| f.size).sum();
     let model_id: i64 = sqlx::query_scalar(
-        "INSERT INTO models (repo, file, shards, mmproj, size_bytes, sha256, meta, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        "INSERT INTO models (repo, file, shards, mmproj, size_bytes, sha256, meta, created_at, store) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
     .bind(&row.repo)
     .bind(&main.name)
@@ -709,6 +735,7 @@ async fn finish(state: &AppState, row: &DownloadRow) -> anyhow::Result<()> {
     .bind(serde_json::to_string(&sha)?)
     .bind(serde_json::to_string(&meta)?)
     .bind(now())
+    .bind(&row.store)
     .fetch_one(&state.0.db)
     .await?;
     crate::presets::create_auto(state, model_id).await?;
@@ -726,10 +753,26 @@ pub struct ModelRow {
     pub mmproj: Option<String>,
     pub size_bytes: i64,
     pub meta: String,
+    /// Emplacement (`None` = dossier historique).
+    pub store: Option<String>,
+}
+
+impl ModelRow {
+    /// Racine de l'emplacement du modèle ; refus clair si le disque manque.
+    pub fn root(&self, state: &AppState) -> Result<PathBuf, ApiError> {
+        stores::root(state.config(), self.store.as_deref())
+    }
+
+    /// Fichiers du modèle : tranches puis mmproj.
+    pub fn files(&self) -> Result<Vec<String>, ApiError> {
+        let mut names: Vec<String> = serde_json::from_str(&self.shards)?;
+        names.extend(self.mmproj.clone());
+        Ok(names)
+    }
 }
 
 pub async fn model(state: &AppState, id: i64) -> Result<ModelRow, ApiError> {
-    sqlx::query_as("SELECT id, repo, file, shards, mmproj, size_bytes, meta FROM models WHERE id = ?")
+    sqlx::query_as("SELECT id, repo, file, shards, mmproj, size_bytes, meta, store FROM models WHERE id = ?")
         .bind(id)
         .fetch_optional(&state.0.db)
         .await?
@@ -737,17 +780,28 @@ pub async fn model(state: &AppState, id: i64) -> Result<ModelRow, ApiError> {
 }
 
 pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<ModelRow> =
-        sqlx::query_as("SELECT id, repo, file, shards, mmproj, size_bytes, meta FROM models ORDER BY repo, file")
-            .fetch_all(&state.0.db)
-            .await?;
+    let rows: Vec<ModelRow> = sqlx::query_as(
+        "SELECT id, repo, file, shards, mmproj, size_bytes, meta, store FROM models ORDER BY repo, file",
+    )
+    .fetch_all(&state.0.db)
+    .await?;
     let presets: Vec<(i64, i64)> = sqlx::query_as("SELECT id, model_id FROM presets ORDER BY id")
         .fetch_all(&state.0.db)
         .await?;
     let mut out = Vec::new();
     for r in rows {
         let ids: Vec<i64> = presets.iter().filter(|(_, m)| *m == r.id).map(|(p, _)| *p).collect();
+        let available = match r.root(&state) {
+            Ok(d) => model_path(&d, &r.repo, &r.file).is_ok_and(|p| p.is_file()),
+            Err(_) => false,
+        };
+        let store = match &r.store {
+            Some(s) => s.clone(),
+            None => state.config().models_dir.to_string_lossy().into_owned(),
+        };
         out.push(json!({
+            "store": store, "available": available,
+            "moving": state.0.stores.moving(r.id),
             "id": r.id, "repo": r.repo, "file": r.file,
             "shards": serde_json::from_str::<Value>(&r.shards)?,
             "mmproj": r.mmproj, "size_bytes": r.size_bytes,
@@ -778,13 +832,23 @@ pub async fn delete_model(State(state): State<AppState>, UrlPath(id): UrlPath<i6
 /// Supprime les fichiers d'un modèle et sa ligne (ses presets partent avec,
 /// `ON DELETE CASCADE`).
 pub async fn remove_model(state: &AppState, m: &ModelRow) -> Result<(), ApiError> {
-    let dir = &state.config().models_dir;
-    let mut names: Vec<String> = serde_json::from_str(&m.shards)?;
-    names.extend(m.mmproj.clone());
-    for n in &names {
-        let p = model_path(dir, &m.repo, n)?;
+    if state.0.stores.moving(m.id) {
+        return Err(ApiError::ModelInUse);
+    }
+    let dir = m.root(state)?;
+    remove_files(&dir, &m.repo, &m.files()?).await?;
+    sqlx::query("DELETE FROM models WHERE id = ?")
+        .bind(m.id)
+        .execute(&state.0.db)
+        .await?;
+    Ok(())
+}
+
+/// Supprime des fichiers d'un dépôt et les dossiers vidés jusqu'à `dir`.
+pub(crate) async fn remove_files(dir: &Path, repo: &str, names: &[String]) -> Result<(), ApiError> {
+    for n in names {
+        let p = model_path(dir, repo, n)?;
         let _ = tokio::fs::remove_file(&p).await;
-        // Dossiers vides jusqu'à `models_dir`.
         let mut d = p.parent().map(Path::to_path_buf);
         while let Some(x) = d {
             if x == *dir || tokio::fs::remove_dir(&x).await.is_err() {
@@ -793,10 +857,6 @@ pub async fn remove_model(state: &AppState, m: &ModelRow) -> Result<(), ApiError
             d = x.parent().map(Path::to_path_buf);
         }
     }
-    sqlx::query("DELETE FROM models WHERE id = ?")
-        .bind(m.id)
-        .execute(&state.0.db)
-        .await?;
     Ok(())
 }
 
@@ -808,10 +868,10 @@ pub async fn local_fit(
 ) -> Result<FitReport, ApiError> {
     let meta: GgufMeta = serde_json::from_str(&m.meta)?;
     let mmproj_bytes = match (&m.mmproj, s.mmproj) {
-        (Some(f), true) => {
-            let p = model_path(&state.config().models_dir, &m.repo, f)?;
-            tokio::fs::metadata(p).await.map(|x| x.len()).unwrap_or(0)
-        }
+        (Some(f), true) => match m.root(state).and_then(|d| model_path(&d, &m.repo, f)) {
+            Ok(p) => tokio::fs::metadata(p).await.map(|x| x.len()).unwrap_or(0),
+            Err(_) => 0,
+        },
         _ => 0,
     };
     let draft_bytes = match (s.spec.draft, s.spec.draft_model_id) {

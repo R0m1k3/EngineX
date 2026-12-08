@@ -30,6 +30,7 @@ pub mod limiter;
 pub mod mask;
 pub mod mcp;
 pub mod memory;
+pub mod model_move;
 pub mod models;
 pub mod presets;
 pub mod preview;
@@ -41,6 +42,7 @@ pub mod skills;
 pub mod snapshots;
 pub mod speedtest;
 pub mod state;
+pub mod stores;
 pub mod system;
 pub mod terminal;
 pub mod v1;
@@ -111,6 +113,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/downloads/{id}/resume", post(models::resume_download))
         .route("/api/models", get(models::list_models))
         .route("/api/models/{id}", delete(models::delete_model))
+        .route("/api/models/{id}/move", post(model_move::start))
+        .route("/api/stores", get(stores::list_route))
+        .route("/api/stores/default", put(stores::set_default))
+        .route("/api/stores/measure", post(stores::measure_route))
+        .route("/api/stores/move/cancel", post(model_move::cancel))
         .route("/api/presets", get(presets::list).post(presets::copy))
         .route("/api/presets/{id}", put(presets::update).delete(presets::delete))
         .route("/api/presets/{id}/activate", post(presets::activate))

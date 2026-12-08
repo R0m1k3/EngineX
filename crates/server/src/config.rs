@@ -180,6 +180,9 @@ pub struct Config {
     /// sandbox peut alors forger `X-Forwarded-For`).
     pub trusted_proxies: Vec<crate::client_ip::Cidr>,
     pub models_dir: PathBuf,
+    /// Dossier dont chaque sous-dossier est un emplacement de modèles de plus
+    /// (`ENGINEX_STORES`, ex. `/stores/ssd` monté depuis un SSD).
+    pub stores_dir: PathBuf,
     /// Port local de llama-server (127.0.0.1 seulement).
     pub llama_port: u16,
     pub registry: String,
@@ -269,6 +272,7 @@ impl Config {
             trust_proxy: legacy || !trusted_proxies.is_empty(),
             trusted_proxies,
             models_dir: var("ENGINEX_MODELS", "/models").into(),
+            stores_dir: var("ENGINEX_STORES", "/stores").into(),
             llama_port: port
                 .parse()
                 .map_err(|e| anyhow::anyhow!("ENGINEX_LLAMA_PORT invalide ({port}) : {e}"))?,

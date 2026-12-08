@@ -15,7 +15,7 @@
   import type { Tone } from '../../lib/ui/types';
   import Note from '../settings/Note.svelte';
   import {
-    hfSearch, hfRepo, hfFit, startDownload, message, VERDICT,
+    hfSearch, hfRepo, hfFit, startDownload, stores, message, VERDICT,
     type RepoHit, type RepoInfo, type FitResult, type Verdict,
   } from '../../lib/api';
 
@@ -69,11 +69,23 @@
     }
   }
 
+  // Emplacement des téléchargements : celui par défaut, modifiable ici.
+  let storeOptions = $state<{ value: string; label: string }[]>([]);
+  let store = $state('');
+  stores()
+    .then((v) => {
+      storeOptions = v.stores
+        .filter((s) => s.writable)
+        .map((s) => ({ value: s.id, label: `${s.name}${s.free_bytes != null ? ` (${octets(s.free_bytes)} libres)` : ''}` }));
+      store = v.stores.find((s) => s.default)?.id ?? '';
+    })
+    .catch(() => {});
+
   async function download(quant: string) {
     if (!info) return;
     error = '';
     try {
-      await startDownload(info.repo, quant, mmproj);
+      await startDownload(info.repo, quant, mmproj, storeOptions.length > 1 && store ? store : undefined);
       toast(`${quant} ajouté aux téléchargements.`, 'ok');
     } catch (err) {
       error = message(err);
@@ -111,6 +123,9 @@
         <Select label="Cache KV" bind:value={kv} onchange={loadFits} options={[
           { value: 'q8_0', label: 'q8_0' }, { value: 'f16', label: 'f16' }, { value: 'q4_0', label: 'q4_0' },
         ]} />
+        {#if storeOptions.length > 1}
+          <Select label="Emplacement" bind:value={store} options={storeOptions} />
+        {/if}
         {#if r.mmproj.length}
           <Select label="Vision (mmproj)" value={mmproj ?? ''} options={mmOptions}
             onchange={(e) => { mmproj = e.currentTarget.value || null; loadFits(); }} />

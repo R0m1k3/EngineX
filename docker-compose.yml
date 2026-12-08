@@ -48,6 +48,9 @@ services:
       # Modèles GGUF (plusieurs dizaines de Go). Sur l'Unraid, un dossier du
       # disque est conseillé : /mnt/user/appdata/enginex/models:/models (voir README).
       - enginex-models:/models
+      # Emplacement de plus, sur un SSD (chargement plus rapide), choisi dans
+      # Modèles → Locaux → Emplacements. Chemin direct du disque ou du pool :
+      # - /mnt/cache_app/enginex-models:/stores/ssd
     deploy:
       resources:
         reservations:

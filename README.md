@@ -93,6 +93,15 @@ disponible en recours.
 Sur l'Unraid, montez les modèles sur un disque plutôt que dans le volume Docker :
 `/mnt/user/appdata/enginex/models:/models` dans la stack, puis `chown -R 1000:1000` sur ce dossier.
 
+**Emplacements des modèles.** Un modèle se charge d'autant plus vite que son disque lit vite. En plus de `/models`,
+chaque dossier monté sous `/stores/<nom>` est un emplacement : par exemple un SSD de l'Unraid,
+`/mnt/cache_app/enginex-models:/stores/ssd` (chemin direct du pool, pas `/mnt/user/...` qui passe par le FUSE d'Unraid,
+plus lent), puis `chown -R 1000:1000` sur ce dossier. **Modèles → Locaux → Emplacements** montre pour chacun la nature du
+disque (SSD, HDD, FUSE), la place et le débit mesuré (*Mesurer* écrit puis relit 1 Gio), et l'emplacement par défaut
+des téléchargements. *Déplacer* copie un modèle vers un autre emplacement, vérifie la copie (sha256) puis efface
+l'original ; refusé pour le modèle chargé. Téléchargement et déplacement sont refusés au-delà de 90 % d'occupation.
+Un disque absent au démarrage n'est jamais nettoyé : ses modèles sont marqués « absent » jusqu'à son retour.
+
 ### File d'attente et modèle par session
 
 Un seul modèle tient sur les cartes : les tours des sessions et des crons passent l'un après l'autre (autant à la
@@ -424,6 +433,7 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | `ENGINEX_TRUST_PROXY` | `false` | ancien réglage : `true` croit `X-Forwarded-*` de toute adresse privée (préférez `ENGINEX_TRUSTED_PROXIES`) |
 | `ENGINEX_LLAMA_BIN` | absent | impose le binaire llama-server (tests, dépannage) ; absent : moteur choisi dans Paramètres → Moteur, sinon `/app/llama-server` |
 | `ENGINEX_MODELS` | `/models` | dossier des modèles GGUF |
+| `ENGINEX_STORES` | `/stores` | chaque sous-dossier est un emplacement de modèles de plus (ex. `/stores/ssd`) |
 | `ENGINEX_LLAMA_PORT` | `8081` | port local de llama-server (127.0.0.1) |
 | `ENGINEX_NVIDIA_SMI` | `nvidia-smi` | binaire nvidia-smi |
 | `ENGINEX_IMAGE_LLAMA_BIN` | `/app/llama-server` | moteur de l'image (recours) |
