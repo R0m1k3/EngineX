@@ -761,7 +761,12 @@ pub(crate) async fn switch_to(
         .execute(&state.0.db)
         .await;
     if let Err(e) = res {
-        return Err(failed(format!("{} : {e}", e.code())));
+        let msg = format!("{} : {e}", e.code());
+        // Cartes manquantes au test : état des GPU, pas la version.
+        return Err(match e {
+            update::UpdateError::GpusMissing(_) => fail(SwitchFail::NotTheEngine, msg),
+            _ => failed(msg),
+        });
     }
     let old_active = active_tag(state).await.map_err(|e| failed(e.to_string()))?;
     let old_prev = setting(state, "engine.previous")

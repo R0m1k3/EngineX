@@ -45,6 +45,10 @@ pub enum UpdateError {
     BadLink(String),
     #[error("test échoué : {0}")]
     TestFailed(String),
+    /// Moins de cartes CUDA que prévu : souvent passager (état des GPU au
+    /// moment du test), la version reste candidate.
+    #[error("test échoué : {0}")]
+    GpusMissing(String),
     #[error("disque : {0}")]
     Io(String),
 }
@@ -59,6 +63,7 @@ impl UpdateError {
             Self::Incomplete(_) => "engine_incomplete",
             Self::BadLink(_) => "bad_link",
             Self::TestFailed(_) => "test_failed",
+            Self::GpusMissing(_) => "gpus_missing",
             Self::Io(_) => "io",
         }
     }

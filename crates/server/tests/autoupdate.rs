@@ -252,3 +252,17 @@ async fn newer_build_replaces_pending_and_manual_switch_keeps_it() {
         "version en attente gardée par cleanup"
     );
 }
+
+#[tokio::test]
+async fn missing_gpus_at_test_is_not_skipped() {
+    let e = env().await;
+    make_active_preset(&e).await;
+    publish(&e.reg, "b12650", "FAKE_GPUS=1");
+    tick(&e.state).await;
+    let v = engine(&e).await;
+    assert_eq!(v["skipped"], json!([]), "{v}");
+    assert_eq!(v["auto_last"]["ok"], false);
+    let msg = v["auto_last"]["message"].as_str().unwrap();
+    assert!(msg.starts_with("gpus_missing") && msg.contains("exit "), "{v}");
+    assert!(v["pending"].is_null());
+}

@@ -7,7 +7,8 @@
 //! est mise en service au repos : aucune requête /v1 depuis `idle_for`, aucun
 //! téléchargement de modèle, porte de service libre. Échec → retour à la
 //! version d'avant et tag dans `engine.skipped` (sauf sonde « outils » sans
-//! réponse : la version sera reproposée au contrôle suivant).
+//! réponse ou cartes CUDA manquantes au test : la version sera reproposée au
+//! contrôle suivant).
 
 use std::sync::Mutex;
 
@@ -191,7 +192,11 @@ async fn check(state: &AppState) {
             engine_api::end_job(state, Ok(format!("{} prête, en attente de repos", rel.tag)));
         }
         Err(e) => {
-            skip(state, &rel.tag).await;
+            // Cartes CUDA manquantes : souvent passager, version reproposée
+            // au contrôle suivant au lieu d'être écartée.
+            if !e.starts_with("gpus_missing") {
+                skip(state, &rel.tag).await;
+            }
             last(state, &rel.tag, false, &e).await;
             engine_api::end_job(state, Err(e));
         }

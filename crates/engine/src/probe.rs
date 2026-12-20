@@ -123,6 +123,47 @@ pub async fn run(
     Ok((out.status.code().unwrap_or(-1), text))
 }
 
+/// Diagnostic d'un `--list-devices` sans les cartes attendues : le chargeur de
+/// ggml tait ses échecs en release, `GGML_BACKEND_PATH` vers le backend CUDA
+/// les fait écrire. Renvoie le code de sortie et les dernières lignes utiles.
+pub async fn list_devices_diag(bin: &Path) -> String {
+    let Some(dir) = lib_dir(bin) else {
+        return "dossier du binaire inconnu".into();
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env("LD_LIBRARY_PATH", dir)
+        .env("GGML_BACKEND_PATH", dir.join("libggml-cuda.so"))
+        .arg("--list-devices")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(CMD_TIMEOUT, cmd.output()).await {
+        Err(_) => "délai dépassé (10 s)".into(),
+        Ok(Err(e)) => e.to_string(),
+        Ok(Ok(o)) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stderr),
+                String::from_utf8_lossy(&o.stdout)
+            );
+            diag_summary(o.status.code().unwrap_or(-1), &text)
+        }
+    }
+}
+
+/// `exit N : …` avec les 4 dernières lignes non vides (300 caractères au plus).
+pub fn diag_summary(code: i32, out: &str) -> String {
+    let lines: Vec<&str> = out
+        .lines()
+        .map(|l| l.trim_end_matches('\r').trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(4)..].join(" | ");
+    let tail: String = tail.chars().take(300).collect();
+    format!("exit {code} : {tail}")
+}
+
 /// Dossier des bibliothèques d'un binaire llama.cpp : le sien.
 pub fn lib_dir(bin: &Path) -> Option<&Path> {
     bin.parent().filter(|p| !p.as_os_str().is_empty())
@@ -319,6 +360,15 @@ mod tests {
         assert_eq!(d[0].id, "CUDA0");
         assert_eq!(d[0].name, "NVIDIA GeForce RTX 5060 Ti");
         assert_eq!((d[1].total_mib, d[1].free_mib), (12288, 12000));
+    }
+
+    #[test]
+    fn diag_keeps_last_lines() {
+        let out = "a\n\nb\r\nc\nload_backend: failed to load libggml-cuda.so: libcuda.so.1: cannot open\nAvailable devices:\n  (none)\n";
+        assert_eq!(
+            diag_summary(0, out),
+            "exit 0 : c | load_backend: failed to load libggml-cuda.so: libcuda.so.1: cannot open | Available devices: | (none)"
+        );
     }
 
     #[test]

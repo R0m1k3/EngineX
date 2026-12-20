@@ -231,7 +231,15 @@ async fn engine_tests_fail_on_one_gpu_no_fit_or_wrong_build() {
         let base = serve(build, vec![full(env)], false).await;
         let bin = install(&base, dir.path()).await.unwrap();
         let e = update::test_engine(&bin, Some(build), 2).await.unwrap_err();
-        assert!(matches!(e, UpdateError::TestFailed(_)), "{env} : {e:?}");
+        if env == "FAKE_GPUS=1" {
+            // Message avec le diagnostic (code de sortie et dernières lignes).
+            assert!(
+                matches!(&e, UpdateError::GpusMissing(m) if m.contains("1 carte(s)") && m.contains("exit ")),
+                "{env} : {e:?}"
+            );
+        } else {
+            assert!(matches!(e, UpdateError::TestFailed(_)), "{env} : {e:?}");
+        }
     }
 }
 

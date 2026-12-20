@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub use crate::oci::UpdateError;
 use crate::probe;
 
+/// Attente avant le second essai de `--list-devices`.
+const GPU_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestReport {
     pub build: String,
@@ -38,10 +41,16 @@ pub async fn test_engine(
     {
         return Err(UpdateError::TestFailed(format!("build {build} au lieu de {want}")));
     }
-    let gpus = cuda_count(&info);
+    let mut gpus = cuda_count(&info);
     if gpus < expected_gpus {
-        return Err(UpdateError::TestFailed(format!(
-            "{gpus} carte(s) CUDA vue(s) au lieu de {expected_gpus}"
+        // Second essai : l'état des GPU au moment du test peut être passager.
+        tokio::time::sleep(GPU_RETRY).await;
+        gpus = cuda_count(&probe::read_llama(bin).await);
+    }
+    if gpus < expected_gpus {
+        let diag = probe::list_devices_diag(bin).await;
+        return Err(UpdateError::GpusMissing(format!(
+            "{gpus} carte(s) CUDA vue(s) au lieu de {expected_gpus} ({diag})"
         )));
     }
     let help = probe::help(bin)
