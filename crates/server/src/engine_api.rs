@@ -106,18 +106,21 @@ pub(crate) async fn take_gate(state: &AppState) -> OwnedRwLockWriteGuard<()> {
 
 // ---- Lancement ----
 
-/// Mesure la VRAM prise par d'autres programmes (moteur d'EngineX arrêté).
-pub async fn measure_vram_others(state: &AppState) {
-    if !matches!(
-        state.supervisor().state(),
-        EngineState::Stopped | EngineState::Failed { .. }
-    ) {
-        return;
-    }
-    if let Ok(g) = probe::read_gpus(&state.config().nvidia_smi).await {
-        let used = g.iter().map(|g| g.used_mib.max(0) as u64).collect();
+/// Ne retenir un relevé comme consommation des autres programmes que si
+/// le moteur est resté arrêté pendant toute la sonde (y compris un redémarrage rapide).
+pub(crate) async fn sample_gpus(state: &AppState) -> Vec<probe::Gpu> {
+    let rx = state.supervisor().subscribe();
+    let idle = matches!(*rx.borrow(), EngineState::Stopped | EngineState::Failed { .. });
+    let gpus = probe::read_gpus(&state.config().nvidia_smi).await.unwrap_or_default();
+    if idle && !gpus.is_empty() && matches!(rx.has_changed(), Ok(false)) {
+        let used = gpus.iter().map(|g| g.used_mib.max(0) as u64).collect();
         *state.0.vram_others.lock().expect("vram") = Some((now(), used));
     }
+    gpus
+}
+
+pub async fn measure_vram_others(state: &AppState) {
+    sample_gpus(state).await;
 }
 
 /// Contexte à annoncer aux clients (Codex) : celui que llama-server a
@@ -155,6 +158,18 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
     // Petit modèle brouillon : son fichier, et sa taille ajoutée à la marge
     // de `--fit` (qui ne compte que le modèle principal), répartie par carte.
     let (draft, draft_bytes) = match (s.spec.draft, s.spec.draft_model_id) {
+        (DraftKind::Mtp, Some(did)) => {
+            let d = models::model(state, did).await?;
+            if !presets::compatible_mtp(&m, &d)? || state.0.stores.moving(did) {
+                return Err(ApiError::Invalid(
+                    "Fichier MTP incompatible ou en cours de déplacement.".into(),
+                ));
+            }
+            (
+                Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
+                d.size_bytes.max(0) as u64,
+            )
+        }
         (DraftKind::Model, Some(did)) if did != m.id => match models::model(state, did).await {
             Ok(d) if !state.0.stores.moving(did) => (
                 Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
@@ -185,10 +200,7 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
         None => current_bin(state).await?.0,
     };
     let caps = probe::help(&bin).await.map(|h| probe::caps(&h)).unwrap_or(Caps::NONE);
-    let gpus = probe::read_gpus(&state.config().nvidia_smi)
-        .await
-        .map(|g| g.len())
-        .unwrap_or(0);
+    let gpus = s.cuda_devices(sample_gpus(state).await.len()).len();
     let n_gpus = gpus.max(1) as u64;
     let extra_margin_mib = if draft_bytes > 0 {
         (draft_bytes >> 20).div_ceil(n_gpus) + 256
@@ -205,7 +217,7 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
         }
         _ => 0,
     };
-    let has_mtp = meta.has_mtp();
+    let has_mtp = meta.has_mtp() || (s.spec.draft == DraftKind::Mtp && draft.is_some());
     if s.spec.draft == DraftKind::Mtp && !(has_mtp && caps.spec) {
         tracing::warn!("preset {id} : MTP demandé mais indisponible (modèle ou moteur), ignoré");
     }
@@ -433,7 +445,11 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .fetch_optional(&state.0.db)
         .await?;
     let has_fit = help.as_deref().is_some_and(probe::has_fit);
-    let others = state.0.vram_others.lock().expect("vram").clone();
+    let others = if matches!(st, EngineState::Stopped | EngineState::Failed { .. }) && !gpus.is_empty() {
+        Some((now(), gpus.iter().map(|g| g.used_mib.max(0) as u64).collect()))
+    } else {
+        state.0.vram_others.lock().expect("vram").clone()
+    };
     Ok(Json(json!({
         "state": st,
         "preset_id": presets::active_id(&state).await?,
@@ -445,6 +461,7 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         "has_fit": has_fit,
         "vram_others": others.as_ref().map(|(_, v)| v.clone()),
         "measured_at": others.map(|(t, _)| t),
+        "ram_available_mib": crate::system::available_ram_mib().await,
         "caps": help.as_deref().map(|h| {
             let c = probe::caps(h);
             json!({"fit": c.fit, "spec": c.spec, "moe": c.moe, "budget": c.budget})
@@ -627,10 +644,7 @@ pub(crate) async fn download_version(state: &AppState, rel: &Release) -> Result<
         }
     };
     set_job(state, |j| j.step = "test");
-    let gpus = probe::read_gpus(&state.config().nvidia_smi)
-        .await
-        .map(|g| g.len())
-        .unwrap_or(0);
+    let gpus = sample_gpus(state).await.len();
     let res = update::test_engine(&bin, Some(&rel.build), gpus).await;
     record_version(state, &rel.tag, &rel.build, &bin, &test_json(&res))
         .await

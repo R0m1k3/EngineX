@@ -281,20 +281,41 @@ pub async fn copy(State(state): State<AppState>, ApiJson(b): ApiJson<CopyBody>) 
     Ok(Json(json!({ "id": id })))
 }
 
-/// MTP seulement si le GGUF a des couches MTP ; brouillon = un autre modèle
-/// local.
+/// Une tête externe doit compléter les blocs du même modèle et du même dépôt.
+pub(crate) fn compatible_mtp(m: &ModelRow, d: &ModelRow) -> Result<bool, ApiError> {
+    let a: GgufMeta = serde_json::from_str(&m.meta)?;
+    let b: GgufMeta = serde_json::from_str(&d.meta)?;
+    Ok(m.id != d.id
+        && m.repo == d.repo
+        && enginex_hub::hf::is_mtp_file(&d.repo, &d.file)
+        && a.arch == b.arch
+        && a.embedding_length == b.embedding_length
+        && b.has_mtp()
+        && b.block_count.and_then(|n| n.checked_sub(b.nextn_predict_layers?)) == a.block_count
+        && a.block_count.is_some())
+}
+
 async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Result<(), ApiError> {
     match s.spec.draft {
         DraftKind::Mtp => {
             let m = models::model(state, model_id).await?;
             let meta: GgufMeta = serde_json::from_str(&m.meta)?;
-            if !meta.has_mtp() {
+            if let Some(id) = s.spec.draft_model_id {
+                let d = models::model(state, id).await?;
+                if !compatible_mtp(&m, &d)? {
+                    return Err(ApiError::BadRequest);
+                }
+            } else if !meta.has_mtp() {
                 return Err(ApiError::BadRequest);
             }
         }
         DraftKind::Model => {
             let did = s.spec.draft_model_id.ok_or(ApiError::BadRequest)?;
-            if did == model_id || models::model(state, did).await.is_err() {
+            if did == model_id
+                || !models::model(state, did)
+                    .await
+                    .is_ok_and(|d| !enginex_hub::hf::is_mtp_file(&d.repo, &d.file))
+            {
                 return Err(ApiError::BadRequest);
             }
         }
@@ -443,6 +464,8 @@ pub async fn delete(
 pub struct ActivateBody {
     #[serde(default)]
     confirm_nofit: bool,
+    #[serde(default)]
+    temporary: bool,
 }
 
 pub async fn activate(
@@ -459,7 +482,9 @@ pub async fn activate(
     }
     engine_api::begin_job(&state, "activate", &id.to_string())?;
     // Choix de Michael : preset par défaut des sessions.
-    set_setting(&state, "preset.default", Some(&id.to_string())).await?;
+    if !b.temporary {
+        set_setting(&state, "preset.default", Some(&id.to_string())).await?;
+    }
     let s = state.clone();
     tokio::spawn(async move {
         let r = load(&s, id, &p.name).await;

@@ -112,6 +112,7 @@
             <td>
               <div class="name">
                 <strong>{m.repo}</strong>
+                {#if m.mtp_file}<span><Badge>Brouillon MTP</Badge></span>{/if}
                 <span class="file">{m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}</span>
               </div>
             </td>

@@ -58,10 +58,10 @@
   // /v1 en cours) : son avancement s'affiche dans la barre du moteur.
   const started = 'Chargement lancé : avancement dans la barre du moteur.';
 
-  async function activate(p: Preset) {
+  async function activate(p: Preset, temporary = false) {
     error = '';
     try {
-      await activatePreset(p.id);
+      await activatePreset(p.id, false, temporary);
       toast(started, 'ok');
     } catch (e) {
       if (e instanceof ApiError && e.code === 'nofit_confirm_required') {
@@ -70,7 +70,7 @@
           { title: 'Activer sans place en VRAM', confirm: 'Activer quand même' },
         );
         if (!ok) return;
-        await run(() => activatePreset(p.id, true), started);
+        await run(() => activatePreset(p.id, true, temporary), started);
         return;
       }
       error = message(e);
@@ -172,6 +172,9 @@
         {#key p.id}
           <PresetEditor preset={p} model={modelOf(p)} models={mods} saved={load}>
             {#snippet actions()}
+              {#if !p.default && !p.active}
+                <Button onclick={() => activate(p, true)} title="Charger sans changer le preset par défaut">Essayer</Button>
+              {/if}
               <Button icon={Power} onclick={() => activate(p)}>{p.active ? 'Relancer' : 'Activer'}</Button>
               <Button variant="ghost" icon={Copy} label="Dupliquer" onclick={() => duplicate(p)} />
               <Button variant="ghost" icon={RefreshCw} label="Relire les sources" onclick={() => run(() => refreshSources(p.id), 'Sources relues.')} />

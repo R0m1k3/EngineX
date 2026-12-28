@@ -349,3 +349,23 @@ fn engram_is_loaded_whole_in_ram_without_mmap() {
     assert!(has(&a, &["-ot", "per_layer_token_embd=CPU"]));
     assert!(!a.iter().any(|x| x == "--lazy-mode"));
 }
+
+#[test]
+fn separate_mtp_uses_mtp_protocol_and_falls_back_without_the_draft() {
+    let mut p = PresetSettings::default();
+    p.spec.draft = DraftKind::Mtp;
+    p.spec.draft_model_id = Some(2);
+    assert_eq!(p.invalid(), None);
+    let mut l = launch(Path::new("/models/base.gguf"), None, 8081, Caps::ALL);
+    l.draft = Some(Path::new("/models/mtp-a.gguf"));
+    l.extra_margin_mib = 2048;
+    let a = build_argv(&p, &l);
+    assert!(has(
+        &a,
+        &["--model-draft", "/models/mtp-a.gguf", "--spec-type", "draft-mtp"]
+    ));
+    assert!(has(&a, &["--fit-target", "3072"]));
+    let f = fallback_argv(&p, &l).unwrap();
+    assert!(has(&f, &["--fit-target", "1024"]));
+    assert!(!f.iter().any(|arg| arg.contains("draft") || arg.contains("mtp")));
+}

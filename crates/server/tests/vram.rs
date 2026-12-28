@@ -35,6 +35,19 @@ async fn fit_follows_edited_settings() {
     );
     assert_eq!(r.body["cards"].as_array().unwrap().len(), 2);
 
+    let mut restricted = s.clone();
+    restricted["extra_args"] = json!(["--device", "CUDA1"]);
+    let selected = e
+        .send(
+            "POST",
+            &format!("/api/presets/{id}/fit"),
+            json!({"settings": restricted}),
+        )
+        .await;
+    assert_eq!(selected.body["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(selected.body["cards"][0]["device"], 1);
+    assert_eq!(selected.body["cards"][0]["avail_mib"], r.body["cards"][1]["avail_mib"]);
+
     // Sans flash attention : 16 têtes × lot physique × contexte × 4 octets
     // par carte (preset auto qui tient : lot de 1024).
     s["flash_attn"] = json!(false);
@@ -61,4 +74,34 @@ async fn fit_follows_edited_settings() {
         .send("POST", "/api/presets/999/fit", json!({"settings": p["settings"]}))
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn refresh_external_vram_only_while_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let smi = dir.path().join("nvidia-smi");
+    let set = |used: u64| {
+        std::fs::write(
+            &smi,
+            format!("#!/bin/sh\necho '0, NVIDIA GeForce RTX 3060, 12288, {used}, 45, 595.112.07'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    set(300);
+    let e = env_cfg("", |c| c.nvidia_smi = smi.clone()).await;
+    let available = || async {
+        let r = e
+            .get(&format!("/api/hf/fit?repo={REPO}&file=Qwen3-0.6B-Q8_0.gguf&ctx=2048"))
+            .await;
+        r.body["report"]["cards"][0]["avail_mib"].as_u64().unwrap()
+    };
+    assert_eq!(available().await, 11988);
+    set(11588);
+    assert_eq!(available().await, 700);
+    set(500);
+    make_active_preset(&e).await;
+    set(7500);
+    assert_eq!(available().await, 11788);
 }

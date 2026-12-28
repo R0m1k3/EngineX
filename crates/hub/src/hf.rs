@@ -52,6 +52,8 @@ pub struct RepoInfo {
     pub base_model: Option<String>,
     pub groups: Vec<QuantGroup>,
     pub mmproj: Vec<FileSpec>,
+    #[serde(default)]
+    pub mtp: Vec<FileSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,10 +110,23 @@ struct Lfs {
     size: u64,
 }
 
-/// Regroupe les GGUF d'un arbre de fichiers : quantifications et mmproj.
-fn group(entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>) {
+/// Les têtes externes sont publiées comme mtp-*.gguf ou dans mtp/.
+/// Un modèle complet dont le nom contient « MTP » reste un modèle.
+pub fn is_mtp_file(repo: &str, path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let repo = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+    let base = repo.strip_suffix("-gguf").unwrap_or(&repo);
+    (name.starts_with("mtp-") && !name.starts_with(&format!("{base}-")))
+        || name == "mtp.gguf"
+        || path.split('/').any(|p| p == "mtp")
+}
+
+/// Sépare les fichiers auxiliaires avant de grouper par quantification.
+fn group(repo: &str, entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>, Vec<FileSpec>) {
     let mut groups: BTreeMap<String, Vec<FileSpec>> = BTreeMap::new();
     let mut mmproj = Vec::new();
+    let mut mtp = Vec::new();
     for e in entries {
         if e.kind != "file" || !e.path.to_ascii_lowercase().ends_with(".gguf") {
             continue;
@@ -124,6 +139,8 @@ fn group(entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>) {
         };
         if spec.name.to_ascii_lowercase().contains("mmproj") {
             mmproj.push(spec);
+        } else if is_mtp_file(repo, &spec.name) {
+            mtp.push(spec);
         } else {
             groups.entry(quant_of(&spec.name)).or_default().push(spec);
         }
@@ -152,7 +169,7 @@ fn group(entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>) {
             f.name.clone(),
         )
     });
-    (groups, mmproj)
+    (groups, mmproj, mtp)
 }
 
 #[derive(Clone)]
@@ -221,13 +238,14 @@ impl Hf {
             .json(&format!("{}/api/models/{repo}/tree/main?recursive=1", self.base))
             .await?;
         let entries: Vec<TreeEntry> = serde_json::from_value(tree).map_err(|e| HubError::BadData(e.to_string()))?;
-        let (groups, mmproj) = group(entries);
+        let (groups, mmproj, mtp) = group(repo, entries);
         Ok(RepoInfo {
             repo: repo.to_string(),
             gated: is_gated(info.get("gated")),
             base_model,
             groups,
             mmproj,
+            mtp,
         })
     }
 
@@ -327,20 +345,27 @@ mod tests {
                 size: s,
             }),
         };
-        let (g, m) = group(vec![
-            e("BF16/M-BF16-00002-of-00002.gguf", 5),
-            e("BF16/M-BF16-00001-of-00002.gguf", 10),
-            e("M-Q4_K_M.gguf", 3),
-            e("mmproj-F16.gguf", 2),
-            e("mmproj-Q8_0.gguf", 1),
-            e("README.md", 1),
-            TreeEntry {
-                kind: "directory".into(),
-                path: "BF16".into(),
-                size: 0,
-                lfs: None,
-            },
-        ]);
+        let (g, m, mtp) = group(
+            "test/Model",
+            vec![
+                e("mtp-Model-BF16.gguf", 4),
+                e("mtp/M-MXFP4.gguf", 4),
+                e("BF16/M-BF16-00002-of-00002.gguf", 5),
+                e("BF16/M-BF16-00001-of-00002.gguf", 10),
+                e("M-Q4_K_M.gguf", 3),
+                e("mmproj-F16.gguf", 2),
+                e("mmproj-Q8_0.gguf", 1),
+                e("README.md", 1),
+                TreeEntry {
+                    kind: "directory".into(),
+                    path: "BF16".into(),
+                    size: 0,
+                    lfs: None,
+                },
+            ],
+        );
+        assert_eq!(mtp.len(), 2);
+        assert!(!is_mtp_file("test/Model", "Model-MTP-Q4_K_M.gguf"));
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].quant, "BF16");
         assert_eq!(g[0].total_size, 15);

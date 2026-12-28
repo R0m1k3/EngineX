@@ -116,6 +116,7 @@ export interface RepoInfo {
   base_model: string | null;
   groups: QuantGroup[];
   mmproj: FileSpec[];
+  mtp: FileSpec[];
 }
 
 export interface GgufMeta {
@@ -137,7 +138,7 @@ export const hasMtp = (m: GgufMeta | undefined) =>
 export type Verdict = 'fits' | 'tight' | 'offload' | 'no_fit' | 'unknown';
 
 export interface FitReport {
-  cards: { need_mib: number; avail_mib: number }[];
+  cards: { device: number; need_mib: number; avail_mib: number }[];
   verdict: Verdict;
   kv_mib: number;
   /** Ce qui ne tient pas sur les cartes (calculé par le processeur). */
@@ -176,6 +177,7 @@ export interface LocalModel {
   repo: string;
   file: string;
   shards: string[];
+  mtp_file: boolean;
   mmproj: string | null;
   size_bytes: number;
   meta: GgufMeta;
@@ -295,6 +297,7 @@ export type EngineState =
   | { state: 'stopping' };
 
 export interface EngineInfo {
+  ram_available_mib: number | null;
   state: EngineState;
   preset_id: number | null;
   gpus: Gpu[];
@@ -363,6 +366,8 @@ export const hfFit = (repo: string, file: string, ctx: number, kv: string, mmpro
 export const downloads = () => request<Download[]>('GET', '/api/downloads');
 export const startDownload = (repo: string, quant: string, mmproj: string | null, store?: string) =>
   request<{ id: number }>('POST', '/api/downloads', { repo, quant, mmproj, store });
+export const downloadMtp = (repo: string, mtp: string, store?: string) =>
+  request<{ id: number }>('POST', '/api/downloads', { repo, mtp, store });
 export const pauseDownload = (id: number) => request('POST', `/api/downloads/${id}/pause`);
 export const resumeDownload = (id: number) => request('POST', `/api/downloads/${id}/resume`);
 export const deleteDownload = (id: number) => request('DELETE', `/api/downloads/${id}`);
@@ -382,8 +387,8 @@ export const deletePreset = (id: number, withModel = false) =>
   request<{ ok?: boolean; started?: boolean; model_kept?: boolean }>('DELETE', `/api/presets/${id}${withModel ? '?model=true' : ''}`);
 export const presetFit = (id: number, settings: PresetSettings) =>
   request<FitReport>('POST', `/api/presets/${id}/fit`, { settings });
-export const activatePreset = (id: number, confirm_nofit = false) =>
-  request<{ started: boolean; fit: FitReport }>('POST', `/api/presets/${id}/activate`, { confirm_nofit });
+export const activatePreset = (id: number, confirm_nofit = false, temporary = false) =>
+  request<{ started: boolean; fit: FitReport }>('POST', `/api/presets/${id}/activate`, { confirm_nofit, temporary });
 export const refreshSources = (id: number) => request<Preset>('POST', `/api/presets/${id}/refresh-sources`);
 export const engine = () => request<EngineInfo>('GET', '/api/engine');
 export const stopEngine = () => request('POST', '/api/engine/stop');

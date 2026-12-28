@@ -271,3 +271,78 @@ async fn ignored_draft_is_reported() {
         .await;
     assert!(eng["spec_fallback"]["why"].as_str().unwrap().contains("vocab"), "{eng}");
 }
+
+#[tokio::test]
+async fn separate_mtp_is_an_accessory_and_can_be_activated_temporarily() {
+    let e = env().await;
+    let original = make_active_preset(&e).await;
+    let info = e.get(&format!("/api/hf/repo?repo={REPO}")).await.body;
+    assert_eq!(info["groups"][0]["files"].as_array().unwrap().len(), 1);
+    let name = "mtp-Qwen3-Q8_0.gguf";
+    assert_eq!(info["mtp"][0]["name"], name);
+    let r = e
+        .send("POST", "/api/downloads", json!({"repo": REPO, "mtp": name}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    e.until("/api/downloads", |v| {
+        v[0]["id"] == r.body["id"] && v[0]["state"] == "done"
+    })
+    .await;
+    let models = e.get("/api/models").await.body;
+    let d = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mtp_file"] == true)
+        .unwrap();
+    assert_eq!(d["presets"], json!([]));
+    let copy = e
+        .send("POST", "/api/presets", json!({"from": original, "name":"Test MTP"}))
+        .await
+        .body;
+    let id = copy["id"].as_i64().unwrap();
+    let presets = e.get("/api/presets").await.body;
+    let p = presets.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap();
+    let mut s = p["settings"].clone();
+    s["spec"]["draft_model_id"] = d["id"].clone();
+    s["spec"]["draft"] = json!("model");
+    assert_eq!(save(&e, p, s.clone()).await, StatusCode::BAD_REQUEST);
+    s["spec"]["draft"] = json!("mtp");
+    assert_eq!(save(&e, p, s).await, StatusCode::OK);
+    let r = e
+        .send(
+            "POST",
+            &format!("/api/presets/{id}/activate"),
+            json!({"temporary":true}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    e.until("/api/engine", |v| {
+        v["state"]["state"] == "ready" && v["state"]["preset_id"] == id
+    })
+    .await;
+    let presets = e.get("/api/presets").await.body;
+    assert!(
+        presets
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == original && p["default"] == true)
+    );
+    let logs = e.get("/api/engine/logs").await.body;
+    assert!(
+        logs["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|l| l.contains("--model-draft") && l.contains(name) && l.contains("--spec-type draft-mtp")),
+        "{logs}"
+    );
+    assert!(
+        !e.send("DELETE", &format!("/api/models/{}", d["id"]), json!({}))
+            .await
+            .status
+            .is_success()
+    );
+}

@@ -33,7 +33,7 @@ pub enum DraftKind {
 #[serde(default)]
 pub struct Speculative {
     pub draft: DraftKind,
-    /// Modèle local servant de brouillon (`draft = model`).
+    /// Modèle brouillon, ou tête MTP externe si le mode est MTP.
     pub draft_model_id: Option<i64>,
     /// Jetons proposés par étape (`--spec-draft-n-max`).
     pub draft_max: u64,
@@ -140,6 +140,35 @@ impl Default for PresetSettings {
 }
 
 impl PresetSettings {
+    /// Ordre explicite de llama.cpp. Pour un autre backend ou un nom
+    /// inconnu, laisser le moteur interpréter la sélection comme avant.
+    pub fn cuda_devices(&self, count: usize) -> Vec<usize> {
+        let all = || (0..count).collect();
+        let Some(value) = self
+            .extra_args
+            .windows(2)
+            .rev()
+            .find(|pair| matches!(pair[0].as_str(), "--device" | "-dev"))
+            .map(|pair| pair[1].as_str())
+        else {
+            return all();
+        };
+        if value == "none" {
+            return Vec::new();
+        }
+        let mut devices = Vec::new();
+        for name in value.split(',') {
+            let Some(i) = name.strip_prefix("CUDA").and_then(|n| n.parse::<usize>().ok()) else {
+                return all();
+            };
+            if i >= count || devices.contains(&i) {
+                return all();
+            }
+            devices.push(i);
+        }
+        devices
+    }
+
     /// Valeurs refusées (message pour l'UI), `None` si tout va bien.
     pub fn invalid(&self) -> Option<&'static str> {
         if !(512..=1_048_576).contains(&self.ctx) {
@@ -162,7 +191,10 @@ impl PresetSettings {
         if !(1..=16).contains(&self.spec.draft_max) {
             return Some("draft_max");
         }
-        if (self.spec.draft == DraftKind::Model) != self.spec.draft_model_id.is_some() {
+        if matches!(
+            (self.spec.draft, self.spec.draft_model_id),
+            (DraftKind::Model, None) | (DraftKind::None, Some(_))
+        ) {
             return Some("draft_model_id");
         }
         if self.moe.cpu_layers > 1024 || (self.moe.mode == MoeMode::Layers && self.moe.cpu_layers == 0) {
@@ -339,7 +371,11 @@ pub fn build_argv(p: &PresetSettings, l: &Launch) -> Vec<String> {
     if l.caps.spec {
         let mut types = Vec::new();
         match (p.spec.draft, l.draft) {
-            (DraftKind::Mtp, _) if l.has_mtp => types.push("draft-mtp"),
+            (DraftKind::Mtp, Some(d)) => {
+                types.push("draft-mtp");
+                a.extend(["--model-draft".into(), d.display().to_string()]);
+            }
+            (DraftKind::Mtp, None) if l.has_mtp => types.push("draft-mtp"),
             (DraftKind::Model, Some(d)) => {
                 types.push("draft-simple");
                 a.extend(["-md".into(), d.display().to_string()]);

@@ -33,7 +33,7 @@ pub struct MoveBody {
 }
 
 /// Modèle utilisé par le preset actif (principal ou brouillon) ?
-async fn in_use(state: &AppState, id: i64) -> Result<bool, ApiError> {
+pub(crate) async fn in_use(state: &AppState, id: i64) -> Result<bool, ApiError> {
     let Some(active) = setting(state, "preset.active")
         .await?
         .and_then(|v| v.parse::<i64>().ok())

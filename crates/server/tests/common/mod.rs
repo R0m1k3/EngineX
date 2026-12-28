@@ -137,7 +137,13 @@ fn card(name: &str) -> String {
 /// Faux Hugging Face : un dépôt GGUF (Q8_0) dont la base est Qwen/Qwen3-0.6B.
 pub async fn serve_hf() -> String {
     let gguf = Arc::new(fake_gguf());
+    let external = Arc::new(fake_gguf_tensors(
+        &[("qwen3.block_count", 29), ("qwen3.nextn_predict_layers", 1)],
+        &["blk.28.nextn.eh_proj.weight"],
+    ));
     let tree = json!([
+        {"type": "file", "path": "mtp-Qwen3-Q8_0.gguf", "size": external.len(),
+         "lfs": {"oid": sha_hex(&external), "size": external.len()}},
         {"type": "file", "path": "README.md", "size": 10},
         {"type": "file", "path": "Qwen3-0.6B-Q8_0.gguf", "size": gguf.len(),
          "lfs": {"oid": sha_hex(&gguf), "size": gguf.len()}},
@@ -193,7 +199,9 @@ pub async fn serve_hf() -> String {
         .route(
             "/{owner}/{repo}/resolve/main/{*file}",
             get(move |UrlPath((o, r, _f)): UrlPath<(String, String, String)>| {
-                let g = if format!("{o}/{r}") == MTP {
+                let g = if _f == "mtp-Qwen3-Q8_0.gguf" {
+                    external.clone()
+                } else if format!("{o}/{r}") == MTP {
                     mtp_gguf.clone()
                 } else {
                     g.clone()

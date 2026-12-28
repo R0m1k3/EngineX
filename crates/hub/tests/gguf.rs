@@ -287,3 +287,30 @@ fn engram_size_from_offsets_or_file_length() {
     // Modèle sans engram : tout va sur les cartes.
     assert_eq!(parse(&qwen().bytes()[..]).unwrap().gpu_weights(10_000), 10_000);
 }
+
+#[test]
+fn nemochonk_counts_only_attention_layers_and_includes_index_keys() {
+    use enginex_hub::fit::{KvType, kv_bytes};
+    let mut heads = [0; 40];
+    for i in [2, 7, 11, 16, 23, 28, 33, 39] {
+        heads[i] = 1;
+    }
+    let g = Gguf::new()
+        .str("general.architecture", "nemochonk")
+        .u32("nemochonk.block_count", 40)
+        .i32_array("nemochonk.attention.head_count_kv", &heads)
+        .u32("nemochonk.attention.key_length", 256)
+        .u32("nemochonk.attention.value_length", 256)
+        .u32("nemochonk.attention.indexer.key_length", 128)
+        .u32("nemochonk.ssm.conv_kernel", 4)
+        .u32("nemochonk.ssm.group_count", 24)
+        .u32("nemochonk.ssm.state_size", 128)
+        .u32("nemochonk.ssm.inner_size", 1536);
+    let mut m = parse(&g.bytes()[..]).unwrap();
+    assert_eq!(m.attention_layers, Some(8));
+    let state = 32 * 4 * (3 * (1536 + 2 * 24 * 128) + 128 * 1536);
+    assert_eq!(kv_bytes(&m, 32768, 1, KvType::Q8_0), Some(170 * 1048576 + state));
+    assert_eq!(kv_bytes(&m, 65536, 1, KvType::F16), Some(640 * 1048576 + state));
+    m.attention_layers = None;
+    assert_eq!(kv_bytes(&m, 32768, 1, KvType::Q8_0), None);
+}

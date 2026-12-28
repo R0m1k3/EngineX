@@ -116,9 +116,38 @@ pub async fn system(
     Ok(Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": state.0.started.elapsed().as_secs(),
+        "ram_available_mib": available_ram_mib().await,
         "llama": llama,
         "llama_origin": origin,
         "gpus": gpus,
         "gpus_error": gpus_error,
     })))
+}
+
+/// Mémoire récupérable indiquée par Linux, plafonnée par le budget cgroup v2.
+pub(crate) async fn available_ram_mib() -> Option<u64> {
+    let read = tokio::fs::read_to_string;
+    let mem = read("/proc/meminfo").await.ok()?;
+    let available = mem
+        .lines()
+        .find_map(|s| s.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        / 1024;
+    let limit = read("/sys/fs/cgroup/memory.max")
+        .await
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if let Some(max) = limit {
+        let used = read("/sys/fs/cgroup/memory.current")
+            .await
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        return Some(available.min(max.saturating_sub(used) >> 20));
+    }
+    Some(available)
 }

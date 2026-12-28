@@ -36,13 +36,25 @@
   let busy = $state(false);
   let caps = $state<EngineInfo['caps']>(null);
   let gpus = $state<Gpu[]>([]);
-  engine().then((e) => { caps = e.caps; gpus = e.gpus; }).catch(() => {});
+  let ram = $state<number | null>(null);
+  let measured = $state<number | null>(null);
+  engine().then((e) => {
+    caps = e.caps;
+    gpus = e.gpus;
+    ram = e.ram_available_mib;
+    measured = e.measured_at;
+  }).catch(() => {});
 
   const mtpOk = $derived(hasMtp(model?.meta));
+  const externalMtp = $derived(models.filter((m) =>
+    m.mtp_file && m.repo === model?.repo && m.meta.arch === model.meta.arch &&
+    m.meta.embedding_length === model.meta.embedding_length && hasMtp(m.meta) &&
+    (m.meta.block_count ?? 0) - (m.meta.nextn_predict_layers ?? 0) === model.meta.block_count,
+  ));
   const isMoe = $derived(!!model?.meta.expert_count);
   // Brouillon possible : un autre modèle local, plus petit, de la même architecture.
   const drafts = $derived(
-    models.filter((m) => m.id !== model?.id && m.size_bytes < (model?.size_bytes ?? 0) && m.meta.arch === model?.meta.arch),
+    models.filter((m) => !m.mtp_file && m.id !== model?.id && m.size_bytes < (model?.size_bytes ?? 0) && m.meta.arch === model?.meta.arch),
   );
   const optNum = (v: string) => (v.trim() === '' ? null : Number(v));
 
@@ -51,14 +63,18 @@
       s.spec.draft = v;
       s.spec.draft_model_id = null;
     } else {
-      s.spec.draft = 'model';
+      s.spec.draft = externalMtp.some((m) => String(m.id) === v) ? 'mtp' : 'model';
       s.spec.draft_model_id = Number(v);
     }
   }
-  const draftValue = $derived(s.spec.draft === 'model' ? String(s.spec.draft_model_id) : s.spec.draft);
+  const draftValue = $derived(s.spec.draft !== 'none' && s.spec.draft_model_id != null ? String(s.spec.draft_model_id) : s.spec.draft);
   const draftOptions = $derived([
     { value: 'none', label: 'Aucun' },
     { value: 'mtp', label: mtpOk ? 'MTP du modèle' : 'MTP du modèle (absent de ce GGUF)', disabled: !mtpOk },
+    ...externalMtp.map((m) => ({
+      value: String(m.id), label: `MTP externe · ${m.file.split('/').pop()} (${octets(m.size_bytes)})`,
+      disabled: m.moving || !m.available,
+    })),
     ...drafts.map((d) => ({ value: String(d.id), label: `${d.repo.split('/').pop()} (${d.file.split('/').pop()})` })),
   ]);
 
@@ -81,13 +97,18 @@
 
   // Place estimée avec les réglages en cours d'édition.
   let fit = $state<FitReport | null>(null);
-  let fitTimer: ReturnType<typeof setTimeout> | undefined;
+  const extraArgs = $derived(extra.trim() ? extra.trim().split(/\s+/) : []);
   $effect(() => {
     const settings = $state.snapshot(s);
-    clearTimeout(fitTimer);
-    fitTimer = setTimeout(() => {
-      presetFit(preset.id, settings).then((r) => (fit = r)).catch(() => (fit = null));
+    settings.extra_args = [...extraArgs];
+    const id = preset.id;
+    let current = true;
+    const timer = setTimeout(() => {
+      presetFit(id, settings)
+        .then((report) => { if (current) fit = report; })
+        .catch(() => { if (current) fit = null; });
     }, 400);
+    return () => { current = false; clearTimeout(timer); };
   });
 
   // Jauge : une ligne par carte (besoin estimé sur place disponible) et une pour le processeur.
@@ -99,12 +120,12 @@
     const f = fit;
     const need = f.cards.reduce((a, c) => a + c.need_mib, 0);
     const out: GaugeRow[] = f.cards.map((c, i) => {
-      const g = gpus[i];
+      const g = gpus[c.device];
       const kv = need > 0 ? Math.min(c.need_mib, (f.kv_mib * c.need_mib) / need) : 0;
       const extra = (s.flash_attn ? 0 : f.no_fa_mib) + (i === 0 ? (f.mask_mib ?? 0) : 0);
       const compute = Math.min(extra, Math.max(0, c.need_mib - kv));
       return {
-        label: `CUDA${i}`,
+        label: `CUDA${c.device}`,
         sub: g?.name,
         total_mib: c.avail_mib,
         weights_mib: Math.max(0, c.need_mib - kv - compute),
@@ -142,7 +163,7 @@
     const settings: PresetSettings = {
       ...$state.snapshot(s),
       tensor_split: ts,
-      extra_args: extra.trim() ? extra.trim().split(/\s+/) : [],
+      extra_args: [...extraArgs],
     };
     busy = true;
     try {
@@ -154,7 +175,7 @@
           cancel: 'Plus tard',
         });
         if (now) {
-          await activatePreset(preset.id, true);
+          await activatePreset(preset.id, true, !preset.default);
           toast('Enregistré, rechargement lancé (après la fin des requêtes en cours).', 'ok');
         } else {
           toast('Enregistré : pris en compte au prochain chargement.', 'ok');
@@ -200,12 +221,25 @@
     {#if fit && fit.verdict !== 'unknown'}
       <Gauge {rows} size="lg" legend />
       {#if fit.cpu_mib > 0}
-        <Note tone="danger">Environ {gb(fit.cpu_mib)} Go calculés par le processeur : génération bien plus lente.</Note>
+        <Note tone="danger">
+          Environ {gb(fit.cpu_mib)} Go à placer en RAM.
+          {#if ram != null && fit.cpu_mib > ram}
+            Il manque environ {gb(fit.cpu_mib - ram)} Go pour tout garder en mémoire. Les lectures sur disque peuvent ralentir fortement la génération.
+          {:else}
+            Le processeur prendra en charge une partie du calcul.
+          {/if}
+        </Note>
       {/if}
     {:else if fit}
       <p class="muted">Estimation impossible pour ce modèle.</p>
     {:else}
       <p class="muted">Estimation en cours…</p>
+    {/if}
+    {#if ram != null || measured}
+      <p class="hint">
+        {#if ram != null}RAM disponible à l’ouverture du preset : {gb(ram)} Go.{/if}
+        {#if measured}Occupation des cartes hors moteur relevée le {new Date(measured * 1000).toLocaleString('fr-FR')}.{/if}
+      </p>
     {/if}
     {#if fit?.mask_mib}
       <Note tone="warn">
@@ -408,6 +442,7 @@
   }
   @media (max-width: 767px) {
     .top { position: static; flex-direction: column; padding: var(--s4); }
+    .ttl { width: 100%; }
     .acts { justify-content: flex-start; width: 100%; }
     .acts :global(.btn) { height: var(--touch); min-width: var(--touch); }
     .acts :global(.btn.primary) { order: -1; flex-basis: 100%; }

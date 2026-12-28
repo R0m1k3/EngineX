@@ -15,7 +15,7 @@
   import type { Tone } from '../../lib/ui/types';
   import Note from '../settings/Note.svelte';
   import {
-    hfSearch, hfRepo, hfFit, startDownload, stores, message, VERDICT,
+    hfSearch, hfRepo, hfFit, startDownload, downloadMtp, stores, message, VERDICT,
     type RepoHit, type RepoInfo, type FitResult, type Verdict,
   } from '../../lib/api';
 
@@ -81,11 +81,13 @@
     })
     .catch(() => {});
 
-  async function download(quant: string) {
+  async function download(quant: string, mtp?: string) {
     if (!info) return;
     error = '';
     try {
-      await startDownload(info.repo, quant, mmproj, storeOptions.length > 1 && store ? store : undefined);
+      const destination = store || undefined;
+      if (mtp) await downloadMtp(info.repo, mtp, destination);
+      else await startDownload(info.repo, quant, mmproj, destination);
       toast(`${quant} ajouté aux téléchargements.`, 'ok');
     } catch (err) {
       error = message(err);
@@ -159,6 +161,19 @@
           </li>
         {/each}
       </ul>
+      {#if r.mtp.length}
+        <h3>Brouillons MTP</h3>
+        <p class="muted foot">Facultatif. Après le téléchargement, choisissez le fichier dans le réglage « Brouillon » du preset.</p>
+        <ul class="quants" aria-label="Brouillons MTP">
+          {#each r.mtp as file (file.name)}
+            <li>
+              <span class="mono">{octets(file.size)}</span>
+              <span class="mtp-name">{file.name}</span>
+              <Button icon={Download} disabled={r.gated} onclick={() => download('Brouillon MTP', file.name)}>Télécharger</Button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
       <p class="muted foot">
         Estimation prudente ; les modèles à fenêtre glissante (Gemma 3…) sont surestimés.
         Suivre l’avancement dans <a href="#models/downloads">Téléchargements</a>.
@@ -187,6 +202,7 @@
 </div>
 
 <style>
+  .mtp-name { overflow-wrap: anywhere; min-width: 0; font-size: var(--fs-sm); }
   .hf { display: flex; flex-direction: column; gap: var(--s4); padding: var(--s6); max-width: 1000px; }
   .bar { display: flex; gap: var(--s2); align-items: flex-end; }
   .bar :global(.f) { flex: 1; }
@@ -248,7 +264,7 @@
     .bar :global(.btn) { height: var(--touch); }
     .hit { min-height: 60px; }
     .quants li { grid-template-columns: minmax(0, 1fr) auto; }
-    .qfit { grid-column: 1 / -1; grid-row: 2; }
+    .mtp-name, .qfit { grid-column: 1 / -1; grid-row: 2; }
     .quants :global(.btn) { height: var(--touch); }
     .opts :global(.sel) { height: var(--touch); }
   }

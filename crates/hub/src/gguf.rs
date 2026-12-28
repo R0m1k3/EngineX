@@ -52,6 +52,11 @@ pub struct GgufMeta {
     pub embedding_length: Option<u64>,
     pub head_count: Option<u64>,
     pub head_count_kv: Option<u64>,
+    /// NemoChonk : les zéros du tableau des têtes KV indiquent les blocs récurrents.
+    #[serde(default)]
+    pub attention_layers: Option<u64>,
+    #[serde(default)]
+    pub indexer_key_length: Option<u64>,
     pub key_length: Option<u64>,
     pub value_length: Option<u64>,
     pub sliding_window: Option<u64>,
@@ -395,6 +400,14 @@ fn meta_from(kv: &HashMap<String, Value>) -> GgufMeta {
     };
     let arch = s("general.architecture").unwrap_or_default();
     let a = |suffix: &str| kv.get(&format!("{arch}.{suffix}")).and_then(Value::as_u64);
+    let attention_layers = match kv.get("nemochonk.attention.head_count_kv") {
+        Some(Value::Array { ints: Some(heads), len })
+            if arch == "nemochonk" && Some(*len) == a("block_count") && heads.iter().all(|n| matches!(*n, 0 | 1)) =>
+        {
+            Some(heads.iter().filter(|n| **n != 0).count() as u64)
+        }
+        _ => None,
+    };
     let sampling = kv
         .iter()
         .filter_map(|(k, v)| Some((k.strip_prefix("general.sampling.")?.to_string(), v.as_f64()?)))
@@ -408,6 +421,8 @@ fn meta_from(kv: &HashMap<String, Value>) -> GgufMeta {
         embedding_length: a("embedding_length"),
         head_count: a("attention.head_count"),
         head_count_kv: a("attention.head_count_kv"),
+        attention_layers,
+        indexer_key_length: a("attention.indexer.key_length"),
         key_length: a("attention.key_length"),
         value_length: a("attention.value_length"),
         sliding_window: a("attention.sliding_window"),

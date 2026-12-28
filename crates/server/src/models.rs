@@ -28,7 +28,6 @@ use crate::{
     error::{ApiError, ApiJson},
     state::{AppState, now},
     stores,
-    system::setting,
 };
 
 static REPO: LazyLock<Regex> =
@@ -139,9 +138,7 @@ pub async fn repo(State(state): State<AppState>, Query(q): Query<RepoQuery>) -> 
 
 /// VRAM disponible par carte : totale (nvidia-smi) moins la part des autres.
 pub async fn cards(state: &AppState) -> (Vec<CardVram>, Option<i64>) {
-    let gpus = enginex_engine::probe::read_gpus(&state.config().nvidia_smi)
-        .await
-        .unwrap_or_default();
+    let gpus = crate::engine_api::sample_gpus(state).await;
     let others = state.0.vram_others.lock().expect("vram").clone();
     let cards = gpus
         .iter()
@@ -284,7 +281,9 @@ impl DownloadQueue {
 #[derive(Deserialize)]
 pub struct NewDownload {
     repo: String,
+    #[serde(default)]
     quant: String,
+    mtp: Option<String>,
     mmproj: Option<String>,
     /// Emplacement (id de `/api/stores`) ; absent = emplacement par défaut.
     store: Option<String>,
@@ -301,12 +300,25 @@ pub async fn create_download(
     if info.gated {
         return Err(ApiError::GatedRepo);
     }
-    let group = info
-        .groups
-        .iter()
-        .find(|g| g.quant == b.quant)
-        .ok_or(ApiError::BadRequest)?;
-    let mut files: Vec<FileSpec> = group.files.clone();
+    let mut files = if let Some(name) = &b.mtp {
+        if !b.quant.is_empty() || b.mmproj.is_some() {
+            return Err(ApiError::BadRequest);
+        }
+        vec![
+            info.mtp
+                .iter()
+                .find(|f| f.name == *name)
+                .ok_or(ApiError::BadRequest)?
+                .clone(),
+        ]
+    } else {
+        info.groups
+            .iter()
+            .find(|g| g.quant == b.quant)
+            .ok_or(ApiError::BadRequest)?
+            .files
+            .clone()
+    };
     if let Some(m) = &b.mmproj {
         files.push(
             info.mmproj
@@ -738,7 +750,9 @@ async fn finish(state: &AppState, row: &DownloadRow) -> anyhow::Result<()> {
     .bind(&row.store)
     .fetch_one(&state.0.db)
     .await?;
-    crate::presets::create_auto(state, model_id).await?;
+    if !enginex_hub::hf::is_mtp_file(&row.repo, &main.name) {
+        crate::presets::create_auto(state, model_id).await?;
+    }
     Ok(())
 }
 
@@ -803,6 +817,7 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, A
             "store": store, "available": available,
             "moving": state.0.stores.moving(r.id),
             "id": r.id, "repo": r.repo, "file": r.file,
+            "mtp_file": enginex_hub::hf::is_mtp_file(&r.repo, &r.file),
             "shards": serde_json::from_str::<Value>(&r.shards)?,
             "mmproj": r.mmproj, "size_bytes": r.size_bytes,
             "meta": serde_json::from_str::<Value>(&r.meta)?, "presets": ids,
@@ -813,16 +828,20 @@ pub async fn list_models(State(state): State<AppState>) -> Result<Json<Value>, A
 
 pub async fn delete_model(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {
     let m = model(&state, id).await?;
-    if let Some(active) = setting(&state, "preset.active")
-        .await?
-        .and_then(|v| v.parse::<i64>().ok())
-    {
-        let used: Option<i64> = sqlx::query_scalar("SELECT model_id FROM presets WHERE id = ?")
-            .bind(active)
-            .fetch_optional(&state.0.db)
-            .await?;
-        if used == Some(id) {
-            return Err(ApiError::ModelInUse);
+    if crate::model_move::in_use(&state, id).await? {
+        return Err(ApiError::ModelInUse);
+    }
+    if enginex_hub::hf::is_mtp_file(&m.repo, &m.file) {
+        let linked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM presets WHERE json_extract(settings, '$.spec.draft_model_id') = ?)",
+        )
+        .bind(id)
+        .fetch_one(&state.0.db)
+        .await?;
+        if linked {
+            return Err(ApiError::Invalid(
+                "Désactivez ce fichier MTP dans les presets qui l’utilisent.".into(),
+            ));
         }
     }
     remove_model(&state, &m).await?;
@@ -866,7 +885,24 @@ pub async fn local_fit(
     m: &ModelRow,
     s: &enginex_engine::args::PresetSettings,
 ) -> Result<FitReport, ApiError> {
-    let meta: GgufMeta = serde_json::from_str(&m.meta)?;
+    let mut meta: GgufMeta = serde_json::from_str(&m.meta)?;
+    // Les modèles importés avant la lecture du tableau KV n'ont gardé que son maximum.
+    if meta.arch == "nemochonk"
+        && meta.attention_layers.is_none()
+        && let Ok(path) = m.root(state).and_then(|d| model_path(&d, &m.repo, &m.file))
+        && let Ok(Ok(new)) = tokio::task::spawn_blocking(move || gguf::read_file(&path)).await
+        && new.arch == meta.arch
+        && new.attention_layers.is_some()
+    {
+        meta.attention_layers = new.attention_layers;
+        meta.indexer_key_length = new.indexer_key_length;
+        sqlx::query("UPDATE models SET meta = ? WHERE id = ? AND meta = ?")
+            .bind(serde_json::to_string(&meta)?)
+            .bind(m.id)
+            .bind(&m.meta)
+            .execute(&state.0.db)
+            .await?;
+    }
     let mmproj_bytes = match (&m.mmproj, s.mmproj) {
         (Some(f), true) => match m.root(state).and_then(|d| model_path(&d, &m.repo, f)) {
             Ok(p) => tokio::fs::metadata(p).await.map(|x| x.len()).unwrap_or(0),
@@ -875,13 +911,15 @@ pub async fn local_fit(
         _ => 0,
     };
     let draft_bytes = match (s.spec.draft, s.spec.draft_model_id) {
-        (enginex_engine::args::DraftKind::Model, Some(d)) if d != m.id => {
+        (enginex_engine::args::DraftKind::Model | enginex_engine::args::DraftKind::Mtp, Some(d)) if d != m.id => {
             model(state, d).await.map(|d| d.size_bytes.max(0) as u64).unwrap_or(0)
         }
         _ => 0,
     };
     let (cards, _) = cards(state).await;
-    Ok(fit::estimate(
+    let devices = s.cuda_devices(cards.len());
+    let selected: Vec<_> = devices.iter().map(|&i| cards[i]).collect();
+    let mut report = fit::estimate(
         &FitInput {
             meta: &meta,
             weights_bytes: m.size_bytes.max(0) as u64,
@@ -893,11 +931,15 @@ pub async fn local_fit(
             draft_bytes,
             flash_attn: s.flash_attn,
             ubatch: s.ubatch.unwrap_or(0),
-            mtp: s.spec.draft == enginex_engine::args::DraftKind::Mtp && meta.has_mtp(),
+            mtp: s.spec.draft == enginex_engine::args::DraftKind::Mtp && (meta.has_mtp() || draft_bytes > 0),
             engram_bytes: meta.engram_bytes.unwrap_or(0),
         },
-        &cards,
-    ))
+        &selected,
+    );
+    for (card, index) in report.cards.iter_mut().zip(devices) {
+        card.device = index;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

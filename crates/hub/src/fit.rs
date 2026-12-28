@@ -94,6 +94,8 @@ pub enum Verdict {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardNeed {
+    #[serde(default)]
+    pub device: usize,
     pub need_mib: u64,
     pub avail_mib: u64,
 }
@@ -132,11 +134,18 @@ pub fn kv_bytes(meta: &GgufMeta, ctx: u64, parallel: u64, kv: KvType) -> Option<
     let main = layers - nextn;
     // Hybride : seules les couches d'attention (une sur N) ont un cache KV ;
     // les couches récurrentes gardent un état fixe par séquence (f32).
-    let (attn, recurrent) = match meta.full_attention_interval {
-        Some(n) if n > 1 => (main / n + nextn, main - main / n),
-        _ => (layers, 0),
+    // llama-memory-hybrid-idx : une clé d’index par position et par couche
+    // d’attention, au même format que K. Pas de valeur pour cet index.
+    let (attn, recurrent, index) = if meta.arch == "nemochonk" {
+        let n = meta.attention_layers.filter(|&n| n > 0 && n <= layers)?;
+        (n, layers - n, meta.indexer_key_length?)
+    } else {
+        match meta.full_attention_interval {
+            Some(n) if n > 1 => (main / n + nextn, main - main / n, 0),
+            _ => (layers, 0, 0),
+        }
     };
-    let per_token = attn * heads_kv * (k + v) * num / den;
+    let per_token = attn * (heads_kv * (k + v) + index) * num / den;
     let state = meta.ssm.map_or(0, |s| {
         let conv = s.conv_kernel.saturating_sub(1) * (s.inner_size + 2 * s.group_count * s.state_size);
         let ssm = s.state_size * s.inner_size;
@@ -184,7 +193,13 @@ pub fn estimate(input: &FitInput, cards: &[CardVram]) -> FitReport {
     } else {
         0
     };
-    let mtp = if input.mtp { kv / layers + compute + no_fa } else { 0 };
+    let mtp = if input.mtp {
+        // Une couche de prédiction avec attention, même sur un modèle hybride.
+        let attention = input.meta.attention_layers.unwrap_or(layers).max(1);
+        kv / attention + compute + no_fa
+    } else {
+        0
+    };
     let last = cards.len() - 1;
     let share = |bytes: u64, a: u64| (bytes as u128 * a as u128 / total_avail as u128) as u64;
     let needs: Vec<CardNeed> = avail
@@ -207,6 +222,7 @@ pub fn estimate(input: &FitInput, cards: &[CardVram]) -> FitReport {
                 need += logits + mtp;
             }
             CardNeed {
+                device: i,
                 need_mib: need.div_ceil(MIB),
                 avail_mib: a / MIB,
             }
