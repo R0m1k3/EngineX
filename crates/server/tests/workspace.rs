@@ -68,3 +68,34 @@ async fn projects_topics_and_folders() {
         .await;
     assert_eq!(r.body["error"], "not_empty");
 }
+
+#[tokio::test]
+async fn delete_after_last_session_only_removes_an_empty_sessions_directory() {
+    let e = env().await;
+    let sid = new_session(&e, "auto").await;
+    let dir = e
+        .dir
+        .path()
+        .join("data/workspace/projects/general/topics/inbox/sessions");
+    let tid = e.get(&format!("/api/sessions/{sid}")).await.body["session"]["topic_id"]
+        .as_i64()
+        .unwrap();
+    let path = format!("/api/topics/{tid}");
+    std::fs::write(dir.join("garder"), "important").unwrap();
+    assert_eq!(
+        e.send("DELETE", &format!("/api/sessions/{sid}"), json!({}))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 409);
+    assert_eq!(std::fs::read_to_string(dir.join("garder")).unwrap(), "important");
+    std::fs::remove_file(dir.join("garder")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(e.dir.path(), &dir).unwrap();
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 409);
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 200);
+    assert!(!dir.parent().unwrap().exists());
+}

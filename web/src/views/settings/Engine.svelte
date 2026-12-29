@@ -16,7 +16,7 @@
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
     versions, engine, checkVersion, installVersion, useVersion, rollbackVersion, deleteVersion, setAutoUpdate,
-    message, jobError, JOB_KIND, JOB_STEP, forceEngineJob,
+    driverName, message, jobError, JOB_KIND, JOB_STEP, forceEngineJob,
     type Versions, type EngineInfo,
   } from '../../lib/api';
 
@@ -78,6 +78,13 @@
 {#if v && info}
   <AppUpdate />
   <Section title="Moteurs disponibles" text="Vous choisissez le moteur et ses réglages dans chaque preset.">
+    {#if info.loaded && info.state.state === 'ready'}
+      <p class="line">{driverName(info.loaded.engine)} en service avec <a href={`#presets/${info.loaded.id}`}>{info.loaded.name}</a>.</p>
+    {:else if info.state.state === 'starting'}
+      <p class="line">Chargement du <a href={`#presets/${info.state.preset_id}`}>preset n° {info.state.preset_id}</a> en cours.</p>
+    {:else if info.state.state === 'stopped'}
+      <p class="line">Moteur arrêté. <a href="#presets">Charger un preset</a></p>
+    {/if}
     <p class="line">llama.cpp · {info.build ?? 'Version inconnue'}. Maxwell est réservé aux modèles maxwell-moe.</p>
     <p class="hint">QEngine, Strata et ik_llama.cpp sont en attente de validation GPU. Vous pouvez préparer leurs réglages dans <a href="#presets">Presets</a>.</p>
   </Section>

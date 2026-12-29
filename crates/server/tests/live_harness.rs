@@ -244,3 +244,49 @@ async fn missing_live_sdk_never_falls_back_to_codex() {
     assert!(fake.received("turn/start").is_empty());
     assert!(fake.received("command/exec/write").is_empty());
 }
+
+#[tokio::test]
+async fn session_settings_matrix_and_rejected_updates_are_atomic() {
+    let e = env().await;
+    let tid = inbox(&e).await;
+    let preset = make_active_preset(&e).await;
+    for h in ["codex", "mini-swe-agent", "openhands"] {
+        for mode in ["auto", "prudent"] {
+            let r = e
+                .send(
+                    "POST",
+                    "/api/sessions",
+                    json!({"topic_id":tid,"harness":h,"approval":mode,"preset_id":preset}),
+                )
+                .await;
+            if mode == "prudent" && h != "codex" {
+                assert_eq!(r.status, 400);
+                continue;
+            }
+            assert_eq!(r.status, 200);
+            let path = format!("/api/sessions/{}", r.body["id"].as_str().unwrap());
+            for effort in ["none", "low", "medium", "high"] {
+                assert_eq!(e.send("PATCH", &path, json!({"effort":effort})).await.status, 200);
+                let d = e.get(&path).await.body;
+                assert_eq!(d["session"]["effort"], effort);
+                assert_eq!(d["session"]["preset_id"], preset);
+            }
+            let before = e.get(&path).await.body["session"].clone();
+            for body in [
+                json!({"title":"invalide","effort":"autre"}),
+                json!({"title":"invalide","approval":"auto","preset_id":-1}),
+            ] {
+                assert_eq!(e.send("PATCH", &path, body).await.status, 400);
+                assert_eq!(e.get(&path).await.body["session"], before);
+            }
+            assert_eq!(
+                e.send("PATCH", &path, json!({"preset_id":null,"effort":null}))
+                    .await
+                    .status,
+                200
+            );
+            let d = e.get(&path).await.body;
+            assert!(d["session"]["preset_id"].is_null() && d["session"]["effort"].is_null());
+        }
+    }
+}

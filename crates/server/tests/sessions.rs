@@ -150,6 +150,9 @@ async fn snapshot_mid_turn_has_partial_text() {
     let partial = tr["partial"].as_object().unwrap();
     let text = partial.values().next().unwrap()["text"].as_str().unwrap();
     assert_eq!(text, "Bonjour, je ");
+    let r = e.send("DELETE", &format!("/api/sessions/{sid}"), json!({})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.body["error"], "turn_in_progress");
     // turn_in_progress pendant le tour.
     let r = turn(&e, &sid, "encore").await;
     assert_eq!(r.status, StatusCode::CONFLICT);
@@ -1270,4 +1273,57 @@ async fn retry_after_lost_ack_starts_one_turn() {
     })
     .await;
     assert_eq!(fake.received("turn/start").len(), 1);
+}
+
+#[tokio::test]
+async fn delete_refuses_replaced_parent_and_can_be_retried() {
+    let (e, _fake) = env_sessions(&text_script()).await;
+    let sid = new_session(&e, "auto").await;
+    let url = format!("/api/sessions/{sid}");
+    let name = session_body(&e, &sid).await["session"]["work_dir"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let parent = topic_dir(&e).join("sessions");
+    let moved = e.dir.path().join("moved");
+    std::fs::rename(&parent, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &parent).unwrap();
+    let file = moved.join(name).join("essai.txt");
+    std::fs::write(&file, "conserver").unwrap();
+    assert!(e.send("DELETE", &url, json!({})).await.status.is_client_error());
+    assert_eq!(e.get(&url).await.status, 200);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "conserver");
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::rename(&moved, &parent).unwrap();
+    assert_eq!(e.send("DELETE", &url, json!({})).await.status, 200);
+    assert_eq!(e.get(&url).await.status, 404);
+}
+
+#[tokio::test]
+async fn simultaneous_deletes_have_only_one_winner() {
+    let (e, _fake) = env_sessions(&text_script()).await;
+    let sid = new_session(&e, "auto").await;
+    let url = format!("/api/sessions/{sid}");
+    let (a, b) = tokio::join!(e.send("DELETE", &url, json!({})), e.send("DELETE", &url, json!({})));
+    let mut statuses = [a.status.as_u16(), b.status.as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 404]);
+    assert_eq!(e.get(&url).await.status, 404);
+}
+
+#[tokio::test]
+async fn delete_survives_disconnect_while_waiting_for_folder() {
+    let (e, _fake) = env_sessions(&text_script()).await;
+    let sid = new_session(&e, "auto").await;
+    let url = format!("/api/sessions/{sid}");
+    let row = enginex_server::sessions::row(&e.state, &sid).await.unwrap();
+    let f = enginex_server::snapshots::folder(&e.state, &row).await.unwrap();
+    let guard = enginex_server::snapshots::lock(&e.state, &f).await;
+    {
+        let request = e.send("DELETE", &url, json!({}));
+        assert!(tokio::time::timeout(Duration::from_millis(150), request).await.is_err());
+    }
+    drop(guard);
+    e.until(&url, |r| r["error"] == "not_found").await;
+    assert!(!f.work.exists());
 }

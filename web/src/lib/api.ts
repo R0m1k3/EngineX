@@ -731,6 +731,7 @@ export interface Session {
   updated_at: number;
   running: boolean;
   copy_branch: string | null;
+  work_dir: string | null;
   /** Note jointe au prochain message (après un retour arrière des fichiers). */
   pending_note: string | null;
   pending_revert: boolean;
@@ -932,7 +933,16 @@ export const patchSession = (
   patch: { title?: string; approval?: Approval; archived?: boolean; preset_id?: number | null; effort?: Effort | null },
 ) =>
   request('PATCH', `/api/sessions/${id}`, patch);
-export const deleteSession = (id: string) => request('DELETE', `/api/sessions/${id}`);
+export async function deleteSession(id: string) {
+  try {
+    await request('DELETE', `/api/sessions/${id}`);
+  } catch (e) {
+    // Une seconde fenêtre a pu supprimer la même session.
+    if (!(e instanceof ApiError && e.code === 'not_found')) throw e;
+  }
+  uncertain.delete(id);
+  try { sessionStorage.removeItem('enginex.pending.' + id); } catch { /* Stockage privé désactivé. */ }
+}
 // Seuls une empreinte et un identifiant aléatoire survivent à la perte de réponse.
 const uncertain = new Map<string, {content: string; client_id: string}>();
 export async function postTurn(id: string, text: string, attachments: string[]) {

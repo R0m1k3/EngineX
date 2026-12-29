@@ -50,8 +50,9 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
     let _admit = state.0.admissions.lock().await;
     let p = presets::preset(&state, id).await?;
     p.usable()?;
-    let job = engine_api::begin_job(&state, "trial", &id.to_string())?;
-    state.0.trial.store(true, Ordering::SeqCst);
+    if state.0.trial.swap(true, Ordering::SeqCst) {
+        return Err(ApiError::Busy);
+    }
     let exclusive = Exclusive(state.clone());
     if !state.queue().is_idle()
         || crate::bridge::any_busy(&state)
@@ -68,6 +69,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
         }
         _ => return Err(ApiError::EngineNotReady),
     };
+    let job = engine_api::begin_job(&state, "trial", &id.to_string())?;
     let config = configuration(&state, &p).await?;
     let trial:i64=sqlx::query_scalar("INSERT INTO engine_trials(created_at,configuration,initial_id,epoch,status) VALUES(?,?,?,?,'running') RETURNING id")
         .bind(now()).bind(config.to_string()).bind(initial.as_ref().map(|p|p.id)).bind(epoch as i64).fetch_one(state.db()).await?;
@@ -82,14 +84,21 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
             if epoch != *state.0.stop_epoch.borrow() {
                 return Err("Arrêt demandé".to_owned());
             }
-            engine_api::launch_row(&state, p).await.map_err(|e| e.to_string())?;
+            engine_api::launch_row(&state, p)
+                .await
+                .map_err(engine_api::launch_error)?;
             prepared = true;
-            if !engine_api::wait_loaded(&state).await {
-                return Err("Chargement impossible".to_string());
-            }
+            engine_api::activation_result(&state, id).await?;
             let load_ms = started.elapsed().as_millis() as u64;
             let gpus = engine_api::sample_gpus(&state).await;
-            let probe = state.0.probe.lock().expect("sonde").clone();
+            engine_api::wait_probe(&state).await;
+            let probe = state
+                .0
+                .probe
+                .lock()
+                .expect("sonde")
+                .clone()
+                .filter(|p| p.preset_id == id);
             drop(gate);
             let active = v1::active(&state)
                 .await
@@ -117,9 +126,18 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 outcome = Err("Arrêt du candidat non confirmé".into())
             } else if let Some(old) = initial
                 && epoch == *state.0.stop_epoch.borrow()
-                && (engine_api::launch_row(&state, old).await.is_err() || !engine_api::wait_loaded(&state).await)
             {
-                outcome = Err("Impossible de rétablir le preset précédent".into());
+                let previous_id = old.id;
+                let restored = match engine_api::launch_row(&state, old).await {
+                    Ok(()) => engine_api::activation_result(&state, previous_id).await,
+                    Err(e) => Err(engine_api::launch_error(e)),
+                };
+                if let Err(reason) = restored {
+                    let failure = outcome.err().map(|e| format!("{e} ")).unwrap_or_default();
+                    outcome = Err(format!(
+                        "{failure}Impossible de rétablir le preset n° {previous_id}. {reason}"
+                    ));
+                }
             }
         }
         let status = if outcome.is_ok() { "done" } else { "failed" };

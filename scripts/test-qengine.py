@@ -10,9 +10,10 @@ from unittest.mock import patch, Mock
 SOURCE = (Path(__file__).resolve().parents[1] / 'crates/server/src/qengine.py').read_text()
 
 
-def load(arch='nemochonk'):
+def load(arch='nemochonk', **options):
     profile = {'arch': arch, 'id': 42, 'revision': 3, 'options': {
         'primary': 0, 'secondary': 1, 'ctx': 32768, 'original': True, 'kv4': True}}
+    profile['options'].update(options)
     ns = {'__name__': 'banc'}
     exec(SOURCE.replace('__ENGINEX_PROFILE__', json.dumps(profile)), ns)
     return ns
@@ -28,6 +29,23 @@ class Banc(unittest.TestCase):
             self.assertEqual(args[args.index('--network') + 1], 'none')
             self.assertNotIn('-p', args)
             self.assertEqual(args[-4:], ['--max-ctx', '32768', '--think', '0'])
+
+    def test_gpu_context_and_precision_matrix(self):
+        for arch in ('nemochonk', 'qwen4exp'):
+            for primary, secondary in ((0, None), (1, None), (0, 1), (1, 0)):
+                devices = str(primary) if secondary is None else f'{primary},{secondary}'
+                for ctx in (32768, 65536, 131072):
+                    for mode in (False, True):
+                        with self.subTest(arch=arch, devices=devices, ctx=ctx, mode=mode):
+                            ns = load(arch, primary=primary, secondary=secondary, ctx=ctx,
+                                      original=mode, kv4=mode)
+                            args = ns['launch_args']('/modele', 'abc', 'image', 64000)
+                            self.assertIn('QE_GPUS=' + devices, args)
+                            self.assertEqual(args[args.index('--max-ctx') + 1], str(ctx))
+                            if arch == 'nemochonk':
+                                self.assertIn('M5_GDP=bf16' if mode else 'M5_GDP=int8', args)
+                            else:
+                                self.assertIn('QE_KV_BITS=4' if mode else 'QE_KV_BITS=8', args)
 
     def test_wrong_owner_never_stopped(self):
         ns = load()

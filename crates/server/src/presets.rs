@@ -74,7 +74,7 @@ async fn load(s: &AppState, id: i64, name: &str, epoch: u64) -> Result<String, S
     if epoch != *s.0.stop_epoch.borrow() {
         return Err("Arrêt demandé".into());
     }
-    engine_api::launch(s, id).await.map_err(|e| e.to_string())?;
+    engine_api::launch(s, id).await.map_err(engine_api::launch_error)?;
     let command = s.0.command.lock().await;
     if epoch != *s.0.stop_epoch.borrow() {
         return Err("Arrêt demandé".into());
@@ -83,14 +83,8 @@ async fn load(s: &AppState, id: i64, name: &str, epoch: u64) -> Result<String, S
         .await
         .map_err(|e| e.to_string())?;
     drop(command);
-    if engine_api::wait_loaded(s).await {
-        Ok(format!("preset « {name} » chargé"))
-    } else {
-        Err(match s.supervisor().state() {
-            enginex_engine::supervisor::EngineState::Failed { cause, .. } => cause,
-            _ => "chargement échoué".into(),
-        })
-    }
+    engine_api::activation_result(s, id).await?;
+    Ok(format!("preset « {name} » chargé"))
 }
 
 /// Chargement demandé par la file d'attente (session sur un autre preset) :
@@ -414,9 +408,12 @@ pub async fn update(
         next.driver_options = serde_json::to_string(&opts)?;
     }
     let external = next.engine == "qengine";
-    if external {
-        if !crate::qengine::supported(&next.arch) {
-            return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
+    if external && !crate::qengine::supported(&next.arch) {
+        return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
+    }
+    if let Err(reason) = next.usable() {
+        if matches!(next.engine.as_str(), "llama.cpp" | "maxwell") {
+            return Err(reason);
         }
         let loading = state
             .0
@@ -431,7 +428,7 @@ pub async fn update(
             || running(&state).is_some_and(|p| p.id == id)
         {
             return Err(ApiError::Invalid(
-                "Dupliquez le preset en service ou par défaut pour préparer le banc QEngine.".into(),
+                "Dupliquez le preset en service ou par défaut pour préparer un moteur en attente de validation.".into(),
             ));
         }
     }

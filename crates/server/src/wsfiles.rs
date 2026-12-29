@@ -638,6 +638,30 @@ pub async fn delete(State(state): State<AppState>, ApiJson(b): ApiJson<PathsBody
     Ok(Json(json!({"deleted": n})))
 }
 
+/// Le dossier « sessions » d'un topic ne doit jamais être suivi si un
+/// lien l'a remplacé. Seule l'absence du dossier est un succès sans action.
+pub(crate) async fn remove_session_folder(topic: PathBuf, name: String) -> Result<(), ApiError> {
+    if name.is_empty() || name.contains('/') || matches!(name.as_str(), "." | "..") {
+        return Err(ApiError::BadRequest);
+    }
+    blocking(move || {
+        let result = (|| {
+            let root = open_root(&topic)?;
+            let dir = open_beneath(&root, "sessions", libc::O_DIRECTORY | libc::O_PATH)?;
+            remove_at(&dir, &cstr(&name)?, 0)
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => {
+                tracing::warn!("nettoyage du dossier de session {name} : {e}");
+                Err(ApiError::Invalid("Impossible de supprimer le dossier de la session. Vérifiez le dossier sessions du topic et ses permissions.".into()))
+            }
+        }
+    })
+    .await
+}
+
 /// Supprime `paths` (déjà nettoyés) sous `dir`, dossiers compris, sans suivre
 /// de lien ; rend le nombre d'entrées supprimées (les absentes sont ignorées).
 pub(crate) async fn delete_beneath(dir: std::path::PathBuf, paths: Vec<String>) -> Result<usize, ApiError> {

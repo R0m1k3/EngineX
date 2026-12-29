@@ -537,13 +537,16 @@ pub(crate) fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) 
     T::deserialize(d).map(Some)
 }
 
-/// Preset existant (ou `None`), sinon `bad_request`.
+/// Un profil de banc ne peut pas servir de moteur à une session.
 pub(crate) async fn check_preset(state: &AppState, p: Option<i64>) -> Result<(), ApiError> {
     if let Some(id) = p {
-        presets::preset(state, id).await.map_err(|e| match e {
-            ApiError::NotFound => ApiError::BadRequest,
-            e => e,
-        })?;
+        presets::preset(state, id)
+            .await
+            .map_err(|e| match e {
+                ApiError::NotFound => ApiError::BadRequest,
+                e => e,
+            })?
+            .usable()?;
     }
     Ok(())
 }
@@ -557,99 +560,98 @@ pub async fn patch(
     if let Some(a) = &b.approval {
         check_approval(&session.harness, a)?;
     }
-    if let Some(t) = &b.title {
-        let t = t.trim();
-        if t.is_empty() || t.chars().count() > 200 {
-            return Err(ApiError::BadRequest);
-        }
-        sqlx::query("UPDATE chat_sessions SET title = ? WHERE id = ?")
-            .bind(t)
-            .bind(&id)
-            .execute(state.db())
-            .await?;
-    }
-    if let Some(a) = &b.approval {
-        sqlx::query("UPDATE chat_sessions SET approval = ? WHERE id = ?")
-            .bind(a)
-            .bind(&id)
-            .execute(state.db())
-            .await?;
+    let title = b.title.as_deref().map(str::trim);
+    if title.is_some_and(|t| t.is_empty() || t.chars().count() > 200)
+        || b.effort
+            .as_ref()
+            .and_then(|v| v.as_deref())
+            .is_some_and(|e| !EFFORTS.contains(&e))
+    {
+        return Err(ApiError::BadRequest);
     }
     if let Some(p) = b.preset_id {
         check_preset(&state, p).await?;
-        sqlx::query("UPDATE chat_sessions SET preset_id = ? WHERE id = ?")
-            .bind(p)
-            .bind(&id)
-            .execute(state.db())
-            .await?;
     }
-    if let Some(e) = &b.effort {
-        if e.as_deref().is_some_and(|e| !EFFORTS.contains(&e)) {
-            return Err(ApiError::BadRequest);
-        }
-        sqlx::query("UPDATE chat_sessions SET effort = ? WHERE id = ?")
-            .bind(e)
-            .bind(&id)
-            .execute(state.db())
-            .await?;
+    // Une seule écriture après validation. Pour le preset et l’effort, null
+    // rétablit la valeur par défaut et un champ omis conserve le réglage.
+    let changed = sqlx::query(
+        "UPDATE chat_sessions SET title=coalesce(?,title), approval=coalesce(?,approval),
+         preset_id=CASE WHEN ? THEN ? ELSE preset_id END,
+         effort=CASE WHEN ? THEN ? ELSE effort END, archived=coalesce(?,archived) WHERE id=?",
+    )
+    .bind(title)
+    .bind(b.approval)
+    .bind(b.preset_id.is_some())
+    .bind(b.preset_id.flatten())
+    .bind(b.effort.is_some())
+    .bind(b.effort.flatten())
+    .bind(b.archived)
+    .bind(&id)
+    .execute(state.db())
+    .await?;
+    if changed.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
     }
-    if let Some(a) = b.archived {
-        sqlx::query("UPDATE chat_sessions SET archived = ? WHERE id = ?")
-            .bind(a as i64)
-            .bind(&id)
-            .execute(state.db())
-            .await?;
-        if a {
-            bridge::hub(&state, &id).stop_conn(&state, "session archivée").await;
-        }
+    if b.archived == Some(true) {
+        bridge::hub(&state, &id).stop_conn(&state, "session archivée").await;
     }
     Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> Result<Json<Value>, ApiError> {
-    remove(&state, &id).await?;
+    // La suppression peut durer plus longtemps que la connexion HTTP.
+    tokio::spawn(async move { remove(&state, &id).await })
+        .await
+        .map_err(anyhow::Error::from)??;
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Supprime une session : aperçu, onglet, sandbox, instantanés, lignes et
-/// dossier.
-pub(crate) async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
-    let (state, id) = (state.clone(), id.to_string());
-    let r = row(&state, &id).await?;
-    state.0.previews.forget_session(&id);
-    state.0.browser.close(&id).await;
-    state.0.gates.close_session(&id);
-    // Copie : verrou tenu jusqu'à la fin (aucun conteneur d'aide sur un
-    // dossier en cours de suppression).
-    let mut _guard = None;
-    if let Ok(f) = snapshots::folder(&state, &r).await {
-        if r.copy_branch.is_some() || r.work_dir.is_some() {
-            _guard = Some(snapshots::lock(&state, &f).await);
-            let _ = tokio::fs::remove_dir_all(&f.snap).await;
-            // Dossier propre : supprimé avec son contenu (la copie, elle, est
-            // sous le dossier de la session, supprimé plus bas).
-            if r.work_dir.is_some()
-                && f.work.exists()
-                && let Err(e) = tokio::fs::remove_dir_all(&f.work).await
-            {
-                tracing::warn!("suppression de {} : {e}", f.work.display());
-            }
-        } else if let Err(e) = snapshots::drop_refs(&state, &f).await {
-            tracing::warn!("refs de la session {id} : {e:#}");
-        }
+async fn remove_dir_if_present(path: &std::path::Path) -> Result<(), ApiError> {
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
-    bridge::hub(&state, &id).stop_conn(&state, "session supprimée").await;
-    bridge::forget(&state, &id);
+}
+
+/// Sérialiser avec les messages et ne retirer la ligne qu'après nettoyage.
+/// Une erreur de disque laisse ainsi la session visible pour réessayer.
+pub(crate) async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
+    row(state, id).await?;
+    let hub = bridge::hub(state, id);
+    // Le navigateur reçoit turn_stored avant la fin de l'instantané.
+    // Ne pas empêcher une vérification ou une correction de démarrer.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while hub.busy_or_settling() && !hub.busy() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _admission = hub.admission.lock().await;
+    let r = row(state, id).await?;
+    if hub.busy_or_settling() {
+        return Err(ApiError::TurnInProgress);
+    }
+    let f = snapshots::folder(state, &r).await?;
+    state.0.previews.forget_session(id);
+    state.0.browser.close(id).await;
+    // La sandbox et les terminaux doivent cesser d'écrire avant le nettoyage.
+    hub.stop_conn(state, "session supprimée").await;
+    let mut _guard = None;
+    if r.copy_branch.is_some() || r.work_dir.is_some() {
+        _guard = Some(snapshots::lock(state, &f).await);
+        if let Some(name) = r.work_dir {
+            let topic = workspace::topic(state, r.topic_id).await?;
+            crate::wsfiles::remove_session_folder(topic.dir, name).await?;
+        }
+        remove_dir_if_present(&f.snap).await?;
+    } else if let Err(e) = snapshots::drop_refs(state, &f).await {
+        tracing::warn!("refs de la session {id} : {e:#}");
+    }
+    remove_dir_if_present(&sandboxes::session_dir(state, id)).await?;
     sqlx::query("DELETE FROM chat_sessions WHERE id = ?")
-        .bind(&id)
+        .bind(id)
         .execute(state.db())
         .await?;
-    let dir = sandboxes::session_dir(&state, &id);
-    if dir.exists()
-        && let Err(e) = tokio::fs::remove_dir_all(&dir).await
-    {
-        tracing::warn!("suppression de {} : {e}", dir.display());
-    }
+    bridge::forget(state, id);
     Ok(())
 }
 
@@ -708,6 +710,10 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
         return Err(ApiError::BadRequest);
     }
     let id = id.to_string();
+    row(&state, &id).await?;
+    let hub = bridge::hub(&state, &id);
+    let _admission = hub.admission.lock().await;
+    // Une suppression a pu se terminer pendant l'attente.
     let r = row(&state, &id).await?;
     if r.harness != "codex" {
         check_approval(&r.harness, &r.approval)?;
@@ -724,8 +730,6 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     if (text.is_empty() && b.attachments.is_empty()) || text.len() > 256 * 1024 || b.attachments.len() > 10 {
         return Err(ApiError::BadRequest);
     }
-    let hub = bridge::hub(&state, &id);
-    let _admission = hub.admission.lock().await;
     let fingerprint = Sha256::digest(serde_json::to_vec(&(&text, &b.attachments))?).to_vec();
     if let Some((item, prior)) = sqlx::query_as::<_, (String, Vec<u8>)>(
         "SELECT item_id,fingerprint FROM turn_requests WHERE session_id=? AND client_id=?",

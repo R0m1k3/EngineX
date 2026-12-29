@@ -12,11 +12,18 @@
     preset: Preset; arch?: string; dirty: boolean; driver: Driver; options: DriverOptions;
   } = $props();
   const qe = $derived(options.qengine);
-  let explain = $state(false);
+  let explain = $state('');
   const protectedPreset = $derived(preset.active || preset.default || !!preset.loaded_engine);
   function choose(name: Driver) {
-    explain = name === 'qengine' && (!preset.qengine_supported || !!protectedPreset);
-    if (!explain) driver = name;
+    const reason = preset.drivers.find(d => d.name === name)?.reason;
+    explain = '';
+    if (reason && (name === 'llama.cpp' || name === 'maxwell' || (name === 'qengine' && !preset.qengine_supported))) {
+      explain = reason;
+    } else if (reason && protectedPreset) {
+      explain = `Dupliquez ce preset pour préparer les réglages de ${driverName(name)}. Ce moteur ne peut pas encore charger le modèle en session.`;
+    } else {
+      driver = name;
+    }
   }
   const reason = $derived(preset.drivers.find(d => d.name === driver)?.reason);
   const strata = $derived(options.strata);
@@ -30,13 +37,13 @@
   {#each preset.drivers.filter(d => d.name !== 'maxwell' || !d.reason || driver === 'maxwell') as d (d.name)}
     <button type="button" aria-pressed={driver === d.name} onclick={() => choose(d.name)}>
       <Icon icon={d.name === 'qengine' ? CircuitBoard : d.name === 'strata' ? Layers : d.name === 'ik_llama.cpp' ? Boxes : Cpu} size={20} />
-      <span>{driverName(d.name)}<small>{d.name === 'qengine' ? (preset.qengine_supported ? 'Banc GPU' : 'Incompatible') : d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
+      <span>{driverName(d.name)}<small>{preset.loaded_engine === d.name ? 'En service' : d.name === 'qengine' ? (preset.qengine_supported ? 'Banc GPU' : 'Incompatible') : d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
       {#if driver === d.name}<CircleCheck size={16} />{/if}
     </button>
   {/each}
 </div>
 {#if explain}
-  <Note tone="warn">{preset.qengine_supported ? 'Dupliquez ce preset pour tester QEngine sans modifier le moteur en service ou le preset par défaut.' : preset.drivers.find(d => d.name === 'qengine')?.reason}</Note>
+  <Note tone="warn">{explain}</Note>
 {:else if reason}
   <Note tone="warn">{reason}{driver === 'qengine' ? '' : ' Vous pouvez enregistrer ses réglages.'}</Note>
 {:else}

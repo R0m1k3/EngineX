@@ -233,7 +233,7 @@ pub async fn create_topic(
 fn dir_empty(dir: &std::path::Path) -> bool {
     match std::fs::read_dir(dir) {
         Ok(mut d) => d.next().is_none(),
-        Err(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -247,7 +247,17 @@ async fn topic_empty(state: &AppState, t: &TopicInfo) -> Result<bool, ApiError> 
     .bind(t.id)
     .fetch_one(state.db())
         .await?;
-    Ok(n == 0 && dir_empty(&t.dir))
+    if n != 0 {
+        return Ok(false);
+    }
+    // Le dossier géré reste après suppression de la dernière session.
+    // rmdir refuse un lien, un fichier ou un dossier qui contient encore des données.
+    match std::fs::remove_dir(t.dir.join("sessions")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Ok(false),
+    }
+    Ok(dir_empty(&t.dir))
 }
 
 pub async fn delete_topic(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {

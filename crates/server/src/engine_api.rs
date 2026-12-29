@@ -311,6 +311,25 @@ pub(crate) async fn wait_loaded(state: &AppState) -> bool {
     matches!(r, Ok(Ok(s)) if matches!(*s, EngineState::Ready { .. }))
 }
 
+pub(crate) fn launch_error(error: ApiError) -> String {
+    match error {
+        ApiError::Invalid(reason) | ApiError::EngineStopped(reason) => reason,
+        other => other.to_string(),
+    }
+}
+
+/// Même verdict pour la reprise au démarrage et le chargement à la demande.
+pub(crate) async fn activation_result(state: &AppState, id: i64) -> Result<(), String> {
+    let ready = wait_loaded(state).await;
+    match state.supervisor().state() {
+        EngineState::Ready { preset_id, .. } if ready && preset_id == id => Ok(()),
+        EngineState::Failed { preset_id, cause, .. } if preset_id == id => Err(cause),
+        _ if state.0.stop_pending.load(Ordering::SeqCst) => Err("Arrêt demandé".into()),
+        EngineState::Starting { .. } => Err("Délai de chargement dépassé.".into()),
+        _ => Err("Chargement interrompu.".into()),
+    }
+}
+
 /// Suit l'état du moteur : sondes à `ready`, VRAM des autres à l'arrêt.
 fn watch_engine(state: &AppState) {
     let s = state.clone();
@@ -455,17 +474,21 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
         let reservation = begin_job(state, "activate", &id.to_string())?;
         // Chargement en fond, porte prise : le serveur démarre tout de suite et
         // les requêtes /v1 attendent la fin du chargement.
-        let gate = state.serve_gate().clone().write_owned().await;
+        let gate = take_gate(state).await;
         let s = state.clone();
         tokio::spawn(async move {
             let _job = reservation;
             let _gate = gate;
-            match launch(&s, id).await {
-                Ok(()) => {
-                    wait_loaded(&s).await;
-                }
-                Err(e) => tracing::warn!("relance du preset {id} : {e}"),
+            let result = match launch(&s, id).await {
+                Ok(()) => activation_result(&s, id)
+                    .await
+                    .map(|()| format!("Preset n° {id} chargé")),
+                Err(e) => Err(launch_error(e)),
+            };
+            if let Err(e) = &result {
+                tracing::warn!("relance du preset {id} : {e}");
             }
+            end_job(&s, result);
         });
     }
     Ok(())
@@ -816,7 +839,7 @@ fn tools_ok(state: &AppState) -> Option<bool> {
 }
 
 /// Attend que `watch_engine` ait rempli la sonde du nouveau chargement.
-async fn wait_probe(state: &AppState) -> Option<bool> {
+pub(crate) async fn wait_probe(state: &AppState) -> Option<bool> {
     let deadline = tokio::time::Instant::now() + state.config().timings.probe_wait;
     while tokio::time::Instant::now() < deadline {
         if let Some(p) = state.0.probe.lock().expect("sonde").as_ref() {

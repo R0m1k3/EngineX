@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     projects as loadProjects, sessions as loadSessions, createProject, createTopic, deleteProject, deleteTopic,
-    createSession, patchSession, deleteSession, message, type Project, type Session,
+    ApiError, createSession, patchSession, deleteSession, message, type Project, type Session,
   } from '../../lib/api';
   import Plus from '@lucide/svelte/icons/plus';
   import Search from '@lucide/svelte/icons/search';
@@ -42,18 +42,24 @@
   let error = $state('');
   let loaded = $state(false);
 
+  let generation = 0;
+  let deleting = $state<Record<string, boolean>>({});
   async function load() {
+    const current = ++generation;
     try {
-      projects = await loadProjects();
-      const topics = projects.flatMap((p) => p.topics);
+      const next = await loadProjects();
+      const topics = next.flatMap((p) => p.topics);
       const lists = await Promise.all(topics.map((t) => loadSessions({ topic: t.id, archived })));
+      const matches = search.trim() ? await loadSessions({ q: search.trim(), archived }) : null;
+      if (current !== generation) return;
+      projects = next;
       byTopic = Object.fromEntries(topics.map((t, i) => [t.id, lists[i]]));
-      found = search.trim() ? await loadSessions({ q: search.trim(), archived }) : null;
+      found = matches;
       error = '';
     } catch (e) {
-      error = message(e);
+      if (current === generation) error = message(e);
     } finally {
-      loaded = true;
+      if (current === generation) loaded = true;
     }
   }
 
@@ -124,11 +130,28 @@
     if (title) act(() => patchSession(s.id, { title }));
   }
   async function remove(s: Session) {
+    if (deleting[s.id]) return;
     const msg = s.copy_branch
-      ? 'La copie et sa branche seront supprimées ; ce qui n’a pas été ramené dans le topic est perdu.'
-      : 'Son historique est supprimé. Les fichiers du topic sont gardés.';
-    if (await confirmDialog(msg, { title: `Supprimer « ${s.title} » ?`, confirm: 'Supprimer', danger: true }))
-      act(() => deleteSession(s.id));
+      ? 'L’historique, la copie et sa branche seront supprimés. Les modifications non intégrées au topic seront perdues.'
+      : s.work_dir
+        ? `L’historique et tous les fichiers du dossier sessions/${s.work_dir} seront supprimés. Pour les conserver, archivez la session.`
+        : 'L’historique sera supprimé. Les fichiers partagés du topic seront conservés.';
+    if (!(await confirmDialog(msg, { title: `Supprimer « ${s.title} » ?`, confirm: 'Supprimer', danger: true }))) return;
+    deleting[s.id] = true;
+    try {
+      await deleteSession(s.id);
+      if (location.hash === `#sessions/${s.id}`) location.replace('#sessions');
+      byTopic[s.topic_id] = (byTopic[s.topic_id] ?? []).filter(row => row.id !== s.id);
+      if (found) found = found.filter(row => row.id !== s.id);
+      toast('Session supprimée.', 'ok');
+      await load();
+    } catch (e) {
+      toast(e instanceof ApiError && e.code === 'turn_in_progress'
+        ? 'Attendez la fin du tour ou interrompez-le avant de supprimer la session.'
+        : message(e), 'error');
+    } finally {
+      delete deleting[s.id];
+    }
   }
   async function removeTopic(name: string, id: number) {
     if (
@@ -169,9 +192,10 @@
             icon: menuFor.archived ? ArchiveRestore : Archive,
             onclick: () => {
               const s = menuFor!;
-              act(() => patchSession(s.id, { archived: !s.archived })).then(() =>
-                toast(s.archived ? 'Session désarchivée.' : 'Session archivée.', 'ok'),
-              );
+              act(async () => {
+                await patchSession(s.id, { archived: !s.archived });
+                toast(s.archived ? 'Session désarchivée.' : 'Session archivée.', 'ok');
+              });
             },
           },
           { label: 'Supprimer', icon: Trash, danger: true, onclick: () => remove(menuFor!) },
@@ -185,12 +209,13 @@
     <a href="#sessions/{s.id}" aria-current={s.id === selected ? 'page' : undefined}>
       <span class="t">
         <span class="ell">{s.title}</span>
+        {#if deleting[s.id]}<span class="where" role="status">Suppression en cours…</span>{/if}
         {#if sub}<span class="where ell">{where(s.topic_id)}</span>{/if}
       </span>
       {#if s.copy_branch}<span class="copy" use:tooltip={`Copie séparée : ${s.copy_branch}`}><Icon icon={GitBranch} size={14} />copie</span>{/if}
       {#if s.running}<StatusDot kind="ok" label="Tour en cours" />{/if}
     </a>
-    <IconButton icon={Ellipsis} label="Actions de la session" size={screen.phone ? 'lg' : 'sm'} class="more" onclick={(e) => menu(e, s)} />
+    <IconButton icon={Ellipsis} disabled={deleting[s.id]} label="Actions de la session" size={screen.phone ? 'lg' : 'sm'} class="more" onclick={(e) => menu(e, s)} />
   </li>
 {/snippet}
 

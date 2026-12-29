@@ -36,6 +36,18 @@ async fn qengine_bench_preserves_live_engine_and_rejects_bad_profiles() {
     }
     let r = e.send("PUT", &path, edit.clone()).await;
     assert_eq!(r.status, 200, "{}", r.text);
+    let topic = common::inbox(&e).await;
+    let sid = common::new_session(&e, "auto").await;
+    for h in ["codex", "mini-swe-agent", "openhands"] {
+        let create = json!({"topic_id":topic,"harness":h,"preset_id":b});
+        assert_eq!(e.send("POST", "/api/sessions", create).await.status, 400);
+    }
+    assert_eq!(
+        e.send("PATCH", &format!("/api/sessions/{sid}"), json!({"preset_id":b}))
+            .await
+            .status,
+        400
+    );
     for action in ["load", "default", "activate", "try"] {
         assert_eq!(e.send("POST", &format!("{path}/{action}"), json!({})).await.status, 400);
     }

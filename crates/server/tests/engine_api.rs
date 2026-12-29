@@ -272,6 +272,8 @@ async fn drivers_revision_and_trial() {
     assert_eq!(e.send("POST", &format!("{path}/try"), json!({})).await.status, 200);
     let trials = e.until("/api/engine/trials", |v| v[0]["status"] != "running").await;
     assert_eq!(trials[0]["status"], "done", "{trials}");
+    assert_eq!(trials[0]["result"]["n_ctx"], settings["ctx"]);
+    assert_eq!(trials[0]["result"]["tools_ok"], true);
     assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], a);
     assert_eq!(enginex_server::presets::default_id(&e.state).await.unwrap(), Some(b));
 }
@@ -299,4 +301,85 @@ async fn explicit_stop_during_trial_prevents_restoration() {
     assert_eq!(e.get("/api/engine").await.body["state"]["state"], "stopped");
     assert_eq!(e.get("/api/engine/trials").await.body[0]["status"], "failed");
     assert_eq!(enginex_server::presets::active_id(&e.state).await.unwrap(), None);
+}
+
+/// Démarrage avec un preset déjà enregistré, sans passer par la route /activate.
+async fn boot_preset(fake_env: &str, missing: bool) -> (common::Env, i64) {
+    let mut e = common::env_with(fake_env).await;
+    let r = e
+        .send("POST", "/api/downloads", json!({"repo": REPO, "quant": "Q8_0"}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    e.until("/api/downloads", |v| v[0]["state"] == "done").await;
+    let id = e.until("/api/presets", |v| v[0]["id"].is_i64()).await[0]["id"]
+        .as_i64()
+        .unwrap();
+    enginex_server::system::set_setting(&e.state, "preset.active", Some(&id.to_string()))
+        .await
+        .unwrap();
+    if missing {
+        std::fs::remove_file(e.state.config().models_dir.join(REPO).join("Qwen3-0.6B-Q8_0.gguf")).unwrap();
+    }
+    e.state = enginex_server::AppState::new(e.state.config().clone(), e.state.db().clone());
+    e.router = enginex_server::app(e.state.clone()).layer(axum::extract::connect_info::MockConnectInfo(
+        std::net::SocketAddr::from(([10, 0, 0, 1], 1234)),
+    ));
+    enginex_server::engine_api::boot(&e.state).await.unwrap();
+    (e, id)
+}
+
+#[tokio::test]
+async fn boot_reports_loaded_preset_as_done() {
+    let (e, id) = boot_preset("FAKE_LOAD_MS=500", false).await;
+    let v = e.until("/api/engine/versions", |v| v["job"]["finished"] == true).await;
+    let engine = e.get("/api/engine").await.body;
+    assert_eq!(engine_state(&engine), "ready");
+    assert_eq!(engine["preset_id"], id);
+    assert_eq!(v["job"]["tag"], id.to_string());
+    assert_eq!(v["job"]["step"], "done", "{v}");
+    assert!(v["job"]["error"].is_null());
+    e.state.supervisor().stop(false).await;
+}
+
+#[tokio::test]
+async fn boot_keeps_actual_load_failure() {
+    let (e, _) = boot_preset("FAKE_OOM=1", false).await;
+    let v = e.until("/api/engine/versions", |v| v["job"]["finished"] == true).await;
+    assert_eq!(v["job"]["step"], "failed");
+    assert_eq!(v["job"]["error"], "VRAM insuffisante");
+}
+
+#[tokio::test]
+async fn boot_reports_missing_model_before_launch() {
+    let (e, _) = boot_preset("", true).await;
+    let v = e.until("/api/engine/versions", |v| v["job"]["finished"] == true).await;
+    assert_eq!(v["job"]["step"], "failed");
+    assert!(v["job"]["error"].as_str().unwrap().contains("absent"), "{v}");
+}
+
+#[tokio::test]
+async fn unusable_drivers_cannot_replace_the_loaded_or_default_preset() {
+    let e = env().await;
+    let a = common::make_active_preset(&e).await;
+    let b = e
+        .send("POST", "/api/presets", json!({"from":a,"name":"défaut"}))
+        .await
+        .body["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        e.send("POST", &format!("/api/presets/{b}/default"), json!({}))
+            .await
+            .status,
+        200
+    );
+    let list = e.get("/api/presets").await.body;
+    for p in list.as_array().unwrap() {
+        let path = format!("/api/presets/{}", p["id"]);
+        for engine in ["strata", "ik_llama.cpp", "maxwell", "qengine"] {
+            let edit = json!({"name":p["name"],"settings":p["settings"],"engine":engine,"revision":p["revision"]});
+            assert_eq!(e.send("PUT", &path, edit).await.status, 400, "{engine} {path}");
+        }
+    }
+    assert_eq!(e.get("/api/presets").await.body, list);
 }
