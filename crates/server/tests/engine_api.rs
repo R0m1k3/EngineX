@@ -275,3 +275,28 @@ async fn drivers_revision_and_trial() {
     assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], a);
     assert_eq!(enginex_server::presets::default_id(&e.state).await.unwrap(), Some(b));
 }
+
+#[tokio::test]
+async fn explicit_stop_during_trial_prevents_restoration() {
+    let e = env().await;
+    let a = common::make_active_preset(&e).await;
+    let m = e.get("/api/presets").await.body[0]["model_id"].clone();
+    let added = e
+        .send("POST", "/api/presets", json!({"model_id":m,"name":"nouveau"}))
+        .await;
+    assert_eq!(added.status, 200, "{}", added.text);
+    let b = added.body["id"].as_i64().unwrap();
+    assert_ne!(a, b);
+    let gate = e.state.serve_gate().read().await;
+    let start = e.send("POST", &format!("/api/presets/{b}/try"), json!({})).await;
+    assert_eq!(start.status, 200, "{}", start.text);
+    assert_eq!(e.send("POST", "/api/engine/stop", json!({})).await.status, 200);
+    drop(gate);
+    e.until("/api/engine/versions", |v| {
+        v["job"]["kind"] == "stop" && v["job"]["finished"] == true
+    })
+    .await;
+    assert_eq!(e.get("/api/engine").await.body["state"]["state"], "stopped");
+    assert_eq!(e.get("/api/engine/trials").await.body[0]["status"], "failed");
+    assert_eq!(enginex_server::presets::active_id(&e.state).await.unwrap(), None);
+}

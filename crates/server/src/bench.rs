@@ -98,6 +98,7 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
             "navigateur de l'audit indisponible, rien n'est lancé : {e}"
         )));
     }
+    let _admit = state.0.admissions.lock().await;
     if state.0.trial.load(std::sync::atomic::Ordering::SeqCst)
         || state.0.reload.load(std::sync::atomic::Ordering::SeqCst)
     {
@@ -398,7 +399,14 @@ pub async fn delete_run(State(state): State<AppState>, UrlPath(id): UrlPath<i64>
         if let Some(sid) = sid
             && let Err(e) = sessions::delete(State(state.clone()), UrlPath(sid.clone())).await
         {
-            tracing::warn!("tester : suppression de la session {sid} : {e:?}");
+            // Le lien avec le cas impose encore les restrictions du Tester.
+            if sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM chat_sessions WHERE id=?)")
+                .bind(&sid)
+                .fetch_one(state.db())
+                .await?
+            {
+                return Err(e);
+            }
         }
     }
     sqlx::query("DELETE FROM bench_runs WHERE id = ?")

@@ -714,6 +714,11 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
             Err(ApiError::ChangedSince)
         };
     }
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst)
+        || state.0.stop_pending.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(ApiError::Busy);
+    }
     // Un tour de mémoire de fin de session cède la place au message de Michael.
     if hub.running() && !hub.preempt_memory_turn().await {
         return Err(ApiError::TurnInProgress);
@@ -731,7 +736,8 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     // Moteur arrêté par Michael : rien ne se charge tout seul.
     presets::active_id(&state).await?.ok_or(ApiError::NoActivePreset)?;
     let want = preset_for(&state, &r).await.ok_or(ApiError::NoActivePreset)?;
-    presets::preset(&state, want).await?.usable()?;
+    let chosen = presets::preset(&state, want).await?;
+    chosen.usable()?;
     let wanted = v1::preset_info(&state, want)
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.message)))?
@@ -765,6 +771,16 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
         "images": images,
     });
     let item = user["id"].as_str().expect("identifiant").to_owned();
+    let _admit = state.0.admissions.lock().await;
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst)
+        || state.0.stop_pending.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(ApiError::Busy);
+    }
+    if presets::preset(&state, want).await?.revision != chosen.revision {
+        return Err(ApiError::ChangedSince);
+    }
+    presets::active_id(&state).await?.ok_or(ApiError::NoActivePreset)?;
     let mut tx = state.db().begin().await?;
     sqlx::query("INSERT INTO turn_requests(session_id,client_id,item_id,fingerprint,preset_id,origin,created_at) VALUES(?,?,?,?,?,?,?)")
         .bind(&id).bind(client).bind(&item).bind(fingerprint).bind(want).bind(origin).bind(now()).execute(&mut *tx).await?;

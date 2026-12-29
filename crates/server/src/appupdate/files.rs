@@ -190,7 +190,7 @@ pub fn rollback(state: &AppState) -> Result<(), String> {
         }
         // Avant la relance : un marqueur « démarré » ferait défaire la version rendue.
         let _ = fs::remove_file(dir.join("trial"));
-        launcher::roll_back(&dir);
+        launcher::roll_back(&dir).map_err(|e| format!("Retour arrière interrompu. {e}"))?;
     }
     feed::emit(
         state,
@@ -205,5 +205,29 @@ pub(super) fn discard_next(state: &AppState) {
     let dir = app_dir(state);
     for f in ["next", "next.build"] {
         let _ = fs::remove_file(dir.join(f));
+    }
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::*;
+    #[test]
+    fn published_and_restored_binary_always_matches_build() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        for n in 1..=4 {
+            fs::write(dir.join("next"), n.to_string()).unwrap();
+            write_atomic(dir, "next.build", n).unwrap();
+            swap_in(dir).unwrap();
+            assert_eq!(launcher::read_build(&dir.join("current")), Some(n));
+            assert_eq!(launcher::read_build(&dir.join("current.build")), Some(n));
+        }
+        launcher::arm_trial(dir, 4).unwrap();
+        fs::write(dir.join("trial"), "4 started\n").unwrap();
+        launcher::roll_back(dir).unwrap();
+        // Une coupure après le renommage ne doit pas annuler deux versions.
+        assert_eq!(launcher::choose(dir, 1), launcher::Choice::RolledBack { build: 4 });
+        assert_eq!(launcher::read_build(&dir.join("current")), Some(3));
+        assert_eq!(launcher::read_build(&dir.join("current.build")), Some(3));
     }
 }

@@ -508,7 +508,7 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     Ok(Json(json!({
         "state": st,
         "preset_id":st.preset_id(),
-        "loaded":presets::running(&state).map(|p|json!({"id":p.id,"name":p.name,"revision":p.revision,"engine":p.engine})),
+        "loaded":presets::running(&state).filter(|_| matches!(st,EngineState::Ready{..})).map(|p|json!({"id":p.id,"name":p.name,"revision":p.revision,"engine":p.engine})),
         "trial":state.0.trial.load(Ordering::SeqCst),
         "reload_needed":state.0.reload.load(Ordering::SeqCst),
         "gpus": gpus,

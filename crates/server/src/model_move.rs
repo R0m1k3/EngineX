@@ -34,6 +34,15 @@ pub struct MoveBody {
 
 /// Modèle utilisé par le preset actif (principal ou brouillon) ?
 pub(crate) async fn in_use(state: &AppState, id: i64) -> Result<bool, ApiError> {
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(true);
+    }
+    if let Some(p) = crate::presets::running(state) {
+        let opts: Value = serde_json::from_str(&p.settings)?;
+        if p.model_id == id || opts.pointer("/spec/draft_model_id").and_then(Value::as_i64) == Some(id) {
+            return Ok(true);
+        }
+    }
     let Some(active) = setting(state, "preset.active")
         .await?
         .and_then(|v| v.parse::<i64>().ok())

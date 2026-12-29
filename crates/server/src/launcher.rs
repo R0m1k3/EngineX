@@ -48,9 +48,38 @@ pub(crate) fn add_skipped(app_dir: &Path, build: u64) {
 }
 
 /// Retour arrière : `previous` redevient `current`, sinon `current` disparaît.
-pub(crate) fn roll_back(app_dir: &Path) {
+pub(crate) fn roll_back(app_dir: &Path) -> io::Result<()> {
     let (cur, cur_b) = (app_dir.join("current"), app_dir.join("current.build"));
     let (prev, prev_b) = (app_dir.join("previous"), app_dir.join("previous.build"));
+    // Disposition par répertoire de version. Les deux liens publics
+    // suivent le même renommage, y compris au retour arrière.
+    if fs::read_link(&cur).as_deref().ok() == Some(Path::new(".active/binary"))
+        && fs::read_link(&cur_b).as_deref().ok() == Some(Path::new(".active/build"))
+    {
+        if prev.exists() {
+            let path = fs::read_link(&prev)?;
+            let slot = path.parent().ok_or(io::ErrorKind::InvalidData)?;
+            if slot.components().count() != 1
+                || !slot
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(".release-"))
+                    .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+                || fs::read_link(&prev_b)? != slot.join("build")
+                || read_build(&prev_b).is_none()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let tmp = app_dir.join(format!(".rollback-{}", uuid::Uuid::new_v4()));
+            std::os::unix::fs::symlink(slot, &tmp)?;
+            fs::rename(tmp, app_dir.join(".active"))?;
+        } else {
+            fs::remove_file(app_dir.join(".active"))?;
+        }
+        fs::File::open(app_dir)?.sync_all()?;
+        let _ = fs::remove_file(&prev);
+        let _ = fs::remove_file(&prev_b);
+        return Ok(());
+    }
     let _ = fs::remove_file(&cur_b);
     if prev.exists() && fs::rename(&prev, &cur).is_ok() {
         if read_build(&prev_b).is_some() {
@@ -62,6 +91,7 @@ pub(crate) fn roll_back(app_dir: &Path) {
         let _ = fs::remove_file(&cur);
         let _ = fs::remove_file(&prev_b);
     }
+    Ok(())
 }
 
 /// Marqueur d'essai « armé » : `<build>`, écrit avant la relance. Au démarrage suivant,
@@ -73,7 +103,9 @@ pub fn arm_trial(app_dir: &Path, build: u64) -> io::Result<()> {
 fn write_trial(app_dir: &Path, text: &str) -> io::Result<()> {
     let tmp = app_dir.join("trial.tmp");
     fs::write(&tmp, text)?;
-    fs::rename(&tmp, app_dir.join("trial"))
+    fs::File::open(&tmp)?.sync_all()?;
+    fs::rename(&tmp, app_dir.join("trial"))?;
+    fs::File::open(app_dir)?.sync_all()
 }
 
 /// Contenu de `trial` : (build, démarré ?). Illisible = `None`.
@@ -130,7 +162,15 @@ pub fn choose(app_dir: &Path, own_build: u64) -> Choice {
 fn roll_back_trial(app_dir: &Path, build: Option<u64>) -> Choice {
     let trial = app_dir.join("trial");
     {
-        roll_back(app_dir);
+        if let Some(b) = build
+            && read_build(&app_dir.join("current.build")) != Some(b)
+        {
+            let _ = fs::remove_file(&trial);
+            return Choice::RolledBack { build: b };
+        }
+        if roll_back(app_dir).is_err() {
+            return Choice::RunSelf;
+        }
         if let Some(b) = build {
             add_skipped(app_dir, b);
             let _ = fs::write(app_dir.join("rolled-back"), format!("{b}\n"));

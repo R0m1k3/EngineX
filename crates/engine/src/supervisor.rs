@@ -235,10 +235,9 @@ impl Supervisor {
     /// Lance llama-server (après avoir arrêté le précédent). Rend la main dès
     /// que le processus tourne ; l'état passe ensuite seul à `Ready` ou `Failed`.
     pub async fn start(&self, mut spec: LaunchSpec) -> Result<(), String> {
-        if self.0.running.lock().await.is_some() {
-            if !self.stop(true).await {
-                return Err("Arrêt du processus précédent non confirmé".into());
-            }
+        let running = self.0.running.lock().await.is_some();
+        if running && !self.stop(true).await {
+            return Err("Arrêt du processus précédent non confirmé".into());
         }
         let generation = self.0.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.logs.lock().expect("logs").clear();

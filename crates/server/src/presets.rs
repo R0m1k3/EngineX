@@ -173,6 +173,10 @@ pub async fn read_sources(state: &AppState, repo: &str, meta: &GgufMeta) -> Sour
 
 /// Preset créé à la fin d'un téléchargement.
 pub async fn create_auto(state: &AppState, model_id: i64) -> anyhow::Result<i64> {
+    create_for_model(state, model_id, None).await
+}
+
+async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>) -> anyhow::Result<i64> {
     let m = models::model(state, model_id)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -235,7 +239,7 @@ pub async fn create_auto(state: &AppState, model_id: i64) -> anyhow::Result<i64>
         "INSERT INTO presets (name, model_id, settings, sources, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
     )
-    .bind(format!("{short} {quant}"))
+    .bind(name.unwrap_or_else(|| format!("{short} {quant}")))
     .bind(model_id)
     .bind(serde_json::to_string(&s)?)
     .bind(serde_json::to_string(&merged)?)
@@ -262,7 +266,12 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let rows: Vec<PresetRow> = sqlx::query_as(&format!("{SELECT} ORDER BY p.name,p.id"))
         .fetch_all(&state.0.db)
         .await?;
-    let loaded = running(&state);
+    let loaded = running(&state).filter(|_| {
+        matches!(
+            state.supervisor().state(),
+            enginex_engine::supervisor::EngineState::Ready { .. }
+        )
+    });
     let active = loaded.as_ref().map(|p| p.id).or(state.supervisor().state().preset_id());
     let default = default_id(&state).await?;
     let mut out = Vec::new();
@@ -289,12 +298,24 @@ fn check_name(name: &str) -> Result<String, ApiError> {
 
 #[derive(Deserialize)]
 pub struct CopyBody {
-    from: i64,
+    from: Option<i64>,
+    model_id: Option<i64>,
     name: String,
 }
 
 pub async fn copy(State(state): State<AppState>, ApiJson(b): ApiJson<CopyBody>) -> Result<Json<Value>, ApiError> {
     let name = check_name(&b.name)?;
+    if let (None, Some(model_id)) = (b.from, b.model_id) {
+        let m = models::model(&state, model_id).await?;
+        if enginex_hub::hf::is_mtp_file(&m.repo, &m.file) {
+            return Err(ApiError::BadRequest);
+        }
+        let id = create_for_model(&state, model_id, Some(name)).await?;
+        return Ok(Json(json!({"id":id})));
+    }
+    if b.from.is_none() || b.model_id.is_some() {
+        return Err(ApiError::BadRequest);
+    }
     let id:i64=sqlx::query_scalar("INSERT INTO presets(name,model_id,settings,sources,created_at,updated_at,engine,driver_options) SELECT ?,model_id,settings,sources,?,?,engine,driver_options FROM presets WHERE id=? RETURNING id")
         .bind(name).bind(now()).bind(now()).bind(b.from).fetch_optional(state.db()).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(json!({ "id": id })))
@@ -360,6 +381,10 @@ pub async fn update(
     let name = check_name(&b.name)?;
     if b.settings.invalid().is_some() || b.settings.extra_args.iter().any(|a| a.len() > 1000) {
         return Err(ApiError::BadRequest);
+    }
+    let _admit = state.0.admissions.lock().await;
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::Busy);
     }
     let old = preset(&state, id).await?;
     check_accel(&state, old.model_id, &b.settings).await?;
@@ -435,12 +460,19 @@ pub async fn fit(
     Ok(Json(models::local_fit(&state, &m, &b.settings).await?))
 }
 
-async fn delete_row(state: &AppState, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM presets WHERE id = ?")
-        .bind(id)
-        .execute(&state.0.db)
-        .await
-        .map(|_| ())
+async fn delete_row(state: &AppState, id: i64) -> Result<(), ApiError> {
+    let mut tx = state.db().begin().await?;
+    let n=sqlx::query("DELETE FROM presets WHERE id=? AND NOT EXISTS(SELECT 1 FROM turn_requests WHERE preset_id=? AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=? AND status='running')")
+        .bind(id).bind(id).bind(id).execute(&mut *tx).await?.rows_affected();
+    if n != 1 {
+        return Err(ApiError::Busy);
+    }
+    sqlx::query("DELETE FROM settings WHERE key IN ('preset.default','preset.active') AND value=?")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]
@@ -475,6 +507,10 @@ pub async fn delete(
     UrlPath(id): UrlPath<i64>,
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let _admit = state.0.admissions.lock().await;
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst) || sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM turn_requests WHERE preset_id=? AND phase IN ('queued','sending','inProgress')) OR EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=? AND status='running')"
+    ).bind(id).bind(id).fetch_one(state.db()).await? { return Err(ApiError::Busy); }
     let with_model = q.model;
     let p = preset(&state, id).await?;
     let drop = if with_model {
@@ -483,26 +519,22 @@ pub async fn delete(
         None
     };
     let model_kept = with_model && drop.is_none();
-    sqlx::query("DELETE FROM settings WHERE key = 'preset.default' AND value = ?")
-        .bind(id.to_string())
-        .execute(&state.0.db)
-        .await?;
-    if active_id(&state).await? != Some(id) {
+    let reservation = engine_api::begin_job(&state, "delete", &id.to_string())?;
+    if active_id(&state).await? != Some(id) && running(&state).is_none_or(|p| p.id != id) {
         delete_row(&state, id).await?;
         if let Some(m) = &drop {
             models::remove_model(&state, m).await?;
         }
+        engine_api::end_job(&state, Ok("Preset supprimé".into()));
         return Ok(Json(json!({ "ok": true, "model_kept": model_kept })));
     }
-    let reservation = engine_api::begin_job(&state, "delete", &id.to_string())?;
     let s = state.clone();
     tokio::spawn(async move {
         let _gate = engine_api::take_gate(&s).await;
-        s.supervisor().stop(false).await;
         let r = async {
-            set_setting(&s, "preset.active", None)
-                .await
-                .map_err(|e| e.to_string())?;
+            if !s.supervisor().stop(false).await {
+                return Err("Arrêt du moteur non confirmé".to_string());
+            }
             delete_row(&s, id).await.map_err(|e| e.to_string())?;
             if let Some(m) = &drop {
                 models::remove_model(&s, m).await.map_err(|e| e.to_string())?;
@@ -600,8 +632,12 @@ pub async fn refresh_sources(
     let inputs = read_sources(&state, &m.repo, &meta).await;
     let merged: Merged = sampling::merge(&inputs, s.reasoning == Reasoning::On);
     s.sampling = merged.values.clone();
+    let _admit = state.0.admissions.lock().await;
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::Busy);
+    }
     let changed = sqlx::query(
-        "UPDATE presets SET settings = ?, sources = ?, updated_at = ?,revision=revision+1 WHERE id = ? AND revision=?",
+        "UPDATE presets SET settings = ?, sources = ?, updated_at = ?,revision=revision+1 WHERE id = ? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS (SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')",
     )
     .bind(serde_json::to_string(&s)?)
     .bind(serde_json::to_string(&merged)?)
@@ -611,8 +647,21 @@ pub async fn refresh_sources(
     .execute(&state.0.db)
     .await?;
     if changed.rows_affected() != 1 {
-        return Err(ApiError::ChangedSince);
+        return Err(if preset(&state, id).await?.revision == p.revision {
+            ApiError::Busy
+        } else {
+            ApiError::ChangedSince
+        });
     }
     let p = preset(&state, id).await?;
-    Ok(Json(to_json(&p, active_id(&state).await?)?))
+    let active = state.supervisor().state().preset_id();
+    if active == Some(p.id) {
+        let mut current = state.0.loaded.lock().expect("preset");
+        if let Some(old) = current.as_ref().filter(|old| old.id == p.id)
+            && !old.reload(&p)?
+        {
+            *current = Some(p.clone());
+        }
+    }
+    Ok(Json(to_json(&p, active)?))
 }

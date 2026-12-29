@@ -888,6 +888,11 @@ pub async fn remove_model(state: &AppState, m: &ModelRow) -> Result<(), ApiError
     }
     current.root(state)?;
     let mut tx = state.db().begin().await?;
+    let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM presets p WHERE json_extract(p.settings, '$.spec.draft_model_id')=? OR (p.model_id=? AND (EXISTS(SELECT 1 FROM turn_requests WHERE preset_id=p.id AND phase IN ('queued','sending','inProgress')) OR EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=p.id AND status='running'))))")
+        .bind(m.id).bind(m.id).fetch_one(&mut *tx).await?;
+    if linked {
+        return Err(ApiError::ModelInUse);
+    }
     sqlx::query("DELETE FROM settings WHERE key='preset.default' AND value IN (SELECT CAST(id AS TEXT) FROM presets WHERE model_id=?)").bind(m.id).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM models WHERE id=?")
         .bind(m.id)

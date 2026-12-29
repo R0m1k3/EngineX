@@ -72,6 +72,7 @@ pub(crate) struct Inner {
     pub stop_epoch: tokio::sync::watch::Sender<u64>,
     pub stop_pending: AtomicBool,
     pub command: tokio::sync::Mutex<()>,
+    pub admissions: tokio::sync::Mutex<()>,
     pub engine_job: Mutex<Option<JobState>>,
     /// Moteur de secours : le moteur actif a échoué au lancement d'EngineX.
     pub fallback: AtomicBool,
@@ -164,6 +165,7 @@ impl AppState {
             stop_epoch: tokio::sync::watch::channel(0).0,
             stop_pending: AtomicBool::new(false),
             command: tokio::sync::Mutex::new(()),
+            admissions: tokio::sync::Mutex::new(()),
             engine_job: Mutex::new(None),
             fallback: AtomicBool::new(false),
             latest: Mutex::new(None),

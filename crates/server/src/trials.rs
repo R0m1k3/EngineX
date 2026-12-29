@@ -39,7 +39,7 @@ pub(crate) async fn configuration(state: &AppState, p: &PresetRow) -> Result<Val
         .fetch_optional(state.db())
         .await?;
     Ok(
-        json!({"name":p.name,"id":p.id,"engine":p.engine,"revision":p.revision,"repo":repo,"file":file,"sha256":serde_json::from_str::<Value>(&sha)?,"store":store,"settings":serde_json::from_str::<Value>(&p.settings)?,"tag":tag,"build":build}),
+        json!({"name":p.name,"id":p.id,"engine":p.engine,"revision":p.revision,"repo":repo,"file":file,"sha256":serde_json::from_str::<Value>(&sha)?,"store":store,"settings":serde_json::from_str::<Value>(&p.settings)?,"driver_options":serde_json::from_str::<Value>(&p.driver_options)?,"tag":tag,"build":build}),
     )
 }
 
@@ -47,6 +47,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
     let mut stop = state.0.stop_epoch.subscribe();
     let mut cancel = state.0.cancel_trial.subscribe();
     let epoch = *stop.borrow();
+    let _admit = state.0.admissions.lock().await;
     let p = presets::preset(&state, id).await?;
     p.usable()?;
     let job = engine_api::begin_job(&state, "trial", &id.to_string())?;
@@ -70,6 +71,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
     let config = configuration(&state, &p).await?;
     let trial:i64=sqlx::query_scalar("INSERT INTO engine_trials(created_at,configuration,initial_id,epoch,status) VALUES(?,?,?,?,'running') RETURNING id")
         .bind(now()).bind(config.to_string()).bind(initial.as_ref().map(|p|p.id)).bind(epoch as i64).fetch_one(state.db()).await?;
+    drop(_admit);
     tokio::spawn(async move {
         let _job = job;
         let _exclusive = exclusive;
@@ -86,6 +88,8 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 return Err("Chargement impossible".to_string());
             }
             let load_ms = started.elapsed().as_millis() as u64;
+            let gpus = engine_api::sample_gpus(&state).await;
+            let probe = state.0.probe.lock().expect("sonde").clone();
             drop(gate);
             let active = v1::active(&state)
                 .await
@@ -95,6 +99,10 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 .await
                 .map_err(|e| e.to_string())?;
             result["load_ms"] = json!(load_ms);
+            result["gpus"] = json!(gpus);
+            result["tools_ok"] = json!(probe.as_ref().map(|p| p.tools_ok));
+            result["n_ctx"] = json!(probe.as_ref().and_then(|p| p.n_ctx));
+            result["fallback"] = json!(state.supervisor().fell_back());
             Ok::<_, String>(result)
         };
         let mut outcome = tokio::select! {
@@ -109,10 +117,9 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 outcome = Err("Arrêt du candidat non confirmé".into())
             } else if let Some(old) = initial
                 && epoch == *state.0.stop_epoch.borrow()
+                && (engine_api::launch_row(&state, old).await.is_err() || !engine_api::wait_loaded(&state).await)
             {
-                if engine_api::launch_row(&state, old).await.is_err() || !engine_api::wait_loaded(&state).await {
-                    outcome = Err("Impossible de rétablir le preset précédent".into());
-                }
+                outcome = Err("Impossible de rétablir le preset précédent".into());
             }
         }
         let status = if outcome.is_ok() { "done" } else { "failed" };

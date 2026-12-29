@@ -204,6 +204,7 @@ pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>) -> 
     .fetch_all(state.db())
     .await?;
     Ok(Json(json!({
+        "oldest":sqlx::query_scalar::<_,Option<i64>>("SELECT MIN(id) FROM feed").fetch_one(state.db()).await?,
         "items": rows.into_iter().map(row_json).collect::<Vec<_>>(),
         "unread": unread(&state).await?,
     })))

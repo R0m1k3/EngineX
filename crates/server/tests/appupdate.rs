@@ -445,3 +445,23 @@ async fn no_hold_when_auto_off_and_no_update_asked() {
         "retenue sans application prévue"
     );
 }
+
+#[tokio::test]
+async fn backup_publication_failure_keeps_working_build() {
+    let e = env_gh(vec![rel(5)]).await;
+    let d = app_dir(&e);
+    put_exe(&d, "current", &script(3));
+    put(&d, "current.build", "3\n");
+    std::fs::create_dir(d.join("db-before-5.sqlite")).unwrap();
+    let r = e.send("POST", "/api/app/update", json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let status = e.until("/api/app/version", |v| v["last_check"]["ok"] == false).await;
+    assert!(
+        status["last_check"]["message"].as_str().unwrap().contains("Sauvegarde"),
+        "{status}"
+    );
+    assert_eq!(read(&d, "current"), script(3).trim());
+    assert_eq!(read(&d, "current.build"), "3");
+    assert!(!d.join("trial").exists());
+    assert!(d.join("next").is_file());
+}
