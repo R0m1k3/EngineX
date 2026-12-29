@@ -886,19 +886,6 @@ async fn run_taken(state: AppState, a: AgentRow, run: i64, trigger: &'static str
         }
     };
     let output = crons::tail(&state.masker().mask(&out.output));
-    let _ =
-        sqlx::query("UPDATE agent_runs SET status = ?, ended_at = ?, output = ?, tokens = ?, gpu_s = ? WHERE id = ?")
-            .bind(out.status)
-            .bind(now())
-            .bind(&output)
-            .bind(out.tokens)
-            .bind(out.gpu_s)
-            .bind(run)
-            .execute(state.db())
-            .await;
-    state.0.agents.release(a.id);
-    archive_old(&state, a.id).await;
-    tracing::info!("agent « {} » ({trigger}) : {}", a.name, out.status);
     let ok = out.status == "ok";
     let short: String = {
         let rev: Vec<char> = output.chars().rev().take(600).collect();
@@ -916,7 +903,31 @@ async fn run_taken(state: AppState, a: AgentRow, run: i64, trigger: &'static str
         Some(s) => note.link(format!("#sessions/{s}")),
         None => note.link(format!("#agents/{}", a.id)),
     };
-    feed::emit(&state, note);
+    let saved = async {
+        let mut tx = state.db().begin().await?;
+        let saved = sqlx::query(
+            "UPDATE agent_runs SET status = ?, ended_at = ?, output = ?, tokens = ?, gpu_s = ? WHERE id = ?",
+        )
+        .bind(out.status)
+        .bind(now())
+        .bind(&output)
+        .bind(out.tokens)
+        .bind(out.gpu_s)
+        .bind(run)
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        crate::feed::post_in(&state, note, tx).await
+    }
+    .await;
+    if let Err(e) = saved {
+        tracing::error!("Résultat et notification non enregistrés : {e}");
+    }
+    state.0.agents.release(a.id);
+    archive_old(&state, a.id).await;
+    tracing::info!("agent « {} » ({trigger}) : {}", a.name, out.status);
 }
 
 /// Premier tour, vérification et corrections ; rend le résultat du départ.

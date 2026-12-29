@@ -236,25 +236,29 @@ impl Docker {
     /// Lance un conteneur d'aide, attend sa fin, lit stdout et stderr à part,
     /// puis le supprime (aussi sur erreur ou délai).
     pub async fn run_helper(&self, spec: &HelperSpec, timeout: std::time::Duration) -> anyhow::Result<HelperOutcome> {
-        self.ensure_image(&|_| {}).await?;
+        use tokio::time::{Duration, timeout as bounded};
+        bounded(Duration::from_secs(300), self.ensure_image(&|_| {})).await??;
         let name = helper_name(&spec.session_id, &suffix());
         let body = helper_spec(spec, &self.opts)?;
-        self.client
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name.clone()),
-                    ..Default::default()
-                }),
-                body,
+        let result = async {
+            bounded(
+                Duration::from_secs(30),
+                self.client.create_container(
+                    Some(CreateContainerOptions {
+                        name: Some(name.clone()),
+                        ..Default::default()
+                    }),
+                    body,
+                ),
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("création de {name} : {e}"))?;
-        let res = tokio::time::timeout(timeout, self.helper_run(&name)).await;
-        let _ = self.remove(&name).await;
-        match res {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("{name} : délai de {} s dépassé", timeout.as_secs())),
+            .await??;
+            bounded(timeout, self.helper_run(&name))
+                .await
+                .map_err(|_| anyhow::anyhow!("{name} : délai de {} s dépassé", timeout.as_secs()))?
         }
+        .await;
+        bounded(Duration::from_secs(30), self.remove(&name)).await??;
+        result
     }
 
     async fn helper_run(&self, name: &str) -> anyhow::Result<HelperOutcome> {

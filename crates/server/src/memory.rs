@@ -187,9 +187,11 @@ pub(crate) fn write_atomic(path: &std::path::Path, data: &str) -> std::io::Resul
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, data)?;
+    std::fs::File::open(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })
+    })?;
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Lecture, modification et écriture d'un fichier sous `memory_lock`.
@@ -243,13 +245,36 @@ where
         .fetch_optional(db)
         .await
         .map_err(|e| Refusal::Internal(e.into()))?;
-    write_atomic(&abs_path(state, rel), &new).map_err(|e| Refusal::Internal(e.into()))?;
+
     let t = now();
     // Fichier posé à la main avant toute écriture d'EngineX : gardé comme 1re version.
     if first.is_none() && !old.is_empty() {
         insert_revision(state, rel, &old, "michael", t).await?;
     }
-    insert_revision(state, rel, &new, author, t).await?;
+    let revision: i64 = sqlx::query_scalar(
+        "INSERT INTO memory_revisions(path,content,author,created_at,pending) VALUES(?,?,?,?,1) RETURNING id",
+    )
+    .bind(rel)
+    .bind(&new)
+    .bind(author)
+    .bind(t)
+    .fetch_one(db)
+    .await
+    .map_err(|e| Refusal::Internal(e.into()))?;
+    if let Err(e) = write_atomic(&abs_path(state, rel), &new) {
+        if read(state, rel) != new {
+            let _ = sqlx::query("DELETE FROM memory_revisions WHERE id=? AND pending=1")
+                .bind(revision)
+                .execute(db)
+                .await;
+        }
+        return Err(Refusal::Internal(e.into()));
+    }
+    sqlx::query("UPDATE memory_revisions SET pending=0 WHERE id=?")
+        .bind(revision)
+        .execute(db)
+        .await
+        .map_err(|e| Refusal::Internal(e.into()))?;
     sqlx::query(
         "DELETE FROM memory_revisions WHERE path = ? AND id NOT IN \
          (SELECT id FROM memory_revisions WHERE path = ? ORDER BY id DESC LIMIT ?)",

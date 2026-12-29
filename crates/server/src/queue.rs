@@ -63,6 +63,7 @@ struct Waiter {
 }
 
 struct Holder {
+    ticket: u64,
     ask: Ask,
     since_unix: i64,
 }
@@ -158,13 +159,14 @@ impl Inner {
 
 /// Bail tenu ; rendu à sa destruction.
 pub struct Lease {
+    ticket: u64,
     state: AppState,
     who: Who,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.state.queue().release(&self.who);
+        self.state.queue().release(&self.who, self.ticket);
     }
 }
 
@@ -196,8 +198,12 @@ impl Queue {
         self.inner.lock().expect("file").holders.contains_key(who)
     }
 
-    fn release(&self, who: &Who) {
-        self.inner.lock().expect("file").holders.remove(who);
+    fn release(&self, who: &Who, ticket: u64) {
+        let mut g = self.inner.lock().expect("file");
+        if g.holders.get(who).is_some_and(|h| h.ticket == ticket) {
+            g.holders.remove(who);
+        }
+        drop(g);
         self.notify.notify_waiters();
     }
 
@@ -281,6 +287,7 @@ impl Queue {
                     g.holders.insert(
                         ask.who.clone(),
                         Holder {
+                            ticket,
                             ask: ask.clone(),
                             since_unix: crate::state::now(),
                         },
@@ -292,6 +299,7 @@ impl Queue {
                         on_wait(None);
                     }
                     return Ok(Lease {
+                        ticket,
                         state: state.clone(),
                         who: ask.who.clone(),
                     });
@@ -422,7 +430,12 @@ pub async fn hold_session(
 ) -> Result<(), String> {
     let who = Who::Session(hub.id.clone());
     if state.queue().holds(&who) {
-        return Ok(());
+        if preset.is_none() || preset == loaded(state) {
+            return Ok(());
+        }
+        // Un deuxième message peut précéder la libération différée du bail.
+        state.queue().inner.lock().expect("file").holders.remove(&who);
+        state.queue().notify.notify_waiters();
     }
     let ask = Ask {
         who,
@@ -437,6 +450,18 @@ pub async fn hold_session(
         let mut idle = 0;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(l) = &lease
+                && state
+                    .queue()
+                    .inner
+                    .lock()
+                    .expect("file")
+                    .holders
+                    .get(&l.who)
+                    .is_none_or(|h| h.ticket != l.ticket)
+            {
+                return;
+            }
             if !hub.busy() {
                 idle += 1;
                 if idle >= 2 {

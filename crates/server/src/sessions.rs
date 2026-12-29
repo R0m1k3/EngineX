@@ -473,7 +473,7 @@ pub async fn get(
     .await?;
     let mut verifs = verify::by_turn(&state, &id, &ids).await?;
     let green: Option<String> = sqlx::query_scalar(
-        "SELECT turn_id FROM verifications WHERE session_id = ? AND status = 'passed' ORDER BY id DESC LIMIT 1",
+        "SELECT turn_id FROM verifications WHERE id=(SELECT id FROM verifications WHERE session_id=? AND status='passed' ORDER BY id DESC LIMIT 1) AND verified_sha IS NOT NULL",
     )
     .bind(&id)
     .fetch_optional(state.db())
@@ -1152,19 +1152,14 @@ pub async fn restore_green(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let r = row(&state, &id).await?;
-    let green: Option<String> = sqlx::query_scalar(
-        "SELECT v.turn_id FROM verifications v JOIN chat_turns t ON t.session_id = v.session_id AND t.id = v.turn_id \
-         WHERE v.session_id = ? AND v.status = 'passed' AND t.snap_post IS NOT NULL ORDER BY v.id DESC LIMIT 1",
-    )
-    .bind(&id)
-    .fetch_optional(state.db())
-    .await?;
-    let green = green.ok_or(ApiError::NoSnapshot)?;
+    let (green,sha):(String,String)=sqlx::query_as("SELECT turn_id,verified_sha FROM verifications WHERE id=(SELECT id FROM verifications WHERE session_id=? AND status='passed' ORDER BY id DESC LIMIT 1) AND verified_sha IS NOT NULL")
+        .bind(&id).fetch_optional(state.db()).await?.ok_or(ApiError::NoSnapshot)?;
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ApiError::NoSnapshot);
+    }
     let f = snapshots::folder(&state, &r).await?;
     ensure_folder_free(&state, &f).await?;
-    let undo = snapshots::restore_to(&state, &f, &snapshots::green_ref(&id))
-        .await
-        .map_err(internal)?;
+    let undo = snapshots::restore_to(&state, &f, &sha).await.map_err(internal)?;
     set_session_field(&state, &id, "undo_snap", Some(&undo)).await?;
     let user = user_item(&state, &id, &green).await?;
     let note = note_for(user.as_ref()).replace(

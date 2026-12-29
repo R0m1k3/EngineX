@@ -126,6 +126,14 @@ pub fn emit(state: &AppState, note: Note) {
 
 /// Enregistre, diffuse et pousse une notification ; rend son id.
 pub async fn post(state: &AppState, note: Note) -> Result<i64, sqlx::Error> {
+    post_in(state, note, state.db().begin().await?).await
+}
+
+pub(crate) async fn post_in(
+    state: &AppState,
+    note: Note,
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<i64, sqlx::Error> {
     let masker = state.masker();
     let title = cut(&masker.mask(note.title.trim()), TITLE_MAX);
     let body = cut(&masker.mask(note.body.trim()), BODY_MAX);
@@ -139,12 +147,13 @@ pub async fn post(state: &AppState, note: Note) -> Result<i64, sqlx::Error> {
     .bind(&title)
     .bind(&body)
     .bind(&note.link)
-    .fetch_one(state.db())
+    .fetch_one(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM feed WHERE id <= ?")
         .bind(id - KEEP)
-        .execute(state.db())
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let item = json!({"id": id, "at": at, "source": note.source, "level": note.level, "title": title,
         "body": body, "link": note.link, "read": false});
     let unread = unread(state).await.unwrap_or(0);

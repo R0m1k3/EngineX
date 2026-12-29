@@ -665,6 +665,7 @@ struct ZipRun {
     skip_git: bool,
     /// Octets encore permis (`ZIP_MAX_BYTES` au départ).
     budget: u64,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 fn zip_add(
@@ -715,7 +716,20 @@ fn zip_add(
         z.start_file(arc, run.opts).map_err(std::io::Error::other)?;
         use std::io::Read;
         // Un octet de plus que le reste permis : le dépassement se voit.
-        let n = std::io::copy(&mut (&f).take(run.budget + 1), z)?;
+        let mut reader = (&f).take(run.budget + 1);
+        let mut buf = vec![0; 128 * 1024];
+        let mut n = 0;
+        loop {
+            if run.cancel.is_cancelled() {
+                return Err(std::io::Error::other("archive annulée"));
+            }
+            let count = reader.read(&mut buf)?;
+            if count == 0 {
+                break;
+            }
+            std::io::Write::write_all(z, &buf[..count])?;
+            n += count as u64;
+        }
         if n > run.budget {
             return Err(too_much(
                 "archive trop grosse (plus de 16 Gio à lire) : choisissez moins de fichiers",
@@ -736,8 +750,12 @@ pub(crate) async fn zip_beneath(
     name: &str,
     skip_git: bool,
 ) -> Result<Response, ApiError> {
+    static ZIP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = ZIP.try_acquire().map_err(|_| ApiError::Busy)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
     let tmp_dir = state.config().data_dir.join("tmp");
-    let f = blocking(move || {
+    let (f, permit) = blocking(move || {
         std::fs::create_dir_all(&tmp_dir)?;
         let tmp = tempfile::tempfile_in(&tmp_dir)?;
         let root = open_root(&dir).map_err(|_| ApiError::NotFound)?;
@@ -748,7 +766,8 @@ pub(crate) async fn zip_beneath(
         let mut run = ZipRun {
             opts,
             skip_git,
-            budget: ZIP_MAX_BYTES,
+            budget: ZIP_MAX_BYTES.min(enginex_hub::download::free_bytes(&tmp_dir)?.saturating_sub(256 << 20)),
+            cancel,
         };
         if paths.is_empty() {
             // La racine est ouverte en O_PATH : la relire pour lister.
@@ -764,14 +783,18 @@ pub(crate) async fn zip_beneath(
             zip_add(&mut z, &pfd, &name, &arc, &mut run, 0).map_err(io_err)?;
         }
         z.finish().map_err(|e| ApiError::Internal(e.into()))?;
-        Ok(tmp)
+        Ok((tmp, permit))
     })
     .await?;
     let len = f.metadata()?.len();
     let mut f = tokio::fs::File::from_std(f);
     use tokio::io::AsyncSeekExt;
     f.seek(std::io::SeekFrom::Start(0)).await?;
-    let stream = tokio_util::io::ReaderStream::new(f);
+    use futures_util::StreamExt;
+    let stream = tokio_util::io::ReaderStream::new(f).map(move |part| {
+        let _keep = &permit;
+        part
+    });
     let mut res = Body::from_stream(stream).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));

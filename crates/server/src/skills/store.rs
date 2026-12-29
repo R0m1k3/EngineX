@@ -229,11 +229,23 @@ pub async fn save(state: &AppState, name: &str, files: &Files, author: &str) -> 
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
+    let version = match record(state, name, files, author) {
+        Ok(id) => id,
+        Err(e) => {
+            if std::fs::rename(&target, &tmp).is_ok() {
+                if existing {
+                    std::fs::rename(&trash, &target)?;
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
+            }
+            return Err(e);
+        }
+    };
     if existing {
         carry_dot_entries(&trash, &target);
         let _ = std::fs::remove_dir_all(&trash);
     }
-    record(state, name, files, author)
+    Ok(version)
 }
 
 /// Rétablit une version : relit son `tree/` et l'enregistre comme nouvelle version.

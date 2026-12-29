@@ -144,7 +144,12 @@ g diff --no-color --no-ext-diff --no-textconv --no-renames --ignore-submodules=a
 "#
 );
 
-const SET_REF: &str = concat!(prelude!(), "g update-ref \"$REF\" \"$SHA\"\n");
+const SET_REF: &str = concat!(
+    prelude!(),
+    r#"g update-ref "$REF" "$SHA"
+test "$(g rev-parse --verify "$REF")" = "$SHA"
+"#
+);
 
 /// Après un tour : ne garde que les instantanés (`-pre`, `-post`) des
 /// `$KEEP` derniers tours de la session (les autres refs, dont `green`, ne
@@ -241,7 +246,7 @@ pub fn session_repo(state: &AppState, session_id: &str) -> PathBuf {
 pub struct FolderLocks(Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>);
 
 /// Verrou d'un dossier tenu : les fonctions `*_locked` le demandent.
-pub struct FolderGuard(#[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>);
+pub struct FolderGuard(Arc<tokio::sync::OwnedMutexGuard<()>>);
 
 fn key(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -263,7 +268,7 @@ pub async fn lock_dir(state: &AppState, dir: &Path) -> FolderGuard {
         .entry(key(dir))
         .or_default()
         .clone();
-    FolderGuard(m.lock_owned().await)
+    FolderGuard(Arc::new(m.lock_owned().await))
 }
 
 // ---- Passages git ----
@@ -315,7 +320,13 @@ async fn run(
         env: env.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         network: false,
     };
-    let out = backend.run_helper(&spec, PASS_TIMEOUT).await?;
+    // Même si le client se déconnecte, attendre le nettoyage sous verrou.
+    let lease = _g.0.clone();
+    let out = tokio::spawn(async move {
+        let _lease = lease;
+        backend.run_helper(&spec, PASS_TIMEOUT).await
+    })
+    .await??;
     if out.code != 0 {
         anyhow::bail!("git (code {}) : {}", out.code, state.masker().mask(out.stderr.trim()));
     }

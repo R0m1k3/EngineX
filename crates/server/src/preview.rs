@@ -560,9 +560,15 @@ pub async fn forward(state: &AppState, sid: &str, port: u16, mut req: Request) -
     let Ok(up) = up.body(body) else {
         return page(StatusCode::BAD_REQUEST, "requête invalide");
     };
-    let mut res = match sender.send_request(up).await {
-        Ok(r) => r,
-        Err(e) => return page(StatusCode::BAD_GATEWAY, &format!("réponse de l'app : {e}")),
+    let mut res = match tokio::time::timeout(std::time::Duration::from_secs(30), sender.send_request(up)).await {
+        Ok(Ok(r)) => r,
+        Err(_) => {
+            return page(
+                StatusCode::GATEWAY_TIMEOUT,
+                "L’application ne répond pas. Vérifiez le port et son journal.",
+            );
+        }
+        Ok(Err(e)) => return page(StatusCode::BAD_GATEWAY, &format!("réponse de l'app : {e}")),
     };
     if res.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(down) = incoming_upgrade

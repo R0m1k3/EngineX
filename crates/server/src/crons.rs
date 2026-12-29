@@ -427,37 +427,46 @@ async fn run_taken(state: AppState, c: CronRow, trigger: &'static str) {
         }
     };
     let output = tail(&state.masker().mask(&output));
-    let _ = sqlx::query("UPDATE cron_runs SET status = ?, ended_at = ?, output = ?, session_id = ? WHERE id = ?")
-        .bind(status)
-        .bind(now())
-        .bind(&output)
-        .bind(&sid)
-        .bind(run_id)
-        .execute(state.db())
-        .await;
-    state.0.crons.release(c.id);
-    tracing::info!("cron « {} » ({trigger}) : {status}", c.name);
     let (level, what) = if status == "ok" {
         ("success", "réussi")
     } else {
         ("error", "en échec")
     };
-    crate::feed::emit(
-        &state,
-        crate::feed::Note::new("cron", level, format!("Cron « {} » {what}", c.name))
-            .body(
-                output
-                    .chars()
-                    .rev()
-                    .take(600)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<String>(),
-            )
-            .link("#crons")
-            .important(status != "ok"),
-    );
+    let note = crate::feed::Note::new("cron", level, format!("Cron « {} » {what}", c.name))
+        .body(
+            output
+                .chars()
+                .rev()
+                .take(600)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>(),
+        )
+        .link("#crons")
+        .important(status != "ok");
+    let saved = async {
+        let mut tx = state.db().begin().await?;
+        let saved =
+            sqlx::query("UPDATE cron_runs SET status = ?, ended_at = ?, output = ?, session_id = ? WHERE id = ?")
+                .bind(status)
+                .bind(now())
+                .bind(&output)
+                .bind(&sid)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+        if saved.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        crate::feed::post_in(&state, note, tx).await
+    }
+    .await;
+    if let Err(e) = saved {
+        tracing::error!("Résultat et notification non enregistrés : {e}");
+    }
+    state.0.crons.release(c.id);
+    tracing::info!("cron « {} » ({trigger}) : {status}", c.name);
 }
 
 /// Session du cron, recréée si elle a disparu.

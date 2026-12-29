@@ -18,18 +18,11 @@ pub(super) fn write_atomic(dir: &Path, name: &str, build: u64) -> std::io::Resul
     fs::rename(&tmp, dir.join(name))
 }
 
-/// Copie cohérente de la base avant d'appliquer (5 gardées ; échec : journal seulement).
-async fn backup_db(state: &AppState, build: u64) {
+/// Copie cohérente de la base avant d'appliquer (5 gardées, vérifiées avant publication).
+async fn backup_db(state: &AppState, build: u64) -> anyhow::Result<()> {
     let dir = app_dir(state);
     let path = dir.join(format!("db-before-{build}.sqlite"));
-    let _ = fs::remove_file(&path);
-    if let Err(e) = sqlx::query("VACUUM INTO ?")
-        .bind(path.to_string_lossy().into_owned())
-        .execute(state.db())
-        .await
-    {
-        tracing::warn!("copie de la base avant mise à jour : {e}");
-    }
+    crate::db::backup(state.db(), &path).await?;
     let mut olds: Vec<(u64, PathBuf)> = fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -45,6 +38,7 @@ async fn backup_db(state: &AppState, build: u64) {
     for (_, p) in olds.into_iter().take(extra) {
         let _ = fs::remove_file(p);
     }
+    Ok(())
 }
 
 /// Échec d'une mise en service.
@@ -78,9 +72,7 @@ pub(super) async fn try_apply(state: &AppState) -> Result<(), ApplyError> {
     }
     let n = pending(state).ok_or_else(|| ApplyError::Failed("aucune version téléchargée en attente".into()))?;
     // Téléchargement en cours : il remplacera `next` (et sa méta).
-    if state.0.app.download.try_lock().is_err() {
-        return Err(ApplyError::Busy);
-    }
+    let _download = state.0.app.download.try_lock().map_err(|_| ApplyError::Busy)?;
     let meta: Option<NextMeta> = setting(state, "app.next")
         .await
         .ok()
@@ -95,7 +87,9 @@ pub(super) async fn try_apply(state: &AppState) -> Result<(), ApplyError> {
     if blocked(state, m.min_image_build) {
         return Err(ApplyError::Refused(blocked_message(state, n, m.min_image_build)));
     }
-    backup_db(state, n).await;
+    backup_db(state, n)
+        .await
+        .map_err(|e| ApplyError::Failed(format!("Sauvegarde SQLite impossible, installation suspendue : {e}")))?;
     let dir = app_dir(state);
     {
         let _g = state.0.app.files.lock().expect("app");
@@ -123,21 +117,64 @@ pub(super) async fn try_apply(state: &AppState) -> Result<(), ApplyError> {
     Ok(())
 }
 
+// Les chemins historiques restent lisibles par le lanceur de l’image.
+// Les deux liens suivent le même pointeur, remplacé par un seul renommage.
 fn swap_in(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
     let p = |n: &str| dir.join(n);
-    let _ = fs::remove_file(p("previous.build"));
-    if p("current").exists() {
-        fs::rename(p("current"), p("previous"))?;
-        if p("current.build").exists() {
-            fs::rename(p("current.build"), p("previous.build"))?;
+    let point = |name: &str, dest: &str| -> std::io::Result<()> {
+        let tmp = p(&format!(".link-{}", uuid::Uuid::new_v4()));
+        symlink(dest, &tmp)?;
+        fs::rename(tmp, p(name))
+    };
+    let slot = |src: &str| -> std::io::Result<String> {
+        let name = format!(".release-{}", uuid::Uuid::new_v4());
+        let d = p(&name);
+        fs::create_dir(&d)?;
+        for (file, suffix) in [("binary", ""), ("build", ".build")] {
+            let original = p(&format!("{src}{suffix}")).canonicalize()?;
+            fs::hard_link(original, d.join(file))?;
+            fs::File::open(d.join(file))?.sync_all()?;
         }
+        fs::File::open(d)?.sync_all()?;
+        Ok(name)
+    };
+    let next = slot("next")?;
+    let old = if p("current").is_file() && p("current.build").is_file() {
+        let old = slot("current")?;
+        point("previous", &format!("{old}/binary"))?;
+        point("previous.build", &format!("{old}/build"))?;
+        point(".active", &old)?;
+        Some(old)
     } else {
-        // Pas de version téléchargée en service : retour arrière = l'image.
-        let _ = fs::remove_file(p("previous"));
-        let _ = fs::remove_file(p("current.build"));
+        for file in ["previous", "previous.build", ".active"] {
+            let _ = fs::remove_file(p(file));
+        }
+        None
+    };
+    point("current", ".active/binary")?;
+    point("current.build", ".active/build")?;
+    fs::File::open(dir)?.sync_all()?;
+    point(".active", &next)?;
+    // Après la bascule le marqueur d’essai doit survivre même si le nettoyage échoue.
+    for f in ["next", "next.build"] {
+        let _ = fs::remove_file(p(f));
     }
-    fs::rename(p("next"), p("current"))?;
-    fs::rename(p("next.build"), p("current.build"))
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name
+                .strip_prefix(".release-")
+                .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
+                && name != next
+                && old.as_ref() != Some(&name)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// Retour à `previous` (sinon à l'image) ; la version quittée est écartée.

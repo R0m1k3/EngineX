@@ -27,6 +27,21 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
     sqlx::query("UPDATE chat_turns SET error='Résultat à vérifier après redémarrage', status='interrupted', completed_at=? WHERE status='inProgress'").bind(now).execute(&mut *tx).await?;
     sqlx::query("UPDATE cron_runs SET status='failed',ended_at=?,output='Interrompu par le redémarrage du serveur' WHERE status='running'").bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
+    for (id, rel, data) in
+        sqlx::query_as::<_, (i64, String, String)>("SELECT id,path,content FROM memory_revisions WHERE pending=1")
+            .fetch_all(&pool)
+            .await?
+    {
+        let published = std::fs::read_to_string(data_dir.join("workspace/memory").join(rel)).is_ok_and(|s| s == data);
+        sqlx::query(if published {
+            "UPDATE memory_revisions SET pending=0 WHERE id=?"
+        } else {
+            "DELETE FROM memory_revisions WHERE id=?"
+        })
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    }
     // Page Tester : un run interrompu par un arrêt du serveur ne reprend pas.
     sqlx::query("UPDATE bench_cases SET status = 'failed', reason = 'serveur redémarré' WHERE status = 'running'")
         .execute(&pool)
@@ -79,10 +94,7 @@ async fn backup_before_pending(
     if dest.exists() {
         return Ok(());
     }
-    sqlx::query("VACUUM INTO ?")
-        .bind(dest.display().to_string())
-        .execute(pool)
-        .await?;
+    backup(pool, &dest).await?;
     tracing::info!("copie de la base avant la migration {first} : {}", dest.display());
     // Les plus anciennes copies sont retirées.
     let mut copies: Vec<_> = std::fs::read_dir(data_dir)?
@@ -94,5 +106,29 @@ async fn backup_before_pending(
     for old in copies.iter().rev().skip(BACKUPS_KEPT) {
         let _ = std::fs::remove_file(old);
     }
+    Ok(())
+}
+
+pub(crate) async fn backup(pool: &SqlitePool, dest: &Path) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let dir = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("dossier de sauvegarde absent"))?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".backup-")
+        .tempfile_in(dir)?
+        .into_temp_path();
+    sqlx::query("VACUUM INTO ?")
+        .bind(tmp.display().to_string())
+        .execute(pool)
+        .await?;
+    let mut copy =
+        sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&tmp).read_only(true)).await?;
+    let checks: Vec<String> = sqlx::query_scalar("PRAGMA quick_check").fetch_all(&mut copy).await?;
+    copy.close().await?;
+    anyhow::ensure!(checks == ["ok"], "copie SQLite invalide");
+    std::fs::File::open(&tmp)?.sync_all()?;
+    tmp.persist(dest)?;
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }

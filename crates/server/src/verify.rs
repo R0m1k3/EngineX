@@ -389,28 +389,43 @@ pub async fn run(state: &AppState, hub: &Arc<Hub>, tid: &str) -> VerifyEnd {
     let attempt = hub.fixes_done() + 1;
     let id = insert(state, &hub.id, tid, attempt, "running", &json!([])).await;
     emit(state, hub, tid, id, "running", attempt, &json!([])).await;
+    let before = snapshots::snapshot(state, &folder, "avant vérification", Default::default()).await;
     let (status, results) = match hub.ready(state).await {
         Err(e) => ("error", vec![json!({"error": e})]),
         Ok((client, cwd)) => run_steps(state, hub, &client, &cwd, &steps, tid, id, attempt).await,
     };
     let results = Value::Array(results);
+    let mut verified = None;
+    if status == "passed"
+        && let Ok(before) = before
+    {
+        let options = snapshots::SnapOpts {
+            base: Some(before.sha.clone()),
+            ..Default::default()
+        };
+        if let Ok(after) = snapshots::snapshot(state, &folder, "après vérification", options).await
+            && after
+                .changes
+                .is_some_and(|c| c["files"] == json!([]) && c["truncated"] == false)
+            && snapshots::set_ref(state, &folder, &snapshots::green_ref(&hub.id), &before.sha)
+                .await
+                .is_ok()
+        {
+            verified = Some(before.sha);
+        } else {
+            tracing::warn!("Vérification {id} réussie sans révision restaurable");
+        }
+    }
+    if let Some(sha) = verified {
+        let _ = sqlx::query("UPDATE verifications SET verified_sha=? WHERE id=? AND status='running'")
+            .bind(sha)
+            .bind(id)
+            .execute(state.db())
+            .await;
+    }
     finish(state, id, status, &results).await;
     hub.verify_end();
     hub.record(state);
-    // La ref `green` est posée avant l'événement : qui voit « passed » peut
-    // revenir à cet instantané tout de suite (course vue en CI).
-    if status == "passed"
-        && let Ok(Some(post)) =
-            sqlx::query_scalar::<_, Option<String>>("SELECT snap_post FROM chat_turns WHERE session_id = ? AND id = ?")
-                .bind(&hub.id)
-                .bind(tid)
-                .fetch_optional(state.db())
-                .await
-                .map(Option::flatten)
-        && let Err(e) = snapshots::set_ref(state, &folder, &snapshots::green_ref(&hub.id), &post).await
-    {
-        tracing::warn!("ref green : {e:#}");
-    }
     emit(state, hub, tid, id, status, attempt, &results).await;
     if matches!(status, "failed" | "error") && i64::from(hub.fixes_done()) >= max_fixes(state).await {
         // Plus de correction automatique : Michael doit regarder.
@@ -567,16 +582,27 @@ async fn finish(state: &AppState, id: i64, status: &str, steps: &Value) {
 }
 
 async fn emit(state: &AppState, hub: &Hub, tid: &str, id: i64, status: &str, attempt: u32, steps: &Value) {
+    let sha = if status == "passed" {
+        sqlx::query_scalar::<_, Option<String>>("SELECT verified_sha FROM verifications WHERE id=? AND status='passed'")
+            .bind(id)
+            .fetch_optional(state.db())
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+    } else {
+        None
+    };
     hub.emit_event(
         "verify",
-        json!({"turn_id": tid, "id": id, "status": status, "attempt": attempt,
+        json!({"turn_id": tid, "id": id, "verified_sha":sha,"status": status, "attempt": attempt,
             "fixes_done": hub.fixes_done(), "max_fixes": max_fixes(state).await, "steps": steps}),
     );
 }
 
 /// Vérifications d'une session, par tour (détail de la session).
 /// `(id, turn_id, attempt, status, steps, started_at, finished_at)`.
-type VerifyRow = (i64, String, i64, String, String, i64, Option<i64>);
+type VerifyRow = (i64, String, i64, String, String, i64, Option<i64>, Option<String>);
 
 pub async fn by_turn(
     state: &AppState,
@@ -584,7 +610,7 @@ pub async fn by_turn(
     ids: &str,
 ) -> Result<std::collections::HashMap<String, Vec<Value>>, ApiError> {
     let rows: Vec<VerifyRow> = sqlx::query_as(
-        "SELECT id, turn_id, attempt, status, steps, started_at, completed_at FROM verifications \
+        "SELECT id, turn_id, attempt, status, steps, started_at, completed_at,verified_sha FROM verifications \
          WHERE session_id = ? AND turn_id IN (SELECT value FROM json_each(?)) ORDER BY id",
     )
     .bind(sid)
@@ -592,9 +618,9 @@ pub async fn by_turn(
     .fetch_all(state.db())
     .await?;
     let mut out: std::collections::HashMap<String, Vec<Value>> = Default::default();
-    for (id, tid, attempt, status, steps, s, c) in rows {
+    for (id, tid, attempt, status, steps, s, c, sha) in rows {
         out.entry(tid.clone()).or_default().push(json!({
-            "id": id, "turn_id": tid, "attempt": attempt, "status": status,
+            "id": id, "turn_id": tid, "verified_sha":sha,"attempt": attempt, "status": status,
             "steps": serde_json::from_str::<Value>(&steps).unwrap_or(Value::Null),
             "started_at": s, "completed_at": c,
         }));

@@ -24,6 +24,7 @@ const GPU_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct SysCache {
+    measured_at: Option<i64>,
     llama: Option<(Instant, LlamaInfo)>,
     gpus: Option<(Instant, Result<Vec<Gpu>, String>)>,
 }
@@ -88,32 +89,76 @@ pub async fn system(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let cfg = state.config();
     let (bin, origin) = current_bin(&state).await?;
+    let force = q.refresh.as_deref().is_some_and(|v| matches!(v, "1" | "true"));
+    let fresh = |cache: &SysCache| {
+        let llama = cache
+            .llama
+            .as_ref()
+            .is_some_and(|(t, l)| t.elapsed() < LLAMA_TTL && l.bin == bin.display().to_string());
+        let gpu = cache.gpus.as_ref().is_some_and(|(t, _)| t.elapsed() < GPU_TTL);
+        (llama, gpu)
+    };
     let mut cache = state.0.sys_cache.lock().await;
-    if q.refresh.as_deref().is_some_and(|v| v == "1" || v == "true") {
-        *cache = SysCache::default();
+    if force || fresh(&cache) != (true, true) {
+        let first = cache
+            .llama
+            .as_ref()
+            .is_none_or(|(_, l)| l.bin != bin.display().to_string());
+        drop(cache);
+        let lock = state.0.probe_lock.clone();
+        let lease = if first || force {
+            Some(lock.lock_owned().await)
+        } else {
+            lock.try_lock_owned().ok()
+        };
+        if let Some(lease) = lease {
+            let (llama, gpu) = fresh(&*state.0.sys_cache.lock().await);
+            let st = state.clone();
+            let bin = bin.clone();
+            let smi = cfg.nvidia_smi.clone();
+            let task = tokio::spawn(async move {
+                let _lease = lease;
+                let (l, g) = tokio::join!(
+                    async {
+                        if force || !llama {
+                            Some(read_llama(&bin).await)
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if force || !gpu {
+                            Some(read_gpus(&smi).await)
+                        } else {
+                            None
+                        }
+                    }
+                );
+                let mut c = st.0.sys_cache.lock().await;
+                if let Some(l) = l {
+                    c.llama = Some((Instant::now(), l))
+                }
+                if let Some(g) = g {
+                    c.gpus = Some((Instant::now(), g));
+                    c.measured_at = Some(crate::state::now())
+                }
+            });
+            if first || force {
+                task.await.map_err(anyhow::Error::from)?;
+            }
+        }
+        cache = state.0.sys_cache.lock().await;
     }
-    let now = Instant::now();
-    if !cache
-        .llama
-        .as_ref()
-        .is_some_and(|(t, l)| now.duration_since(*t) < LLAMA_TTL && l.bin == bin.display().to_string())
-    {
-        cache.llama = Some((now, read_llama(&bin).await));
-    }
-    if !cache
-        .gpus
-        .as_ref()
-        .is_some_and(|(t, _)| now.duration_since(*t) < GPU_TTL)
-    {
-        cache.gpus = Some((now, read_gpus(&cfg.nvidia_smi).await));
-    }
+    let measured_at = cache.measured_at;
     let llama = cache.llama.as_ref().map(|(_, l)| l.clone());
     let (gpus, gpus_error) = match cache.gpus.as_ref().map(|(_, g)| g.clone()) {
         Some(Ok(g)) => (g, None),
         Some(Err(e)) => (Vec::new(), Some(e)),
         None => (Vec::new(), None),
     };
+    drop(cache);
     Ok(Json(serde_json::json!({
+        "measured_at":measured_at,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": state.0.started.elapsed().as_secs(),
         "ram_available_mib": available_ram_mib().await,

@@ -297,10 +297,27 @@ async fn call(
         .await
         .map_err(|e| ApiError::Git("forge_error", state.masker().mask(&e.to_string()).into_owned()))?;
     let status = res.status().as_u16();
-    let text = res
-        .text()
+    let mut res = res;
+    let limit = if accept_diff { MAX_DIFF + 1 } else { 8 << 20 };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res
+        .chunk()
         .await
-        .map_err(|e| ApiError::Git("forge_error", e.to_string()))?;
+        .map_err(|e| ApiError::Git("forge_error", e.to_string()))?
+    {
+        let n = chunk.len().min(limit - bytes.len());
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() == limit {
+            if !accept_diff {
+                return Err(ApiError::Git(
+                    "forge_error",
+                    "Réponse de la forge trop volumineuse".into(),
+                ));
+            }
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok((status, text))
 }
 
