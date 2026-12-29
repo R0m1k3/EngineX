@@ -78,6 +78,9 @@ impl Drop for Reservation {
 /// Réserve le créneau de tâche (409 si une tâche tourne déjà). Toujours
 /// avant la porte de service, jamais l'inverse.
 pub(crate) fn begin_job(state: &AppState, kind: &'static str, tag: &str) -> Result<Reservation, ApiError> {
+    if kind != "stop" && state.0.stop_pending.load(Ordering::SeqCst) {
+        return Err(ApiError::JobRunning);
+    }
     let mut g = state.0.engine_job.lock().expect("job");
     if g.as_ref().is_some_and(|j| !j.finished) {
         return Err(ApiError::JobRunning);
@@ -161,7 +164,7 @@ pub fn effective_ctx(state: &AppState, preset_id: i64, preset_ctx: u64) -> u64 {
 pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
     let p = presets::preset(state, id).await?;
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
-    state.queue().note_launch(id, s.parallel);
+    let epoch = *state.0.stop_epoch.borrow();
     let m = models::model(state, p.model_id).await?;
     if state.0.stores.moving(m.id) {
         return Err(ApiError::Invalid(format!("{} est en cours de déplacement.", m.file)));
@@ -254,6 +257,14 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
     let argv = build_argv(&s, &l);
     let fallback_argv = fallback_argv(&s, &l);
     let env = launch_env(&s, &l, gpus);
+    if !model.is_file() || mmproj.as_ref().is_some_and(|p| !p.is_file()) || !bin.is_file() {
+        return Err(ApiError::Invalid(
+            "Fichier du modèle, projecteur ou moteur absent.".into(),
+        ));
+    }
+    if state.0.stop_pending.load(Ordering::SeqCst) || epoch != *state.0.stop_epoch.borrow() {
+        return Err(ApiError::EngineNotReady);
+    }
     *state.0.probe.lock().expect("sonde") = None;
     state
         .supervisor()
@@ -267,13 +278,19 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
             fallback_argv,
         })
         .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+    state.queue().note_launch(id, s.parallel);
+    Ok(())
 }
 
 /// Attend la fin du chargement : `true` si prêt.
 pub(crate) async fn wait_loaded(state: &AppState) -> bool {
     let mut rx = state.supervisor().subscribe();
-    let r = tokio::time::timeout(
+    let mut stopped = state.0.stop_epoch.subscribe();
+    if state.0.stop_pending.load(Ordering::SeqCst) {
+        return false;
+    }
+    let wait = tokio::time::timeout(
         LOAD_LIMIT + Duration::from_secs(30),
         rx.wait_for(|s| {
             matches!(
@@ -281,8 +298,8 @@ pub(crate) async fn wait_loaded(state: &AppState) -> bool {
                 EngineState::Ready { .. } | EngineState::Failed { .. } | EngineState::Stopped
             )
         }),
-    )
-    .await;
+    );
+    let r = tokio::select! {r=wait=>r,_=stopped.changed()=>return false};
     matches!(r, Ok(Ok(s)) if matches!(*s, EngineState::Ready { .. }))
 }
 
@@ -315,6 +332,9 @@ fn watch_engine(state: &AppState) {
                         .iter()
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
+                    if rx.has_changed().unwrap_or(true) {
+                        continue;
+                    }
                     *s.0.probe.lock().expect("sonde") = Some(EngineProbe {
                         preset_id,
                         n_ctx,
@@ -416,12 +436,17 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
         }
         Origin::Env => {}
     }
+    if let Some(epoch) = setting(state, "engine.stop_epoch").await? {
+        state.0.stop_epoch.send_replace(epoch.parse()?);
+    }
     if let Some(id) = presets::active_id(state).await.map_err(|e| anyhow::anyhow!("{e}"))? {
+        let reservation = begin_job(state, "activate", &id.to_string())?;
         // Chargement en fond, porte prise : le serveur démarre tout de suite et
         // les requêtes /v1 attendent la fin du chargement.
         let gate = state.serve_gate().clone().write_owned().await;
         let s = state.clone();
         tokio::spawn(async move {
+            let _job = reservation;
             let _gate = gate;
             match launch(&s, id).await {
                 Ok(()) => {
@@ -514,19 +539,44 @@ pub async fn force(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
 
 /// Arrêt du moteur : tâche en fond qui attend la fin des requêtes en cours.
 pub async fn stop(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let reservation = begin_job(&state, "stop", "")?;
-    let s = state.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let _gate = take_gate(&s).await;
-        s.supervisor().stop(false).await;
-        let r = set_setting(&s, "preset.active", None)
-            .await
-            .map(|_| "moteur arrêté".to_string())
-            .map_err(|e| e.to_string());
-        end_job(&s, r);
-        drop(reservation);
+        let command = state.0.command.lock().await;
+        state.0.stop_pending.store(true, Ordering::SeqCst);
+        state.0.stop_epoch.send_modify(|e| *e += 1);
+        state.abort_v1();
+        let epoch = *state.0.stop_epoch.borrow();
+        let record=async {
+            let mut db=state.db().begin().await?;
+            sqlx::query("DELETE FROM settings WHERE key='preset.active'").execute(&mut *db).await?;
+            sqlx::query("INSERT INTO settings(key,value) VALUES('engine.stop_epoch',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(epoch.to_string()).execute(&mut *db).await?;
+            db.commit().await
+        }.await;
+        let saved = record.is_ok();
+        let _ = tx.send(record);
+        drop(command);
+        let _job = loop {
+            if let Ok(job) = begin_job(&state, "stop", "") {
+                break job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let _gate = take_gate(&state).await;
+        let exited = state.supervisor().stop(false).await;
+        if exited && saved && epoch == *state.0.stop_epoch.borrow() {
+            state.0.stop_pending.store(false, Ordering::SeqCst)
+        }
+        end_job(
+            &state,
+            if exited && saved {
+                Ok("Moteur arrêté".into())
+            } else {
+                Err("Arrêt ou enregistrement non confirmé. Réessayez l’arrêt.".into())
+            },
+        );
     });
-    Ok(Json(json!({ "started": true })))
+    rx.await.map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"started":true})))
 }
 
 #[derive(Deserialize)]

@@ -46,6 +46,7 @@ struct TurnState {
     id: Option<String>,
     user: Value,
     user_stored: bool,
+    preset: Option<i64>,
     /// Éléments démarrés ou terminés, dans l'ordre d'arrivée.
     items: Vec<Value>,
     partial: BTreeMap<String, Map<String, Value>>,
@@ -157,6 +158,9 @@ struct HubState {
 
 pub struct Hub {
     pub id: String,
+    pub(crate) admission: tokio::sync::Mutex<()>,
+    cursor: Mutex<u64>,
+    stream_id: String,
     tx: broadcast::Sender<Event>,
     st: Mutex<HubState>,
     start: tokio::sync::Mutex<()>,
@@ -172,6 +176,9 @@ pub fn hub(state: &AppState, session_id: &str) -> Arc<Hub> {
         .or_insert_with(|| {
             Arc::new(Hub {
                 id: session_id.to_string(),
+                admission: tokio::sync::Mutex::new(()),
+                cursor: Mutex::new(0),
+                stream_id: uuid::Uuid::new_v4().to_string(),
                 tx: broadcast::channel(1024).0,
                 st: Mutex::new(HubState {
                     sandbox: ("stopped".into(), None),
@@ -262,6 +269,13 @@ impl Hub {
     }
 
     fn emit(&self, name: &'static str, data: Value) {
+        let mut seq = self.cursor.lock().expect("curseur");
+        *seq += 1;
+        let mut data = data;
+        if data.is_object() {
+            data["sequence"] = json!(*seq);
+            data["stream_id"] = json!(self.stream_id);
+        }
         let _ = self.tx.send(Event { name, data });
     }
 
@@ -343,7 +357,9 @@ impl Hub {
     /// `Err` : chargement du modèle impossible ou tour retiré de la file.
     async fn take_lease(self: &Arc<Self>, state: &AppState) -> Result<(), String> {
         let row = sessions::row(state, &self.id).await.ok();
+        let pinned = self.st.lock().expect("verrou").turn.as_ref().and_then(|t| t.preset);
         let want = match &row {
+            _ if pinned.is_some() => pinned,
             Some(r) => sessions::preset_for(state, r).await,
             None => None,
         };
@@ -600,6 +616,7 @@ impl Hub {
             .map(|r| json!({"rid": r.rid, "method": r.method, "params": r.params}))
             .collect();
         json!({
+            "sequence": *self.cursor.lock().expect("curseur"),"stream_id":self.stream_id,
             "session": session,
             "sandbox": {"state": st.sandbox.0, "detail": st.sandbox.1},
             "turn": turn,
@@ -610,6 +627,15 @@ impl Hub {
 
     /// Ouvre un tour (refus si un tour tourne déjà).
     pub fn begin(&self, user: Value, origin: &'static str) -> Result<(), ApiError> {
+        let _admission = self.admission.try_lock().map_err(|_| ApiError::TurnInProgress)?;
+        self.open_turn(user, origin, None)
+    }
+
+    pub(crate) fn begin_admitted(&self, user: Value, origin: &'static str, preset: i64) -> Result<(), ApiError> {
+        self.open_turn(user, origin, Some(preset))
+    }
+
+    fn open_turn(&self, user: Value, origin: &'static str, preset: Option<i64>) -> Result<(), ApiError> {
         let mut st = self.st.lock().expect("verrou");
         if st.turn.is_some() {
             return Err(ApiError::TurnInProgress);
@@ -623,7 +649,8 @@ impl Hub {
         st.turn = Some(TurnState {
             id: None,
             user: user.clone(),
-            user_stored: false,
+            user_stored: preset.is_some(),
+            preset,
             items: Vec::new(),
             partial: BTreeMap::new(),
             streams: HashMap::new(),
@@ -802,7 +829,15 @@ impl Hub {
         {
             t.user["note"] = json!(n);
         }
-        let first = sessions::item_count(&state, &self.id).await.unwrap_or(1) == 0;
+        let (admitted, uid) = self
+            .st
+            .lock()
+            .expect("verrou")
+            .turn
+            .as_ref()
+            .map(|t| (t.user_stored, t.user["id"].as_str().unwrap_or("").to_string()))
+            .unwrap_or_default();
+        let first = sessions::item_count(&state, &self.id).await.ok() == Some(i64::from(admitted));
         if let Err(e) = self.store_user(&state).await {
             self.fail_turn(&state, &format!("base de données : {e}")).await;
             return;
@@ -856,6 +891,20 @@ impl Hub {
                 .and_then(|r| r.effort.clone())
                 .unwrap_or_else(|| "medium".into())
         };
+        if admitted
+            && !sqlx::query(
+                "UPDATE turn_requests SET phase='sending' WHERE session_id=? AND item_id=? AND phase='queued'",
+            )
+            .bind(&self.id)
+            .bind(&uid)
+            .execute(state.db())
+            .await
+            .is_ok_and(|r| r.rows_affected() == 1)
+        {
+            self.fail_turn(&state, "Impossible de confirmer l’envoi. Aucune commande transmise.")
+                .await;
+            return;
+        }
         match client
             .request("turn/start", types::turn_start(&thread_id, input, policy, &effort))
             .await
@@ -1413,7 +1462,7 @@ impl Hub {
         if let Some(field) = stream_field(method) {
             let item_id = params["itemId"].as_str().unwrap_or("").to_string();
             let delta = params["delta"].as_str().unwrap_or("").to_string();
-            let out = {
+            {
                 let mut st = self.st.lock().expect("verrou");
                 st.last_activity = Instant::now();
                 let Some(t) = st.turn.as_mut() else { return };
@@ -1425,13 +1474,13 @@ impl Hub {
                 if !out.is_empty() {
                     append_partial(t.partial.entry(item_id).or_default(), field, &out);
                 }
-                out
-            };
-            if out.is_empty() {
-                return;
+
+                if out.is_empty() {
+                    return;
+                }
+                params["delta"] = json!(out);
+                self.emit("codex", json!({"method": method, "params": params}));
             }
-            params["delta"] = json!(out);
-            self.emit("codex", json!({"method": method, "params": params}));
             return;
         }
         masker.mask_json(&mut params);

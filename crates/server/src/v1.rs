@@ -7,6 +7,7 @@
 //! porte de service en lecture jusqu'à la fin de son flux : un chargement de
 //! llama-server ne la coupe jamais, et elle ne part que si le moteur est prêt.
 
+use std::time::Duration;
 use std::{collections::BTreeMap, convert::Infallible, net::SocketAddr, time::Instant};
 
 use axum::{
@@ -315,7 +316,11 @@ async fn send(tx: &Tx, events: Vec<Event>, outcome: &mut Option<String>) -> bool
                 .and_then(Value::as_str)
                 .map(str::to_string);
         }
-        if tx.send(Ok(Bytes::from(e.to_sse()))).await.is_err() {
+        if tx
+            .send_timeout(Ok(Bytes::from(e.to_sse())), Duration::from_secs(30))
+            .await
+            .is_err()
+        {
             return false;
         }
     }
@@ -353,7 +358,7 @@ async fn wait_slot(
             _ = tx.closed() => return Ok(None),
             _ = tokio::time::sleep(t.keepalive.min(left)) => {
                 if Instant::now() < deadline
-                    && tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err()
+                    && tx.send_timeout(Ok(Bytes::from(tr.keepalive().to_sse())),Duration::from_secs(30)).await.is_err()
                 {
                     return Ok(None);
                 }
@@ -379,7 +384,7 @@ async fn wait_gate(state: &AppState, tx: &Tx, tr: &mut Translator) -> Result<Opt
             _ = tx.closed() => return Ok(None),
             _ = tokio::time::sleep(t.keepalive.min(left)) => {
                 if Instant::now() < deadline
-                    && tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err()
+                    && tx.send_timeout(Ok(Bytes::from(tr.keepalive().to_sse())),Duration::from_secs(30)).await.is_err()
                 {
                     return Ok(None);
                 }
@@ -607,6 +612,7 @@ async fn relay_responses(
         r = relay_served(state, tx, tr, raw, log, outcome) => Some(r),
         _ = abort.changed() => None,
     };
+    drop(_served);
     match served {
         Some(r) => r,
         None => send(tx, tr.fail("server_error", ABORTED), outcome).await,
@@ -730,12 +736,14 @@ async fn stream_llama(
     let keepalive = state.config().timings.keepalive;
     let req = state.0.http.post(chat_url(state)).json(body).send();
     tokio::pin!(req);
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     let res = loop {
         tokio::select! {
+            _=tokio::time::sleep_until(deadline)=>return Sent::from(send(tx,tr.fail("server_error","Aucune réponse du moteur en 10 minutes"),outcome).await),
             r = &mut req => break r,
             _ = tx.closed() => return Sent::Gone,
             _ = tokio::time::sleep(keepalive) => {
-                if tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err() {
+                if tx.send_timeout(Ok(Bytes::from(tr.keepalive().to_sse())),Duration::from_secs(30)).await.is_err() {
                     return Sent::Gone;
                 }
             }
@@ -772,12 +780,17 @@ async fn stream_llama(
     let mut done = false;
     'read: loop {
         let next = tokio::select! {
+            _=tokio::time::sleep_until(deadline)=>return Sent::from(send(tx,tr.fail("server_error","Le moteur ne produit plus de contenu"),outcome).await),
             n = tokio::time::timeout(keepalive, stream.next()) => n,
             _ = tx.closed() => return Sent::Gone,
         };
         let chunk = match next {
             Err(_) => {
-                if tx.send(Ok(Bytes::from(tr.keepalive().to_sse()))).await.is_err() {
+                if tx
+                    .send_timeout(Ok(Bytes::from(tr.keepalive().to_sse())), Duration::from_secs(30))
+                    .await
+                    .is_err()
+                {
                     return Sent::Gone;
                 }
                 continue;
@@ -789,6 +802,16 @@ async fn stream_llama(
             }
             Ok(Some(Ok(c))) => c,
         };
+        if buf.len() + chunk.len() > 8 << 20 {
+            return Sent::from(
+                send(
+                    tx,
+                    tr.fail("server_error", "Fragment de réponse trop volumineux"),
+                    outcome,
+                )
+                .await,
+            );
+        }
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -803,6 +826,16 @@ async fn stream_llama(
             }
             match serde_json::from_str::<Value>(data) {
                 Ok(v) => {
+                    if v.pointer("/choices/0/delta")
+                        .and_then(Value::as_object)
+                        .is_some_and(|d| {
+                            d.values().any(|a| {
+                                a.as_str().is_some_and(|s| !s.is_empty()) || a.as_array().is_some_and(|a| !a.is_empty())
+                            })
+                        })
+                    {
+                        deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                    }
                     if !send(tx, tr.push_chunk(&v), outcome).await {
                         return Sent::Gone;
                     }
@@ -909,7 +942,8 @@ pub async fn chat_completions(
     };
     let streamed = req.get("stream").and_then(Value::as_bool) == Some(true);
     let sent = tokio::select! {
-        r = state.0.http.post(chat_url(&state)).json(&req).send() => Some(r),
+        r = state.0.http.post(chat_url(&state)).json(&req).timeout(Duration::from_secs(2400)).send() => Some(r),
+        _=tokio::time::sleep(Duration::from_secs(600))=>return V1Error::new(StatusCode::GATEWAY_TIMEOUT,"server_error","Aucune réponse du moteur").into_response(),
         _ = abort.changed() => None,
     };
     let res = match sent {
@@ -953,12 +987,14 @@ pub async fn chat_completions(
     tokio::spawn(async move {
         let _served = served;
         let mut stream = res.bytes_stream();
+        let mut progress = tokio::time::Instant::now() + Duration::from_secs(600);
         let mut outcome = "fin";
         // Débit et jetons : lus au passage dans les derniers événements SSE.
         let mut pending = Vec::<u8>::new();
         let (mut usage, mut timings) = (None::<Value>, None::<Value>);
         loop {
             let next = tokio::select! {
+                _=tokio::time::sleep_until(progress)=>{outcome="moteur silencieux";break}
                 n = stream.next() => n,
                 _ = tx.closed() => { outcome = "client parti"; break }
                 _ = abort.changed() => { outcome = "interrompu"; break }
@@ -971,6 +1007,9 @@ pub async fn chat_completions(
                         let Some(data) = line.strip_prefix(b"data: ") else {
                             continue;
                         };
+                        if data.windows(7).any(|w| w == b"\"delta\"") {
+                            progress = tokio::time::Instant::now() + Duration::from_secs(180);
+                        }
                         if !(data.windows(9).any(|w| w == b"\"timings\"") || data.windows(7).any(|w| w == b"\"usage\""))
                         {
                             continue;
@@ -987,7 +1026,8 @@ pub async fn chat_completions(
                     if pending.len() > 1 << 20 {
                         pending.clear();
                     }
-                    if tx.send(Ok(b)).await.is_err() {
+                    if tokio::select! { _=abort.changed()=>true, r=tx.send_timeout(Ok(b),Duration::from_secs(30))=>r.is_err() }
+                    {
                         outcome = "client parti";
                         break;
                     }

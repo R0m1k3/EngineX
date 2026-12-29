@@ -236,7 +236,9 @@ impl Supervisor {
     /// que le processus tourne ; l'état passe ensuite seul à `Ready` ou `Failed`.
     pub async fn start(&self, mut spec: LaunchSpec) -> Result<(), String> {
         if self.0.running.lock().await.is_some() {
-            self.stop(true).await;
+            if !self.stop(true).await {
+                return Err("Arrêt du processus précédent non confirmé".into());
+            }
         }
         let generation = self.0.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.logs.lock().expect("logs").clear();
@@ -266,25 +268,28 @@ impl Supervisor {
 
     /// Arrête llama-server : SIGTERM au groupe, puis SIGKILL. Avec `wait_vram`,
     /// attend aussi que la VRAM soit rendue (changement de preset).
-    pub async fn stop(&self, wait_vram: bool) {
+    pub async fn stop(&self, wait_vram: bool) -> bool {
+        let mut running = self.0.running.lock().await;
         self.0.generation.fetch_add(1, Ordering::SeqCst);
-        let Some(mut r) = self.0.running.lock().await.take() else {
+        let Some(r) = running.as_mut() else {
             self.0.state.send_replace(EngineState::Stopped);
-            return;
+            return true;
         };
         self.0.state.send_replace(EngineState::Stopping);
         signal_group(r.pid, libc::SIGTERM);
-        if tokio::time::timeout(TERM_GRACE, r.child.wait()).await.is_err() {
-            signal_group(r.pid, libc::SIGKILL);
-            let _ = tokio::time::timeout(EXIT_WAIT, r.child.wait()).await;
-        }
-        // Le groupe entier (sous-processus éventuels).
+        let exited = matches!(tokio::time::timeout(TERM_GRACE, r.child.wait()).await, Ok(Ok(_)));
         signal_group(r.pid, libc::SIGKILL);
+        if !exited && !matches!(tokio::time::timeout(EXIT_WAIT, r.child.wait()).await, Ok(Ok(_))) {
+            self.log_line("[enginex] sortie du processus non confirmée".into());
+            return false;
+        }
+        *running = None;
         if wait_vram {
             self.wait_vram_settled().await;
         }
         self.log_line("[enginex] arrêté".into());
         self.0.state.send_replace(EngineState::Stopped);
+        true
     }
 
     async fn wait_vram_settled(&self) {
@@ -334,7 +339,11 @@ impl Supervisor {
                 if !self.current(generation) {
                     return;
                 }
-                self.0.running.lock().await.take();
+                let mut running = self.0.running.lock().await;
+                if !self.current(generation) {
+                    return;
+                }
+                running.take();
                 let last_lines = self.logs(20);
                 // Repli « sans spéculatif » seulement si le moteur n'a jamais
                 // été prêt : un plantage en service (CUDA, mémoire) n'accuse
@@ -350,7 +359,7 @@ impl Supervisor {
                     match self.spawn_child(&spec) {
                         Ok(r) => {
                             pid = r.pid;
-                            *self.0.running.lock().await = Some(r);
+                            *running = Some(r);
                             started = Instant::now();
                             moved = started;
                             mark = (0, 0);
@@ -376,7 +385,14 @@ impl Supervisor {
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
+            if !self.current(generation) {
+                return;
+            }
             if ok {
+                let _guard = self.0.running.lock().await;
+                if !self.current(generation) {
+                    return;
+                }
                 ready = true;
                 if let Some((k, why)) = retried.take() {
                     self.0.no_spec.lock().expect("repli").insert(k, why);
@@ -414,7 +430,9 @@ impl Supervisor {
                         gib(mark.0),
                         gib(spec.model_bytes),
                     ));
-                    self.stop(false).await;
+                    if !self.stop(false).await {
+                        return;
+                    }
                     self.0.state.send_replace(EngineState::Failed {
                         preset_id: spec.preset_id,
                         cause: "délai de chargement dépassé".into(),

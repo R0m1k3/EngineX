@@ -203,6 +203,7 @@ impl Queue {
         on_wait: &(dyn Fn(Option<Value>) + Send + Sync),
         cancel: impl std::future::Future<Output = ()>,
     ) -> Result<Lease, String> {
+        let mut stopped = state.0.stop_epoch.subscribe();
         tokio::pin!(cancel);
         let ticket = {
             let mut g = self.inner.lock().expect("file");
@@ -234,6 +235,10 @@ impl Queue {
         let mut leave = Leave(self, ticket, false);
         let mut shown: Option<Value> = None;
         loop {
+            if stopped.has_changed().unwrap_or(true) || state.0.stop_pending.load(Ordering::SeqCst) {
+                on_wait(None);
+                return Err("Arrêt du moteur demandé".into());
+            }
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -289,6 +294,7 @@ impl Queue {
             }
             tokio::select! {
                 _ = &mut notified => {}
+                _ = stopped.changed()=>{on_wait(None);return Err("Arrêt du moteur demandé".into())}
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = &mut cancel => {
                     on_wait(None);
@@ -425,10 +431,12 @@ pub async fn hold_session(
                 // Le GPU ne sert à rien pendant qu'on attend Michael.
                 lease = None;
             } else if lease.is_none() {
-                let mut a = ask.clone();
-                a.priority = USER;
-                a.preset = None;
-                match state.queue().acquire(&state, a, &|_| {}, std::future::pending()).await {
+                let cancel = async {
+                    while hub.busy() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                match state.queue().acquire(&state, ask.clone(), &|_| {}, cancel).await {
                     Ok(l) => lease = Some(l),
                     Err(_) => return,
                 }

@@ -59,12 +59,20 @@ pub async fn default_id(state: &AppState) -> Result<Option<i64>, ApiError> {
 
 /// Charge `id` : porte prise avant de changer de preset (les requêtes en
 /// cours finissent sur l'ancien, les suivantes attendent le nouveau).
-async fn load(s: &AppState, id: i64, name: &str) -> Result<String, String> {
+async fn load(s: &AppState, id: i64, name: &str, epoch: u64) -> Result<String, String> {
     let _gate = engine_api::take_gate(s).await;
+    if epoch != *s.0.stop_epoch.borrow() {
+        return Err("Arrêt demandé".into());
+    }
+    engine_api::launch(s, id).await.map_err(|e| e.to_string())?;
+    let command = s.0.command.lock().await;
+    if epoch != *s.0.stop_epoch.borrow() {
+        return Err("Arrêt demandé".into());
+    }
     set_setting(s, "preset.active", Some(&id.to_string()))
         .await
         .map_err(|e| e.to_string())?;
-    engine_api::launch(s, id).await.map_err(|e| e.to_string())?;
+    drop(command);
     if engine_api::wait_loaded(s).await {
         Ok(format!("preset « {name} » chargé"))
     } else {
@@ -78,6 +86,7 @@ async fn load(s: &AppState, id: i64, name: &str) -> Result<String, String> {
 /// Chargement demandé par la file d'attente (session sur un autre preset) :
 /// attend la fin d'une autre opération du moteur (10 min au plus).
 pub async fn load_for_queue(state: &AppState, id: i64) -> Result<(), String> {
+    let epoch = *state.0.stop_epoch.borrow();
     let p = preset(state, id).await.map_err(|e| format!("preset {id} : {e}"))?;
     // Moteur arrêté par Michael : rien ne se charge tout seul.
     if active_id(state).await.ok().flatten().is_none() {
@@ -88,13 +97,16 @@ pub async fn load_for_queue(state: &AppState, id: i64) -> Result<(), String> {
         if let Ok(g) = engine_api::begin_job(state, "activate", &id.to_string()) {
             break g;
         }
+        if epoch != *state.0.stop_epoch.borrow() {
+            return Err("Arrêt demandé".into());
+        }
         if std::time::Instant::now() >= deadline {
             return Err("le moteur est occupé (téléchargement, mise à jour…)".into());
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     };
     tracing::info!("file : chargement du preset « {} »", p.name);
-    let r = load(state, id, &p.name).await;
+    let r = load(state, id, &p.name, epoch).await;
     engine_api::end_job(state, r.clone());
     r.map(|_| ()).map_err(|e| format!("chargement de « {} » : {e}", p.name))
 }
@@ -477,6 +489,7 @@ pub async fn activate(
     UrlPath(id): UrlPath<i64>,
     ApiJson(b): ApiJson<ActivateBody>,
 ) -> Result<Json<Value>, ApiError> {
+    let epoch = *state.0.stop_epoch.borrow();
     let p = preset(&state, id).await?;
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     let m: ModelRow = models::model(&state, p.model_id).await?;
@@ -491,7 +504,7 @@ pub async fn activate(
     }
     let s = state.clone();
     tokio::spawn(async move {
-        let r = load(&s, id, &p.name).await;
+        let r = load(&s, id, &p.name, epoch).await;
         engine_api::end_job(&s, r);
         std::mem::drop(reservation);
     });

@@ -449,14 +449,16 @@ pub async fn get(
     let more = items.len() as i64 > limit;
     items.truncate(limit as usize);
     items.reverse();
+    let ids = serde_json::to_string(&items.iter().filter_map(|x| x.0.as_ref()).collect::<Vec<_>>())?;
     let turns: Vec<TurnRow> = sqlx::query_as(
         "SELECT id, status, error, usage, started_at, completed_at, origin, snap_pre, snap_post, changes \
-         FROM chat_turns WHERE session_id = ? ORDER BY started_at, rowid",
+         FROM chat_turns WHERE session_id = ? AND id IN (SELECT value FROM json_each(?)) ORDER BY started_at, rowid",
     )
     .bind(&id)
+    .bind(&ids)
     .fetch_all(state.db())
     .await?;
-    let mut verifs = verify::by_turn(&state, &id).await?;
+    let mut verifs = verify::by_turn(&state, &id, &ids).await?;
     let green: Option<String> = sqlx::query_scalar(
         "SELECT turn_id FROM verifications WHERE session_id = ? AND status = 'passed' ORDER BY id DESC LIMIT 1",
     )
@@ -624,6 +626,7 @@ pub(crate) async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
 
 #[derive(Deserialize)]
 pub struct TurnBody {
+    client_id: Option<String>,
     #[serde(default)]
     text: String,
     #[serde(default)]
@@ -635,8 +638,11 @@ pub async fn post_turn(
     UrlPath(id): UrlPath<String>,
     ApiJson(b): ApiJson<TurnBody>,
 ) -> Result<Response, ApiError> {
-    start_turn(&state, &id, b.text.trim(), b.attachments, "user").await?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response())
+    // Une coupure de la réponse HTTP ne doit pas abandonner une admission en cours.
+    let item = tokio::spawn(async move { admit(&state, &id, b, "user").await })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true,"item_id":item }))).into_response())
 }
 
 /// Lance un tour (message de Michael, ou consigne d'un cron) : contrôles,
@@ -648,11 +654,30 @@ pub async fn start_turn(
     attachments: Vec<String>,
     origin: &'static str,
 ) -> Result<(), ApiError> {
+    admit(
+        state,
+        id,
+        TurnBody {
+            text: text.into(),
+            attachments,
+            client_id: None,
+        },
+        origin,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) -> Result<String, ApiError> {
+    use sha2::{Digest, Sha256};
     let state = state.clone();
-    let b = TurnBody {
-        text: text.to_string(),
-        attachments,
-    };
+    let client = b.client_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if client.is_empty()
+        || client.len() > 128
+        || !client.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    {
+        return Err(ApiError::BadRequest);
+    }
     let id = id.to_string();
     let r = row(&state, &id).await?;
     let text = b.text.trim().to_string();
@@ -660,6 +685,22 @@ pub async fn start_turn(
         return Err(ApiError::BadRequest);
     }
     let hub = bridge::hub(&state, &id);
+    let _admission = hub.admission.lock().await;
+    let fingerprint = Sha256::digest(serde_json::to_vec(&(&text, &b.attachments))?).to_vec();
+    if let Some((item, prior)) = sqlx::query_as::<_, (String, Vec<u8>)>(
+        "SELECT item_id,fingerprint FROM turn_requests WHERE session_id=? AND client_id=?",
+    )
+    .bind(&id)
+    .bind(&client)
+    .fetch_optional(state.db())
+    .await?
+    {
+        return if prior == fingerprint {
+            Ok(item)
+        } else {
+            Err(ApiError::ChangedSince)
+        };
+    }
     // Un tour de mémoire de fin de session cède la place au message de Michael.
     if hub.running() && !hub.preempt_memory_turn().await {
         return Err(ApiError::TurnInProgress);
@@ -709,9 +750,16 @@ pub async fn start_turn(
         "text": masker.mask(&text),
         "images": images,
     });
-    hub.begin(user, origin)?;
-    tokio::spawn(hub.run_turn(state.clone(), text, b.attachments));
-    Ok(())
+    let item = user["id"].as_str().expect("identifiant").to_owned();
+    let mut tx = state.db().begin().await?;
+    sqlx::query("INSERT INTO turn_requests(session_id,client_id,item_id,fingerprint,preset_id,origin,created_at) VALUES(?,?,?,?,?,?,?)")
+        .bind(&id).bind(client).bind(&item).bind(fingerprint).bind(want).bind(origin).bind(now()).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO chat_items(session_id,item_id,seq,kind,data) VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM chat_items WHERE session_id=?1),'userMessage',?3)")
+        .bind(&id).bind(&item).bind(user.to_string()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    hub.begin_admitted(user, origin, want)?;
+    tokio::spawn(hub.clone().run_turn(state.clone(), text, b.attachments));
+    Ok(item)
 }
 
 /// Limite `sandbox.max` : la plus ancienne sandbox inactive est arrêtée,

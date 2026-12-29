@@ -578,12 +578,17 @@ async fn emit(state: &AppState, hub: &Hub, tid: &str, id: i64, status: &str, att
 /// `(id, turn_id, attempt, status, steps, started_at, finished_at)`.
 type VerifyRow = (i64, String, i64, String, String, i64, Option<i64>);
 
-pub async fn by_turn(state: &AppState, sid: &str) -> Result<std::collections::HashMap<String, Vec<Value>>, ApiError> {
+pub async fn by_turn(
+    state: &AppState,
+    sid: &str,
+    ids: &str,
+) -> Result<std::collections::HashMap<String, Vec<Value>>, ApiError> {
     let rows: Vec<VerifyRow> = sqlx::query_as(
         "SELECT id, turn_id, attempt, status, steps, started_at, completed_at FROM verifications \
-         WHERE session_id = ? ORDER BY id",
+         WHERE session_id = ? AND turn_id IN (SELECT value FROM json_each(?)) ORDER BY id",
     )
     .bind(sid)
+    .bind(ids)
     .fetch_all(state.db())
     .await?;
     let mut out: std::collections::HashMap<String, Vec<Value>> = Default::default();

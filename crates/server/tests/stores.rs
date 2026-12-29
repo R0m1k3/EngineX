@@ -220,6 +220,8 @@ async fn audit_charge_historique() {
             let r = e.get(&format!("/api/sessions/{sid}")).await;
             let ms = start.elapsed().as_millis();
             assert_eq!(r.status, StatusCode::OK);
+            assert_eq!(r.body["turns"].as_array().unwrap().len(), 200);
+            assert!(r.text.len() < 100_000);
             if i == 0 {
                 println!(
                     "tours={n} octets={} tours_retournes={} elements={}",

@@ -64,6 +64,9 @@ pub(crate) struct Inner {
     /// (`timings` de llama-server), pour la page Modèles.
     pub last_gen: Mutex<Option<serde_json::Value>>,
     /// Installation ou bascule de moteur en cours (ou la dernière terminée).
+    pub stop_epoch: tokio::sync::watch::Sender<u64>,
+    pub stop_pending: AtomicBool,
+    pub command: tokio::sync::Mutex<()>,
     pub engine_job: Mutex<Option<JobState>>,
     /// Moteur de secours : le moteur actif a échoué au lancement d'EngineX.
     pub fallback: AtomicBool,
@@ -148,6 +151,9 @@ impl AppState {
             stores: Default::default(),
             vram_others: Mutex::new(None),
             last_gen: Mutex::new(None),
+            stop_epoch: tokio::sync::watch::channel(0).0,
+            stop_pending: AtomicBool::new(false),
+            command: tokio::sync::Mutex::new(()),
             engine_job: Mutex::new(None),
             fallback: AtomicBool::new(false),
             latest: Mutex::new(None),

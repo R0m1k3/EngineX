@@ -1247,3 +1247,27 @@ async fn devbox_update_without_docker_is_refused_with_a_reason() {
     assert!(r.text.contains("Docker"), "{}", r.text);
     assert!(e.get("/api/sandbox/status").await.body["image"]["codex"].is_null());
 }
+
+#[tokio::test]
+async fn retry_after_lost_ack_starts_one_turn() {
+    let (e, fake) = env_sessions(&text_script()).await;
+    make_active_preset(&e).await;
+    let sid = new_session(&e, "auto").await;
+    let path = format!("/api/sessions/{sid}/turns");
+    let body = json!({"text":"Dis bonjour","client_id":"request-1"});
+    let first = e.send("POST", &path, body.clone()).await;
+    assert_eq!(first.status, 202, "{}", first.text);
+    assert_eq!(items(&e, &sid).await[0]["item_id"], first.body["item_id"]);
+    assert_eq!(e.send("POST", &path, body).await.body, first.body);
+    assert_eq!(
+        e.send("POST", &path, json!({"text":"Autre","client_id":"request-1"}))
+            .await
+            .status,
+        409
+    );
+    e.until(&format!("/api/sessions/{sid}"), |v| {
+        v["turns"][0]["status"] == "completed"
+    })
+    .await;
+    assert_eq!(fake.received("turn/start").len(), 1);
+}
