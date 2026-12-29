@@ -15,6 +15,7 @@
 
   let {
     sessionId,
+    sdk, harnessLabel,
     running,
     disabled = false,
     send,
@@ -30,6 +31,8 @@
     effortHint?: string;
     onEffort: (v: any) => void;
     sessionId: string;
+    sdk: boolean;
+    harnessLabel: string;
     running: boolean;
     disabled?: boolean;
     send: (text: string, attachments: string[]) => Promise<boolean>;
@@ -47,6 +50,7 @@
   let area: HTMLTextAreaElement | undefined = $state();
 
   async function add(files: Iterable<File>) {
+    if (sdk) { error = 'Les images nécessitent une session Codex.'; return; }
     error = '';
     for (const f of files) {
       if (!f.type.startsWith('image/')) {
@@ -129,7 +133,7 @@
     aria-label="Nouveau message"
     ondragover={(e) => {
       e.preventDefault();
-      dragging = true;
+      dragging = !sdk;
     }}
     ondragleave={() => (dragging = false)}
     ondrop={onDrop}
@@ -153,13 +157,13 @@
       onkeydown={onKey}
       onpaste={onPaste}
       rows={screen.phone ? 1 : 2}
-      placeholder={disabled ? 'Session archivée : désarchivez-la pour écrire.' : 'Message à EX'}
-      aria-label="Message à EX"
+      placeholder={disabled ? 'Session archivée : désarchivez-la pour écrire.' : `Message à ${harnessLabel}`}
+      aria-label={`Message à ${harnessLabel}`}
       title={screen.phone ? undefined : 'Entrée : envoyer, Maj+Entrée : à la ligne'}
       {disabled}
     ></textarea>
     <div class="row">
-      <IconButton icon={Paperclip} label="Joindre une image" size={screen.phone ? 'lg' : 'md'} {disabled} onclick={() => picker?.click()} />
+      {#if !sdk}<IconButton icon={Paperclip} label="Joindre une image" size={screen.phone ? 'lg' : 'md'} {disabled} onclick={() => picker?.click()} />{/if}
       <label class="eff" use:tooltip={effortHint}>
           <Icon icon={Brain} size={15} />
           <select aria-label="Niveau de réflexion" value={effort} {disabled}

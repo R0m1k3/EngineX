@@ -61,10 +61,12 @@ struct TurnState {
     begun: Instant,
     compactions: compaction::Guard,
     harness_preset: Option<i64>,
+    live: Option<live::Live>,
 }
 
 mod compaction;
 mod harness;
+mod live;
 
 struct PendingReq {
     rid: String,
@@ -562,6 +564,20 @@ impl Hub {
         let sink = {
             let mut st = self.st.lock().expect("verrou");
             st.last_activity = Instant::now();
+            if let Some(io) = st
+                .turn
+                .as_ref()
+                .filter(|t| t.id.as_deref() == Some(pid))
+                .and_then(|t| t.live.as_ref())
+            {
+                if params["stream"] == "stdout"
+                    && let Some(data) = params["deltaBase64"].as_str()
+                    && let Ok(raw) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                {
+                    let _ = io.tx.send(raw);
+                }
+                return;
+            }
             st.terminals.get(pid).cloned()
         };
         let Some(sink) = sink else { return };
@@ -659,6 +675,7 @@ impl Hub {
             snap_pre: None,
             compactions: Default::default(),
             harness_preset: None,
+            live: None,
             begun: Instant::now(),
         });
         st.last_activity = Instant::now();
@@ -810,17 +827,22 @@ impl Hub {
             self.fail_turn(&state, &e).await;
             return;
         }
-        let row = sessions::row(&state, &self.id).await.ok();
-        let note = row.as_ref().and_then(|r| r.pending_note.clone());
+        let Ok(session) = sessions::row(&state, &self.id).await else {
+            self.fail_turn(&state, "Impossible de lire le harnais de la session.")
+                .await;
+            return;
+        };
+        let sdk = session.harness != "codex";
+        let note = session.pending_note.clone();
         // Mémoire modifiée depuis le dernier envoi : bloc joint en tête du tour.
         let mut refresh = None;
         // Session Tester : jamais de mémoire, même quand elle change.
-        if let Some(r) = &row
-            && !bench
-            && let Ok(t) = workspace::topic(&state, r.topic_id).await
+        if !bench
+            && !sdk
+            && let Ok(t) = workspace::topic(&state, session.topic_id).await
         {
             let (bloc, sha) = crate::memory::session_block(&state, &t.project_slug, &t.slug).await;
-            if r.memory_seen.as_deref() != Some(sha.as_str()) {
+            if session.memory_seen.as_deref() != Some(sha.as_str()) {
                 refresh = Some((bloc, sha));
             }
         }
@@ -846,9 +868,10 @@ impl Hub {
             let title: String = state.masker().mask(text.trim()).chars().take(60).collect();
             if !title.is_empty() {
                 let _ = sessions::set_title(&state, &self.id, &title).await;
-                if let Err(e) = client
-                    .request("thread/name/set", json!({"threadId": thread_id, "name": title}))
-                    .await
+                if !sdk
+                    && let Err(e) = client
+                        .request("thread/name/set", json!({"threadId": thread_id, "name": title}))
+                        .await
                 {
                     tracing::debug!("thread/name/set : {e}");
                 }
@@ -887,9 +910,7 @@ impl Hub {
         let effort = if self.turn_origin() == Some("memory") {
             "low".to_string()
         } else {
-            row.as_ref()
-                .and_then(|r| r.effort.clone())
-                .unwrap_or_else(|| "medium".into())
+            session.effort.clone().unwrap_or_else(|| "medium".into())
         };
         if admitted
             && !sqlx::query(
@@ -903,6 +924,12 @@ impl Hub {
         {
             self.fail_turn(&state, "Impossible de confirmer l’envoi. Aucune commande transmise.")
                 .await;
+            return;
+        }
+        if sdk {
+            if let Err(reason) = self.run_live(&state, &session, &text).await {
+                self.fail_turn(&state, reason).await;
+            }
             return;
         }
         if bench && self.turn_origin() == Some("bench") {
@@ -930,7 +957,7 @@ impl Hub {
             }
             Err(e) => {
                 if refresh.is_some() {
-                    let prev = row.as_ref().and_then(|r| r.memory_seen.as_deref());
+                    let prev = session.memory_seen.as_deref();
                     let _ = sessions::set_session_field(&state, &self.id, "memory_seen", prev).await;
                 }
                 self.fail_turn(&state, &format!("turn/start : {e}")).await
@@ -1154,6 +1181,25 @@ impl Hub {
                 }
             };
             if let Some((client, thread, tid)) = target {
+                if tid.starts_with("ex-live-") {
+                    {
+                        let mut st = self.st.lock().expect("verrou");
+                        let Some(io) = st
+                            .turn
+                            .as_mut()
+                            .filter(|t| t.id.as_deref() == Some(&tid))
+                            .and_then(|t| t.live.as_mut())
+                        else {
+                            return Ok(());
+                        };
+                        io.interrupted = true;
+                    }
+                    return client
+                        .request("command/exec/terminate", types::exec_terminate(&tid))
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| ApiError::Busy);
+                }
                 if tid.starts_with("bench-") && self.turn_origin() == Some("bench") {
                     return client
                         .request("command/exec/terminate", types::exec_terminate(&tid))
@@ -1265,62 +1311,69 @@ impl Hub {
         if let Err(e) = client.initialize(env!("CARGO_PKG_VERSION")).await {
             return Err(fail(e.to_string()).await);
         }
-        let policy = types::approval_policy(&session.approval);
-        let (instructions, memory_sha) =
-            if let Some(skills) = crate::bench::policy(state, &self.id).await.map_err(|e| e.to_string())? {
-                (crate::memory::bench_instructions(state, skills).await, String::new())
-            } else {
-                crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
-            };
-        let mut lost_context = false;
-        let thread_id = match &session.thread_id {
-            Some(tid) => match client
-                .request(
-                    "thread/resume",
-                    types::thread_resume(tid, &handle.cwd, policy, Some(&instructions)),
-                )
-                .await
-            {
-                Ok(_) => {
-                    if let Err(e) = self.apply_pending_revert(state, &client, tid).await {
-                        return Err(fail(e).await);
-                    }
-                    self.catch_up(state, &client, tid).await;
-                    tid.clone()
-                }
-                Err(e) => {
-                    tracing::warn!("session {} : thread/resume refusé ({e}), nouveau fil", self.id);
-                    lost_context = true;
-                    String::new()
-                }
-            },
-            None => String::new(),
-        };
-        let thread_id = if thread_id.is_empty() {
-            match client
-                .request(
-                    "thread/start",
-                    types::thread_start(&handle.cwd, policy, Some(&instructions)),
-                )
-                .await
-            {
-                Ok(r) => match types::thread_id(&r) {
-                    Some(t) => {
-                        let t = t.to_string();
-                        let _ = sessions::set_thread(state, &self.id, &t).await;
-                        // Le bloc est dans le message developer du nouveau fil.
-                        let _ = sessions::set_session_field(state, &self.id, "memory_seen", Some(&memory_sha)).await;
-                        // Nouveau fil : plus rien à retirer chez Codex.
-                        let _ = sessions::set_session_field(state, &self.id, "pending_revert", None).await;
-                        sessions::emit_session(state, &self.id).await;
-                        t
-                    }
-                    None => return Err(fail("thread/start sans id".into()).await),
-                },
-                Err(e) => return Err(fail(format!("thread/start : {e}")).await),
-            }
+        // Les SDK n'utilisent que command/exec, sans ouvrir de fil Codex.
+        let (thread_id, memory_sha, lost_context) = if session.harness != "codex" {
+            (String::new(), String::new(), false)
         } else {
-            thread_id
+            let policy = types::approval_policy(&session.approval);
+            let (instructions, memory_sha) =
+                if let Some(skills) = crate::bench::policy(state, &self.id).await.map_err(|e| e.to_string())? {
+                    (crate::memory::bench_instructions(state, skills).await, String::new())
+                } else {
+                    crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
+                };
+            let mut lost_context = false;
+            let thread_id = match &session.thread_id {
+                Some(tid) => match client
+                    .request(
+                        "thread/resume",
+                        types::thread_resume(tid, &handle.cwd, policy, Some(&instructions)),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        if let Err(e) = self.apply_pending_revert(state, &client, tid).await {
+                            return Err(fail(e).await);
+                        }
+                        self.catch_up(state, &client, tid).await;
+                        tid.clone()
+                    }
+                    Err(e) => {
+                        tracing::warn!("session {} : thread/resume refusé ({e}), nouveau fil", self.id);
+                        lost_context = true;
+                        String::new()
+                    }
+                },
+                None => String::new(),
+            };
+            let thread_id = if thread_id.is_empty() {
+                match client
+                    .request(
+                        "thread/start",
+                        types::thread_start(&handle.cwd, policy, Some(&instructions)),
+                    )
+                    .await
+                {
+                    Ok(r) => match types::thread_id(&r) {
+                        Some(t) => {
+                            let t = t.to_string();
+                            let _ = sessions::set_thread(state, &self.id, &t).await;
+                            // Le bloc est dans le message developer du nouveau fil.
+                            let _ =
+                                sessions::set_session_field(state, &self.id, "memory_seen", Some(&memory_sha)).await;
+                            // Nouveau fil : plus rien à retirer chez Codex.
+                            let _ = sessions::set_session_field(state, &self.id, "pending_revert", None).await;
+                            sessions::emit_session(state, &self.id).await;
+                            t
+                        }
+                        None => return Err(fail("thread/start sans id".into()).await),
+                    },
+                    Err(e) => return Err(fail(format!("thread/start : {e}")).await),
+                }
+            } else {
+                thread_id
+            };
+            (thread_id, memory_sha, lost_context)
         };
         let generation = 'set: {
             let mut st = self.st.lock().expect("verrou");
@@ -1709,7 +1762,7 @@ pub async fn shutdown(state: &AppState) {
 pub fn session_json(r: &SessionRow, running: bool) -> Value {
     json!({
         "id": r.id, "topic_id": r.topic_id, "title": r.title, "thread_id": r.thread_id,
-        "approval": r.approval, "archived": r.archived != 0,
+        "harness": r.harness, "approval": r.approval, "archived": r.archived != 0,
         "created_at": r.created_at, "updated_at": r.updated_at, "running": running,
         "copy_branch": r.copy_branch, "pending_note": r.pending_note,
         "pending_revert": r.pending_revert.is_some(), "undo": r.undo_snap.is_some(),

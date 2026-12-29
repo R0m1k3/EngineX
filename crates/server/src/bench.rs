@@ -607,22 +607,16 @@ async fn run_case(
     topic: &workspace::TopicInfo,
     alternate: bool,
 ) {
-    let (sid, _, work_dir) = match sessions::create_bound_session(
-        state,
-        topic,
-        Some(preset),
-        "auto",
-        false,
-        Some((run_id, case_id)),
-    )
-    .await
-    {
-        Ok(x) => x,
-        Err(e) => {
-            fail_case(state, case_id, &format!("session : {e}")).await;
-            return;
-        }
-    };
+    let (sid, _, work_dir) =
+        match sessions::create_bound_session(state, topic, Some(preset), "auto", false, Some((run_id, case_id)), None)
+            .await
+        {
+            Ok(x) => x,
+            Err(e) => {
+                fail_case(state, case_id, &format!("session : {e}")).await;
+                return;
+            }
+        };
     let Some(work_dir) = work_dir else {
         fail_case(state, case_id, "pas de dossier propre pour la session").await;
         return;

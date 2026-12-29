@@ -209,7 +209,7 @@
     <DriverOptions {preset} arch={model?.meta.arch} {dirty} bind:driver bind:options />
     {#if driver !== 'qengine'}
     {#if native}
-      <Section title="Exercices de code" text="Ce choix s’applique au Tester. Les sessions utilisent toujours Codex.">
+      <Section title="Exercices de code" text="Ce choix s’applique au Tester. Pour les conversations, ouvrez Paramètres → Sessions.">
         <Select label="Harnais par défaut" bind:value={harness} options={harnessOptions} />
       </Section>
     {/if}

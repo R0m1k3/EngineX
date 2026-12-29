@@ -1,7 +1,7 @@
 # EngineX
 
-Application locale qui pilote un agent de code. Elle fait tourner des modèles GGUF avec llama.cpp sur GPU NVIDIA, et
-Codex CLI sert d'agent dans une sandbox par session. Un seul utilisateur, tout reste sur la machine.
+Application locale qui pilote un agent de code. Elle fait tourner des modèles GGUF avec llama.cpp sur GPU NVIDIA.
+Chaque session utilise sa propre sandbox et, par défaut, Codex CLI. Un seul utilisateur, tout reste sur la machine.
 
 EngineX fait tourner les modèles GGUF : recherche et téléchargement sur Hugging Face, presets réglés d'après la page du
 modèle, mise à jour de llama.cpp. Il sert une API compatible OpenAI pour Codex, et la page Sessions permet de travailler
@@ -162,11 +162,27 @@ La page Sessions s'ouvre au démarrage. À gauche se trouvent les projets, leurs
 fil de la session ouverte. Un topic est un dossier de travail (`/data/workspace/projects/<projet>/topics/<topic>`)
 partagé par toutes ses sessions.
 
+### Choisir le harnais
+
+Dans **Paramètres → Sessions**, choisissez Codex, mini-SWE-agent ou OpenHands SDK et cliquez sur **Enregistrer**.
+Le réglage s’applique aux nouvelles sessions. Vous pouvez choisir un autre harnais dans **Nouvelle session**
+sans changer la valeur par défaut. Le harnais reste ensuite attaché au fil. Pour comparer deux harnais,
+ouvrez deux sessions avec le même preset. Le Tester conserve son propre réglage.
+
+mini-SWE-agent utilise le terminal. OpenHands SDK dispose aussi d’un éditeur de fichiers.
+Ces deux harnais expérimentaux exécutent les commandes automatiquement dans la sandbox.
+Ils reçoivent le message, les échanges récents et une partie de la mémoire en lecture seule.
+Les images, les clés du coffre, les outils MCP et le mode prudent sont réservés aux sessions Codex.
+Les agents et les planifications conservent Codex. Si la devbox installée ne contient pas les deux SDK,
+mettez-la à jour dans **Paramètres → Sessions** avant de créer votre session.
+
+### Sandbox et historique
+
 Chaque session a sa sandbox. Le premier message démarre un conteneur à partir de l'image
-`ghcr.io/r0m1k3/enginex-devbox:latest` (Node, Python avec uv, Rust, Go, gh et Codex), et Codex y travaille dans le
+`ghcr.io/r0m1k3/enginex-devbox:latest` (Node, Python avec uv, Rust, Go, gh et Codex), et le harnais y travaille dans le
 dossier du topic, monté sur `/workspace`. Ouvrir ou relire une session ne démarre rien. La sandbox s'arrête après
 10 minutes sans tour en cours (réglable dans Paramètres → Sessions), ou quand la session est archivée ou supprimée.
-Le code et l'historique restent : au message suivant, une nouvelle sandbox démarre et Codex reprend le fil.
+Au message suivant, une nouvelle sandbox démarre avec les fichiers conservés. Codex reprend son fil natif. Les deux autres harnais reprennent les échanges récents enregistrés par EngineX.
 
 L'image devbox pèse plusieurs Go. Le premier message la télécharge, avec la progression affichée dans la session ;
 EngineX la met ensuite à jour en fond toutes les 24 h. Quand EngineX redémarre (une mise à jour Watchtower par

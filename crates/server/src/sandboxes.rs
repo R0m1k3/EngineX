@@ -396,21 +396,22 @@ pub(crate) async fn start(
     }
     let ctx = crate::engine_api::effective_ctx(state, active.id, active.settings.ctx);
     let bench = policy.is_some();
+    let live_sdk = row.harness != "codex";
     let mut toml = crate::codex_config::render(
         &active.name,
         ctx,
         crate::codex_config::reserve_for(&active.settings),
         api_url,
-        Some(&mcp_url),
+        (!live_sdk).then_some(mcp_url.as_str()),
     );
     //    Serveurs MCP de Paramètres → MCP (pas pour le Tester : mêmes
     //    conditions d'une série à l'autre).
-    if !bench {
+    if !bench && !live_sdk {
         toml.push_str(&crate::mcp_servers::render(&crate::mcp_servers::enabled(state).await?));
     }
     write_private(&mounts.codex_home.join("config.toml"), toml.as_bytes())?;
     //    Skills actives, copiées sans suivre de lien.
-    if let Err(e) = crate::skills::install_into(state, &mounts.codex_home, policy.unwrap_or(true)).await {
+    if let Err(e) = crate::skills::install_into(state, &mounts.codex_home, policy.unwrap_or(!live_sdk)).await {
         if bench {
             anyhow::bail!("isolation des compétences impossible : {e}")
         }
@@ -419,7 +420,7 @@ pub(crate) async fn start(
     // 5. environnement, puis conteneur.
     // Ordre : identité git, secrets (un secret GIT_* l'emporte), variables d'EngineX.
     // Les sessions de la page Tester n'ont aucun secret du coffre.
-    let secrets = if bench {
+    let secrets = if bench || live_sdk {
         Vec::new()
     } else {
         vault::env_for(state, topic.project_id).await?
@@ -644,9 +645,18 @@ pub(crate) async fn git_env(state: &AppState) -> Vec<(String, String)> {
         .collect()
 }
 
+pub async fn default_harness(state: &AppState) -> Result<String, ApiError> {
+    let name = crate::system::setting(state, "sessions.harness")
+        .await?
+        .unwrap_or_else(|| "codex".into());
+    crate::bench::check_harness(&name)?;
+    Ok(name)
+}
+
 pub async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let (git_name, git_email) = git_identity(&state).await;
     Ok(Json(json!({
+        "harness": default_harness(&state).await?,
         "idle_minutes": idle_minutes(&state).await,
         "max": max_live(&state).await,
         "verify_enabled": crate::verify::enabled(&state).await,
@@ -662,6 +672,7 @@ pub async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, 
 /// Champ absent = inchangé.
 #[derive(Deserialize)]
 pub struct SettingsBody {
+    harness: Option<String>,
     idle_minutes: Option<i64>,
     max: Option<i64>,
     verify_enabled: Option<bool>,
@@ -691,6 +702,10 @@ pub async fn put_settings(
         });
     if !ok {
         return Err(ApiError::BadRequest);
+    }
+    if let Some(h) = b.harness {
+        crate::bench::check_harness(&h)?;
+        set_setting(&state, "sessions.harness", Some(&h)).await?;
     }
     if let Some(v) = b.idle_minutes {
         set_setting(&state, "sandbox.idle_minutes", Some(&v.to_string())).await?;

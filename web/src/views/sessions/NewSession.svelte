@@ -1,6 +1,6 @@
 <script lang="ts">
   // « Nouvelle session » : choix du topic (et de la copie séparée si le topic est un dépôt git).
-  import { createSession, message, presets, type Preset, type Project } from '../../lib/api';
+  import { createSession, message, presets, sessionSettings, harnessOptions, type Harness, type Preset, type Project } from '../../lib/api';
   import Dialog from '../../lib/ui/Dialog.svelte';
   import Button from '../../lib/ui/Button.svelte';
   import Select from '../../lib/ui/Select.svelte';
@@ -18,6 +18,8 @@
 
   let list = $state<Preset[]>([]);
   let choice = $state('');
+  let harness = $state<Harness>();
+  let preferredHarness = $state<Harness>();
   const preferred = $derived(list.find(p => p.default));
   const selectPreset = $derived([
     {value:'', label: preferred ? 'Suivre le défaut · ' + preferred.name + ' · ' + preferred.engine : 'Suivre le défaut'},
@@ -36,7 +38,14 @@
   $effect(() => {
     if (!open) return;
     choice = '';
-    presets().then(p => list = p).catch(e => error = message(e));
+    harness = undefined;
+    let cancelled = false;
+    Promise.all([presets(), sessionSettings()]).then(([ps, settings]) => {
+      if (cancelled) return;
+      list = ps;
+      preferredHarness = settings.harness;
+      harness = settings.harness;
+    }).catch(e => { if (!cancelled) error = message(e); });
     const ids = options.map((o) => o.value);
     let last = 0;
     try {
@@ -47,11 +56,12 @@
     chosen = [topic, last].find((t) => t != null && ids.includes(t)) ?? ids[0] ?? 0;
     copy = false;
     error = '';
+    return () => { cancelled = true; };
   });
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (!chosen || busy) return;
+    if (!chosen || !harness || busy) return;
     if (
       copy &&
       !(await confirmDialog(
@@ -63,7 +73,7 @@
     busy = true;
     error = '';
     try {
-      const s = await createSession(chosen, 'auto', copy, choice ? Number(choice) : null);
+      const s = await createSession(chosen, 'auto', copy, choice ? Number(choice) : null, harness);
       store('enginex.sessions.topic', chosen);
       open = false;
       created(s.id);
@@ -80,6 +90,11 @@
     {#if options.length}
       <Select label="Projet et sujet" bind:value={chosen} options={options} size="lg" />
       <Select label="Preset de la session" bind:value={choice} options={selectPreset} size="lg" />
+      <Select label="Harnais de la session" bind:value={harness} size="lg" disabled={!harness}
+        options={harnessOptions.map(o => ({...o, label: o.label + (o.value === preferredHarness ? ' · par défaut' : '')}))} />
+      {#if harness && harness !== 'codex'}
+        <p class="muted small">Commandes automatiques, sans demande d’accord. Le coffre, les images et les outils MCP sont indisponibles.</p>
+      {/if}
       {#if gitTopic}
         <Switch bind:checked={copy}>Copie séparée du dépôt git (branche à part)</Switch>
       {/if}
@@ -91,7 +106,7 @@
   </form>
   {#snippet actions()}
     <Button onclick={() => (open = false)}>Annuler</Button>
-    <Button variant="primary" type="submit" form="new-session" disabled={!chosen} {busy}>
+    <Button variant="primary" type="submit" form="new-session" disabled={!chosen || !harness} {busy}>
       {busy && copy ? 'Création de la copie…' : 'Créer la session'}
     </Button>
   {/snippet}

@@ -20,7 +20,7 @@
   let { sub }: { sub: string } = $props();
   const tabs = [
     { id: 'engine', label: 'Moteurs', text: 'Installer ou mettre à jour llama.cpp', icon: Cpu },
-    { id: 'sessions', label: 'Sessions', text: 'Sandboxes, vérification, git', icon: MessageSquare },
+    { id: 'sessions', label: 'Sessions', text: 'Harnais, sandboxes, vérification, Git', icon: MessageSquare },
     { id: 'skills', label: 'Compétences', text: 'Consignes réutilisables par EX', icon: Sparkles },
     { id: 'mcp', label: 'Outils MCP', text: 'Services externes accessibles à EX', icon: Blocks },
     { id: 'vault', label: 'Coffre', text: 'Clés fournies aux sessions', icon: KeyRound },

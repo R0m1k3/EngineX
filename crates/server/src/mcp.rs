@@ -63,6 +63,9 @@ async fn caller(state: &AppState, peer: std::net::SocketAddr, headers: &HeaderMa
     let row = sessions::row(state, sid)
         .await
         .map_err(|_| forbidden("session inconnue"))?;
+    if row.harness != "codex" {
+        return Err(forbidden("Les outils MCP sont indisponibles pour ce harnais."));
+    }
     let t = workspace::topic(state, row.topic_id)
         .await
         .map_err(|_| forbidden("topic inconnu"))?;

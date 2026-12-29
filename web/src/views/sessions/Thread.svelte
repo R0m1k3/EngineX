@@ -2,7 +2,7 @@
   import type { SideTab } from '../../lib/api';
   import { onDestroy, tick, untrack } from 'svelte';
   import {
-    sessionDetail, postTurn, interruptTurn, patchSession, presets, message,
+    harnessName, sessionDetail, postTurn, interruptTurn, patchSession, presets, message,
     revertTurn, restoreUndo, restoreGreen, runVerify, bringBack,
     type Session, type Effort, type StoredItem, type TurnInfo, type ItemData, type PendingRequest, type Usage, type Approval as Mode,
     type Verification, type Preset, type QueueWait,
@@ -71,6 +71,8 @@
   }
 
   let session = $state<Session | null>(null);
+  const sdk = $derived(!!session?.harness && session.harness !== 'codex');
+  const harnessLabel = $derived(harnessName(session) ?? 'Codex');
   let history = $state<StoredItem[]>([]);
   let turns = $state<Record<string, TurnInfo>>({});
   let more = $state(false);
@@ -648,10 +650,15 @@
     {#if big}<p class="hint">Changé, il est chargé au prochain message (la sandbox redémarre).</p>{/if}
   </div>
   <div class="ctl" class:big>
+    <Badge>{harnessLabel}</Badge>
+    {#if sdk}
+      <span class="hint">Commandes automatiques</span>
+    {:else}
     {#if !big}<span class="lbl">Approbation</span>{/if}
     <Select label={big ? 'Approbation' : undefined} aria-label="Approbation" size={big ? 'lg' : 'md'}
       value={session?.approval ?? 'auto'} options={modeOptions}
       onchange={(e) => setMode((e.currentTarget as HTMLSelectElement).value as Mode)} />
+    {/if}
   </div>
 {/snippet}
 
@@ -666,8 +673,8 @@
     </header>
     <div class="chips">
       {@render sandboxBadge()}
+      <button class="chip" onclick={() => (settings = true)}>{sdk ? harnessLabel : session?.approval === 'prudent' ? 'Prudent' : 'Codex · Auto'}</button>
       <button class="chip" onclick={() => (settings = true)}><Icon icon={Box} size={14} />{modelLabel}</button>
-      <button class="chip" onclick={() => (settings = true)}>{session?.approval === 'prudent' ? 'Prudent' : 'Automatique'}</button>
       {#if session?.copy_branch}<span class="chip static"><Icon icon={GitBranch} size={14} />{session.copy_branch}</span>{/if}
     </div>
     <Menu side="bottom-end" bind:open={moreOpen} anchor={moreBtn} items={moreItems} label="Outils et réglages de la session" />
@@ -814,7 +821,7 @@
     </p>
   {/if}
   {#if error}<p class="err" role="alert"><Icon icon={CircleX} size={16} />{error}</p>{/if}
-  <Composer effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} bind:text={draft} />
+  <Composer {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} bind:text={draft} />
   {#if reverting}<Revert close={() => (reverting = null)} choose={revert} />{/if}
 </section>
 

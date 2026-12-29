@@ -498,7 +498,7 @@ pub async fn should_close_with_turn(state: &AppState, session_id: &str) -> bool 
         return false;
     }
     sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS (SELECT 1 FROM chat_turns WHERE session_id = ? AND origin = 'user' AND rowid > \
+        "SELECT EXISTS (SELECT 1 FROM chat_turns WHERE session_id = ? AND origin = 'user' AND EXISTS (SELECT 1 FROM chat_sessions s WHERE s.id=chat_turns.session_id AND s.harness='codex') AND rowid > \
          COALESCE((SELECT MAX(rowid) FROM chat_turns WHERE session_id = ? AND origin = 'memory'), 0))",
     )
     .bind(session_id)

@@ -180,7 +180,7 @@
       <Select label="Harnais de cette série" options={harnessOptions} value={harness}
           disabled={busy || !!active || !loaded} onchange={(e) => choice = e.currentTarget.value as Harness} />
       <p class="faint">
-        {#if alternate}Ce harnais est réservé aux tests de code sans compétences. Les sessions restent sur Codex.{/if}
+        {#if alternate}Cette série utilise les tests de code sans compétences. Le choix du harnais des sessions reste inchangé.{/if}
         {#if !loaded}Chargez un preset pour commencer.{:else if !alternate}Chaque exercice démarre sans mémoire, clés du coffre ni serveurs MCP externes.{/if}</p>
     </div>
     {#if !defs}

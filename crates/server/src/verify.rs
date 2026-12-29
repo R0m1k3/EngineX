@@ -239,7 +239,11 @@ pub async fn after_turn(
     if enabled(state).await && (changed || (origin == "verify" && !app_turn)) {
         end = run(state, hub, tid).await;
     }
-    if end == VerifyEnd::Clear {
+    if end == VerifyEnd::Clear
+        && crate::sessions::row(state, &hub.id)
+            .await
+            .is_ok_and(|s| s.harness == "codex")
+    {
         app_check(state, hub).await;
     }
 }

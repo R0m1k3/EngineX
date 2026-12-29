@@ -152,6 +152,7 @@ async fn play(socket: WebSocket, fake: Arc<Fake>) {
         }
     };
     let mut deferred: std::collections::HashMap<String, Value> = Default::default();
+    let mut process_id = Value::Null;
     for step in &fake.steps {
         if let Some(method) = step.get("answer").and_then(Value::as_str) {
             if let Some(id) = deferred.remove(method) {
@@ -166,7 +167,11 @@ async fn play(socket: WebSocket, fake: Arc<Fake>) {
             let _ = sink.send(Message::Close(None)).await;
             return;
         } else if let Some(v) = step.get("send") {
-            if sink.send(write(sub(v))).await.is_err() {
+            let mut notification = sub(v);
+            if notification["params"]["processId"] == "$processId" {
+                notification["params"]["processId"] = process_id.clone();
+            }
+            if sink.send(write(notification)).await.is_err() {
                 return;
             }
         } else if let Some(want) = step.get("expect_reply") {
@@ -193,6 +198,9 @@ async fn play(socket: WebSocket, fake: Arc<Fake>) {
             loop {
                 let Some(m) = rx.recv().await else { return };
                 if m.get("method").and_then(Value::as_str) == Some(&method) {
+                    if method == "command/exec" {
+                        process_id = m["params"]["processId"].clone();
+                    }
                     if step.get("defer").is_some() {
                         if let Some(id) = m.get("id") {
                             deferred.insert(method.clone(), id.clone());

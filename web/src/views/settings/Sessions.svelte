@@ -1,6 +1,7 @@
 <script lang="ts">
   import { stamp } from '../../lib/ui/format';
   import Button from '../../lib/ui/Button.svelte';
+  import Select from '../../lib/ui/Select.svelte';
   import Input from '../../lib/ui/Input.svelte';
   import Switch from '../../lib/ui/Switch.svelte';
   import StatusDot from '../../lib/ui/StatusDot.svelte';
@@ -8,10 +9,13 @@
   import Section from './Section.svelte';
   import Note from './Note.svelte';
   import {
-    sandboxStatus, sandboxPull, sessionSettings, saveSessionSettings, message, type SandboxStatus,
+    harnessOptions, type Harness, sandboxStatus, sandboxPull, sessionSettings, saveSessionSettings, message, type SandboxStatus,
   } from '../../lib/api';
 
   let status = $state<SandboxStatus | null>(null);
+  let harness = $state<Harness>('codex');
+  let ready = $state(false);
+  let saving = $state(false);
   let idle = $state(10);
   let max = $state(3);
   let verifyOn = $state(true);
@@ -26,6 +30,8 @@
   async function load() {
     try {
       const s = await sessionSettings();
+      harness = s.harness ?? 'codex';
+      ready = true;
       idle = s.idle_minutes;
       max = s.max;
       verifyOn = s.verify_enabled ?? true;
@@ -44,9 +50,12 @@
 
   async function save(e: SubmitEvent) {
     e.preventDefault();
+    if (!ready || saving) return;
+    saving = true;
     error = '';
     try {
       const s = await saveSessionSettings({
+        harness,
         idle_minutes: idle,
         max,
         verify_enabled: verifyOn,
@@ -62,6 +71,8 @@
       toast('Réglages des sessions enregistrés.', 'ok');
     } catch (err) {
       error = message(err);
+    } finally {
+      saving = false;
     }
   }
 
@@ -86,23 +97,34 @@
 {#if error}<div class="err"><Note tone="danger">{error}</Note></div>{/if}
 
 <form onsubmit={save}>
-  <Section title="Sandboxes" text="Chaque session a sa sandbox Docker, où tourne EX. Elle démarre au premier message ; le code et l’historique sont gardés.">
+  <Section title="Harnais" text="Vous pouvez choisir un autre harnais à la création d’une session. Les conversations existantes gardent le leur.">
+    <Select label="Harnais des nouvelles sessions" options={harnessOptions} size="lg" bind:value={harness} disabled={!ready || saving} />
+    {#if harness === 'codex'}
+      <p class="small muted">Codex prend en charge les demandes d’accord, les images et les outils MCP.</p>
+    {:else}
+      <Note tone="warn">Mode expérimental. Les commandes s’exécutent automatiquement dans la sandbox, sans demande d’accord.</Note>
+      <p class="small muted">{harness === 'openhands' ? 'OpenHands utilise le terminal et son éditeur de fichiers.' : 'mini-SWE-agent travaille dans le terminal.'}
+        Le harnais reprend les échanges récents et lit la mémoire du projet. Les images, le coffre, les outils MCP et la mise à jour automatique de la mémoire sont indisponibles.</p>
+    {/if}
+  </Section>
+
+  <Section title="Sandboxes" text="Chaque session démarre sa sandbox Docker au premier message. Le code et l’historique sont conservés.">
     <div class="g2">
       <Input label="Arrêt après inactivité" unit="min" hint="5 à 1440, sans tour en cours" type="number" min="5" max="1440" bind:value={idle} required />
       <Input label="Sandboxes actives en même temps" hint="1 à 10" type="number" min="1" max="10" bind:value={max} required />
     </div>
   </Section>
 
-  <Section title="Vérification" text="Tests lancés par EngineX après chaque tour qui change des fichiers ; un échec est renvoyé à EX.">
+  <Section title="Vérification" text="EngineX vérifie les fichiers modifiés et renvoie les échecs au harnais.">
     <Switch bind:checked={verifyOn}>Vérifier après chaque tour qui change des fichiers</Switch>
     <div class="g2">
       <Input label="Corrections automatiques au plus" hint="0 à 10" type="number" min="0" max="10" bind:value={fixes} required disabled={!verifyOn} />
     </div>
-    <Switch bind:checked={appCheck}>Essai de l’app au navigateur après une modification de l’interface</Switch>
+    <Switch bind:checked={appCheck}>Essai de l’app au navigateur avec Codex après une modification de l’interface</Switch>
     <p class="small muted">Si l’agent ne l’a pas ouverte lui-même : un tour de plus, un seul par message ; demande le navigateur de la stack.</p>
   </Section>
 
-  <Section title="Mémoire" text="Un tour d’EX avant l’arrêt pour inactivité, s’il y a eu un message depuis le précédent.">
+  <Section title="Mémoire" text="Dans les sessions Codex, la mémoire peut être mise à jour avant l’arrêt pour inactivité.">
     <Switch bind:checked={memoryAuto}>Mettre à jour la mémoire en fin de session</Switch>
   </Section>
 
@@ -119,7 +141,7 @@
     </div>
   </Section>
 
-  <div class="savebar"><Button type="submit" variant="primary">Enregistrer</Button></div>
+  <div class="savebar"><Button type="submit" disabled={!ready || saving} variant="primary">{saving ? 'Enregistrement…' : 'Enregistrer'}</Button></div>
 </form>
 
 {#if status}
@@ -145,7 +167,7 @@
             <StatusDot kind={status.image.present ? 'ok' : 'off'} />
             {status.image.present ? 'présente' : 'pas encore téléchargée (au premier message)'}
           </span>
-          {#if status.image.codex}<div class="sub">Version d’EX : <span class="mono">{status.image.codex}</span></div>{/if}
+          {#if status.image.codex}<div class="sub">Version de Codex <span class="mono">{status.image.codex}</span></div>{/if}
           <div class="sub">Dernière mise à jour : {date(status.image.last_pull_at)} · vérifiée toutes les 6 h, EX testé et republié chaque jour</div>
           <Button size="sm" variant="secondary" disabled={pulling} onclick={pullNow}>{pulling ? 'Mise à jour…' : 'Mettre à jour maintenant'}</Button>
           {#if status.image.last_pull_error}<div class="sub bad">Échec de la mise à jour : {status.image.last_pull_error}</div>{/if}

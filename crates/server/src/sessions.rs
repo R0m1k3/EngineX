@@ -30,6 +30,7 @@ pub struct SessionRow {
     pub title: String,
     pub thread_id: Option<String>,
     pub approval: String,
+    pub harness: String,
     pub archived: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -51,7 +52,7 @@ pub struct SessionRow {
 /// Efforts proposés pour une session.
 pub const EFFORTS: [&str; 4] = ["none", "low", "medium", "high"];
 
-const COLS: &str = "id, topic_id, title, thread_id, approval, archived, created_at, updated_at, copy_branch, \
+const COLS: &str = "id, topic_id, title, thread_id, approval, harness, archived, created_at, updated_at, copy_branch, \
                     pending_note, pending_revert, undo_snap, memory_seen, preset_id, effort, work_dir";
 /// id, statut, erreur, usage, début, fin, origine, pre, post, modifications.
 type TurnRow = (
@@ -293,6 +294,7 @@ fn session_json(state: &AppState, r: &SessionRow) -> Value {
 
 #[derive(Deserialize)]
 pub struct CreateBody {
+    harness: Option<String>,
     topic_id: i64,
     approval: Option<String>,
     /// Copie séparée (topic dépôt git).
@@ -302,14 +304,20 @@ pub struct CreateBody {
     preset_id: Option<i64>,
 }
 
-fn valid_approval(a: &str) -> bool {
-    a == "auto" || a == "prudent"
+fn check_approval(harness: &str, mode: &str) -> Result<(), ApiError> {
+    match mode {
+        "auto" => Ok(()),
+        "prudent" if harness == "codex" => Ok(()),
+        "prudent" => Err(ApiError::Invalid("Le mode prudent nécessite une session Codex.".into())),
+        _ => Err(ApiError::BadRequest),
+    }
 }
 
 pub async fn create(State(state): State<AppState>, ApiJson(b): ApiJson<CreateBody>) -> Result<Json<Value>, ApiError> {
     let topic = workspace::topic(&state, b.topic_id).await?;
     let approval = b.approval.unwrap_or_else(|| "auto".into());
-    let (id, branch, work_dir) = create_session(&state, &topic, b.preset_id, &approval, b.copy).await?;
+    let (id, branch, work_dir) =
+        create_bound_session(&state, &topic, b.preset_id, &approval, b.copy, None, b.harness).await?;
     Ok(Json(json!({ "id": id, "copy_branch": branch, "work_dir": work_dir })))
 }
 
@@ -322,7 +330,7 @@ pub async fn create_session(
     approval: &str,
     copy: bool,
 ) -> Result<(String, Option<String>, Option<String>), ApiError> {
-    create_bound_session(state, topic, preset_id, approval, copy, None).await
+    create_bound_session(state, topic, preset_id, approval, copy, None, None).await
 }
 
 pub(crate) async fn create_bound_session(
@@ -332,10 +340,17 @@ pub(crate) async fn create_bound_session(
     approval: &str,
     copy: bool,
     test: Option<(i64, i64)>,
+    choice: Option<String>,
 ) -> Result<(String, Option<String>, Option<String>), ApiError> {
-    if !valid_approval(approval) {
-        return Err(ApiError::BadRequest);
-    }
+    let harness = if test.is_some() {
+        "codex".to_owned() // Le Tester suit le harnais figé dans bench_runs.
+    } else if let Some(h) = choice {
+        crate::bench::check_harness(&h)?;
+        h
+    } else {
+        sandboxes::default_harness(state).await?
+    };
+    check_approval(&harness, approval)?;
     check_preset(state, preset_id).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let branch = if copy {
@@ -355,8 +370,8 @@ pub(crate) async fn create_bound_session(
     let t = now();
     let mut tx = state.db().begin().await?;
     sqlx::query(
-        "INSERT INTO chat_sessions (id, topic_id, title, approval, created_at, updated_at, copy_branch, preset_id, work_dir) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO chat_sessions (id, topic_id, title, approval, created_at, updated_at, copy_branch, preset_id, work_dir, harness) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(topic.id)
@@ -367,6 +382,7 @@ pub(crate) async fn create_bound_session(
     .bind(&branch)
     .bind(preset_id)
     .bind(&work_dir)
+    .bind(&harness)
     .execute(&mut *tx)
     .await?;
     if let Some((run, case)) = test {
@@ -537,7 +553,10 @@ pub async fn patch(
     UrlPath(id): UrlPath<String>,
     ApiJson(b): ApiJson<PatchBody>,
 ) -> Result<Json<Value>, ApiError> {
-    row(&state, &id).await?;
+    let session = row(&state, &id).await?;
+    if let Some(a) = &b.approval {
+        check_approval(&session.harness, a)?;
+    }
     if let Some(t) = &b.title {
         let t = t.trim();
         if t.is_empty() || t.chars().count() > 200 {
@@ -550,9 +569,6 @@ pub async fn patch(
             .await?;
     }
     if let Some(a) = &b.approval {
-        if !valid_approval(a) {
-            return Err(ApiError::BadRequest);
-        }
         sqlx::query("UPDATE chat_sessions SET approval = ? WHERE id = ?")
             .bind(a)
             .bind(&id)
@@ -693,6 +709,17 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     }
     let id = id.to_string();
     let r = row(&state, &id).await?;
+    if r.harness != "codex" {
+        check_approval(&r.harness, &r.approval)?;
+        if !b.attachments.is_empty() {
+            return Err(ApiError::Invalid("Les images nécessitent une session Codex.".into()));
+        }
+        if !matches!(origin, "user" | "verify") {
+            return Err(ApiError::Invalid(
+                "Cette automatisation nécessite une session Codex.".into(),
+            ));
+        }
+    }
     let text = b.text.trim().to_string();
     if (text.is_empty() && b.attachments.is_empty()) || text.len() > 256 * 1024 || b.attachments.len() > 10 {
         return Err(ApiError::BadRequest);

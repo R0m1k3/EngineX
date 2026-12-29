@@ -719,6 +719,7 @@ export type Approval = 'auto' | 'prudent';
 export type Effort = 'none' | 'low' | 'medium' | 'high';
 
 export interface Session {
+  harness: Harness;
   id: string;
   effort: Effort | null;
   topic_id: number;
@@ -896,6 +897,7 @@ export interface SandboxStatus {
 }
 
 export interface SessionSettings {
+  harness: Harness;
   idle_minutes: number;
   max: number;
   verify_enabled?: boolean;
@@ -921,8 +923,8 @@ export function sessions(f: { topic?: number; q?: string; archived?: boolean }) 
   if (f.archived) p.set('archived', '1');
   return request<{ sessions: Session[] }>('GET', `/api/sessions?${p}`).then((r) => r.sessions);
 }
-export const createSession = (topic_id: number, approval: Approval = 'auto', copy = false, preset_id: number | null = null) =>
-  request<{ id: string; copy_branch: string | null }>('POST', '/api/sessions', { topic_id, approval, copy, preset_id });
+export const createSession = (topic_id: number, approval: Approval = 'auto', copy = false, preset_id: number | null = null, harness?: Harness) =>
+  request<{ id: string; copy_branch: string | null }>('POST', '/api/sessions', { topic_id, approval, copy, preset_id, harness });
 export const sessionDetail = (id: string, before?: number) =>
   request<SessionDetail>('GET', `/api/sessions/${id}${before === undefined ? '' : `?before=${before}`}`);
 export const patchSession = (

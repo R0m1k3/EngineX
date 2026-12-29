@@ -1,0 +1,246 @@
+mod common;
+use axum::http::StatusCode;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use common::*;
+use serde_json::{Value, json};
+
+const SETTINGS: &str = "/api/settings/sessions";
+async fn choose(e: &Env, name: &str) {
+    let r = e.send("PUT", SETTINGS, json!({"harness":name})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["harness"], name);
+}
+
+fn output(bytes: &[u8]) -> Value {
+    json!({"send":{"method":"command/exec/outputDelta","params":{
+        "processId":"$processId","stream":"stdout","deltaBase64":STANDARD.encode(bytes)}}})
+}
+
+fn script() -> Vec<Value> {
+    script_with("text", |s| {
+        s.truncate(2);
+        s.push(json!({"expect":"command/exec","defer":true}));
+        s.push(output(b"{\"ready\":true}\n"));
+        s.push(json!({"expect":"command/exec/write","result":{}}));
+    })
+}
+
+fn finish(s: &mut Vec<Value>, answer: &str) {
+    let lines = format!(
+        "{}\n{}\n",
+        json!({"command":"ls","exitCode":0,"output":"résultat"}),
+        json!({"done":true,"ok":true,"answer":answer})
+    );
+    let cut = lines.find('é').unwrap() + 1;
+    s.push(output(&lines.as_bytes()[..cut]));
+    s.push(output(&lines.as_bytes()[cut..]));
+    s.push(json!({"answer":"command/exec","result":{"exitCode":0}}));
+}
+
+#[tokio::test]
+async fn settings_are_persistent_and_only_apply_to_new_interactive_sessions() {
+    let (e, _) = env_sessions(&[]).await;
+    let old = new_session(&e, "prudent").await;
+    assert_eq!(e.get(SETTINGS).await.body["harness"], "codex");
+    choose(&e, "openhands").await;
+    assert!(
+        e.send("PUT", SETTINGS, json!({"harness":"other"}))
+            .await
+            .status
+            .is_client_error()
+    );
+    assert_eq!(
+        e.send("PUT", SETTINGS, json!({"max":2})).await.body["harness"],
+        "openhands"
+    );
+    let new = new_session(&e, "auto").await;
+    let topic = inbox(&e).await;
+    let custom = e
+        .send(
+            "POST",
+            "/api/sessions",
+            json!({"topic_id":topic,"harness":"mini-swe-agent"}),
+        )
+        .await;
+    let explicit = custom.body["id"].as_str().unwrap();
+    assert_eq!(
+        e.get(&format!("/api/sessions/{explicit}")).await.body["session"]["harness"],
+        "mini-swe-agent"
+    );
+    assert_eq!(e.get(SETTINGS).await.body["harness"], "openhands");
+    assert!(
+        e.send("POST", "/api/sessions", json!({"topic_id":topic,"harness":"invalid"}))
+            .await
+            .status
+            .is_client_error()
+    );
+    assert!(
+        e.send("POST", "/api/sessions", json!({"topic_id":topic,"approval":"prudent"}))
+            .await
+            .status
+            .is_client_error()
+    );
+    choose(&e, "codex").await;
+    assert_eq!(
+        e.get(&format!("/api/sessions/{old}")).await.body["session"]["harness"],
+        "codex"
+    );
+    let url = format!("/api/sessions/{new}");
+    assert_eq!(e.get(&url).await.body["session"]["harness"], "openhands");
+    assert!(
+        e.send("PATCH", &url, json!({"approval":"prudent"}))
+            .await
+            .status
+            .is_client_error()
+    );
+    assert!(
+        e.send(
+            "POST",
+            &format!("{url}/turns"),
+            json!({"text":"test","attachments":["image.png"]})
+        )
+        .await
+        .status
+        .is_client_error()
+    );
+}
+
+#[tokio::test]
+async fn live_turns_resume_from_sqlite_after_sandbox_restart() {
+    let mut steps = script();
+    finish(&mut steps, "réponse numéro un");
+    steps.push(json!({"launch":true}));
+    steps.extend(script());
+    finish(&mut steps, "réponse numéro deux");
+    let (e, fake) = env_sessions(&steps).await;
+    make_active_preset(&e).await;
+    choose(&e, "mini-swe-agent").await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    for (i, prompt) in ["premier message", "deuxième message"].iter().enumerate() {
+        if i == 1 {
+            let hub = enginex_server::bridge::hub(&e.state, &sid);
+            wait_for(|| !hub.busy_or_settling()).await;
+            hub.stop_conn(&e.state, "essai de reprise").await;
+            choose(&e, "openhands").await;
+        }
+        let r = turn(&e, &sid, prompt).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+        let done = ev.until("turn_stored", |_| true).await;
+        assert_eq!(done["turn"]["status"], "completed", "{done}");
+    }
+    let exec = fake.received("command/exec");
+    assert_eq!(exec.len(), 2);
+    assert_eq!(exec[1]["params"]["command"][3], "mini-swe-agent");
+    assert!(!exec[1]["params"].to_string().contains("message"));
+    let writes = fake.received("command/exec/write");
+    let data = STANDARD
+        .decode(writes[1]["params"]["deltaBase64"].as_str().unwrap())
+        .unwrap();
+    let task = serde_json::from_slice::<Value>(&data).unwrap();
+    let task = task["task"].as_str().unwrap();
+    assert!(task.contains("premier message") && task.contains("réponse numéro un"));
+    assert_eq!(task.matches("deuxième message").count(), 1);
+    let s = e.get(&format!("/api/sessions/{sid}")).await.body;
+    assert_eq!(s["items"][1]["data"]["aggregatedOutput"], "résultat");
+    assert_eq!(s["items"][5]["data"]["text"], "réponse numéro deux");
+    assert!(!enginex_server::memory::should_close_with_turn(&e.state, &sid).await);
+    assert!(fake.received("turn/start").is_empty() && fake.received("thread/start").is_empty());
+    assert!(fake.unexpected().is_empty());
+}
+
+#[tokio::test]
+async fn live_stop_terminates_only_the_sdk_and_closes_the_turn() {
+    let mut steps = script();
+    steps.push(json!({"expect":"command/exec/terminate","result":{}}));
+    steps.push(json!({"answer":"command/exec","result":{"exitCode":143}}));
+    let (e, fake) = env_sessions(&steps).await;
+    make_active_preset(&e).await;
+    choose(&e, "openhands").await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "essai").await;
+    wait_for(|| !fake.received("command/exec/write").is_empty()).await;
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+    // Clé temporaire de la sandbox factice. La portée expire à la fin du tour.
+    sqlx::query("DELETE FROM api_keys WHERE internal=1 AND name=?")
+        .bind(format!("sandbox:{sid}"))
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let key = sandbox_key(&e, &sid).await;
+    let chat = || {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::HOST, "enginex:8090")
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"enginex","messages":[{"role":"user","content":"test"}]}).to_string(),
+            ))
+            .unwrap();
+        e.router.clone().oneshot(req)
+    };
+    assert_eq!(chat().await.unwrap().status(), StatusCode::OK);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::HOST, "enginex:8090")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        e.router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        e.send("POST", &format!("/api/sessions/{sid}/interrupt"), json!({}))
+            .await
+            .status
+            .is_success()
+    );
+    let done = ev.until("turn_stored", |_| true).await;
+    assert_eq!(done["turn"]["status"], "interrupted");
+    assert_eq!(
+        fake.received("command/exec/terminate")[0]["params"]["processId"],
+        done["turn"]["id"]
+    );
+    assert!(fake.received("turn/interrupt").is_empty());
+    assert_eq!(chat().await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+async fn wait_for(f: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("condition jamais vraie");
+}
+
+#[tokio::test]
+async fn missing_live_sdk_never_falls_back_to_codex() {
+    let steps = script_with("text", |s| {
+        s.truncate(2);
+        s.push(json!({"expect":"command/exec","result":{"exitCode":127}}));
+    });
+    let (e, fake) = env_sessions(&steps).await;
+    make_active_preset(&e).await;
+    choose(&e, "openhands").await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "essai").await;
+    let end = ev.until("turn_stored", |_| true).await;
+    assert_eq!(end["turn"]["status"], "failed");
+    assert!(end["turn"]["error"].as_str().unwrap().contains("devbox"));
+    assert!(fake.received("turn/start").is_empty());
+    assert!(fake.received("command/exec/write").is_empty());
+}

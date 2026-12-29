@@ -140,12 +140,17 @@ pub(crate) fn peer_of(ext: &axum::http::Extensions) -> SocketAddr {
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
 }
 
-async fn harness_session(state: &AppState, name: &str) -> Option<(String, i64)> {
+async fn harness_session(state: &AppState, name: &str) -> Option<(String, i64, String)> {
     let sid = name.strip_prefix("sandbox:")?;
     if !state.queue().holds(&crate::queue::Who::Session(sid.into())) {
         return None;
     }
-    let preset = crate::bridge::hub(state, sid).harness_preset()?;
+    let (preset, effort) = crate::bridge::hub(state, sid).harness_preset()?;
+    if let Some(effort) = effort {
+        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chat_sessions s WHERE s.id=? AND s.harness IN ('mini-swe-agent','openhands') AND s.approval='auto' AND NOT EXISTS(SELECT 1 FROM bench_cases c WHERE c.session_id=s.id))")
+            .bind(sid).fetch_one(state.db()).await.ok()?;
+        return valid.then(|| (sid.into(), preset, effort));
+    }
     let running: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM bench_cases c JOIN bench_runs r ON r.id=c.run_id
         WHERE c.session_id=? AND r.preset_id=? AND c.status='running' AND r.status='running'
@@ -156,7 +161,7 @@ async fn harness_session(state: &AppState, name: &str) -> Option<(String, i64)> 
     .fetch_one(state.db())
     .await
     .ok()?;
-    running.then(|| (sid.into(), preset))
+    running.then(|| (sid.into(), preset, "medium".to_owned()))
 }
 
 pub async fn require_api_key(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -169,7 +174,7 @@ pub async fn require_api_key(State(state): State<AppState>, mut req: Request, ne
                 return V1Error::new(
                     StatusCode::FORBIDDEN,
                     "key_scope",
-                    "clé de sandbox : seules /v1/responses et /v1/models sont permises",
+                    "Cette clé de sandbox ne permet pas cet appel hors d’un tour autorisé.",
                 )
                 .into_response();
             }
@@ -971,7 +976,7 @@ pub async fn chat_completions(
     req["model"] = json!(p.name);
     sampling::inject(&mut req, &p.settings.sampling);
     let session = if let Some(c) = caller.as_ref().filter(|c| c.internal) {
-        let Some((sid, _)) = harness_session(&state, &c.name).await.filter(|(_, id)| *id == p.id) else {
+        let Some((sid, _, effort)) = harness_session(&state, &c.name).await.filter(|(_, id, _)| *id == p.id) else {
             return V1Error::new(
                 StatusCode::FORBIDDEN,
                 "key_scope",
@@ -981,11 +986,16 @@ pub async fn chat_completions(
         };
         let t = think(&state, &p);
         if t.on {
-            if let Some(n) = t.budget {
-                req["reasoning_budget_tokens"] = json!(n);
-            }
-            if let Some(e) = enginex_oai::native_effort(Some("medium"), t.levels) {
-                req["reasoning_effort"] = json!(e);
+            let budget = enginex_oai::request::effort_budget(Some(&effort), t.budget);
+            if budget == Some(0) {
+                req["reasoning_effort"] = json!("none");
+            } else {
+                if let Some(n) = budget {
+                    req["reasoning_budget_tokens"] = json!(n);
+                }
+                if let Some(e) = enginex_oai::native_effort(Some(&effort), t.levels) {
+                    req["reasoning_effort"] = json!(e);
+                }
             }
         }
         if let Some(n) = p.settings.max_output {

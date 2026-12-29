@@ -7,10 +7,15 @@ const MISSING: &str = "Harnais indisponible ou interrompu. Vérifiez la version 
 const STOPPED: &str = "Série arrêtée ou preset modifié.";
 
 impl Hub {
-    pub(crate) fn harness_preset(&self) -> Option<i64> {
+    pub(crate) fn harness_preset(&self) -> Option<(i64, Option<String>)> {
         let st = self.st.lock().expect("verrou");
         let t = st.turn.as_ref()?;
-        t.harness_preset.filter(|_| t.origin == "bench")
+        let preset = t.harness_preset?;
+        match (&t.live, t.origin) {
+            (Some(io), "user" | "verify") if !io.interrupted => Some((preset, Some(io.effort.clone()))),
+            (None, "bench") => Some((preset, None)),
+            _ => None,
+        }
     }
 
     pub(crate) fn harness_usage(&self, tokens: u64, tps: Option<f64>) {
