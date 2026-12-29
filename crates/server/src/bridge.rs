@@ -59,13 +59,10 @@ struct TurnState {
     /// Instantané d'avant le tour (avant que Codex ne connaisse l'id du tour).
     snap_pre: Option<String>,
     begun: Instant,
-    /// Compactages de Codex dans ce tour (garde-fou `MAX_COMPACTIONS`).
-    compactions: u32,
+    compactions: compaction::Guard,
 }
 
-/// Au-delà, le tour est interrompu : le contexte restant après un résumé ne
-/// suffit plus à avancer d'un pas, Codex boucle (résumé, relecture, résumé…).
-const MAX_COMPACTIONS: u32 = 3;
+mod compaction;
 
 struct PendingReq {
     rid: String,
@@ -658,7 +655,7 @@ impl Hub {
             started_at: now(),
             origin,
             snap_pre: None,
-            compactions: 0,
+            compactions: Default::default(),
             begun: Instant::now(),
         });
         st.last_activity = Instant::now();
@@ -1098,26 +1095,32 @@ impl Hub {
         self.emit("notice", json!({ "item": item }));
     }
 
-    /// Trop de compactages dans un tour : interrompu, avec la raison.
-    async fn stop_compaction_loop(self: &Arc<Self>, state: &AppState) {
+    async fn stop_compaction_loop(self: &Arc<Self>, state: &AppState, tid: &str) {
+        use compaction::STALLED_LIMIT;
+        let target = {
+            let st = self.st.lock().expect("verrou");
+            if st.turn.as_ref().and_then(|t| t.id.as_deref()) != Some(tid) {
+                return;
+            }
+            st.conn.as_ref().map(|c| (c.client.clone(), c.thread_id.clone()))
+        };
+        let Some((client, thread)) = target else { return };
         tracing::warn!(
-            "session {} : {MAX_COMPACTIONS} compactages dans le tour, interrompu",
+            "session {} : {STALLED_LIMIT} résumés consécutifs sans nouvelle action réussie",
             self.id
         );
-        self.notice(
-            state,
-            &format!(
-                "Tour arrêté : contexte résumé {MAX_COMPACTIONS} fois sans avancer. Le contexte du preset est trop \
-                 petit pour ce travail : augmentez le contexte ou baissez le budget de réflexion."
-            ),
-        )
-        .await;
+        // Ne jamais interrompre le tour suivant si l'accusé arrive en retard.
+        let turn = tid.to_owned();
         let hub = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = hub.interrupt().await {
+            if let Err(e) = client
+                .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
+                .await
+            {
                 tracing::warn!("session {} : turn/interrupt : {e}", hub.id);
             }
         });
+        self.notice(state, &format!("Tour interrompu après un contexte résumé {STALLED_LIMIT} fois de suite sans nouvelle commande, modification ou action d’outil réussie. Les fichiers sont conservés.")).await;
     }
 
     pub async fn interrupt(&self) -> Result<(), ApiError> {
@@ -1516,25 +1519,24 @@ impl Hub {
                         }
                     }
                 }
-                if method == "item/completed" && item["type"] == "contextCompaction" {
-                    // Codex vient de refaire son message developer avec les
-                    // instructions de la connexion (essai E9).
-                    let (sha, count) = {
+                if method == "item/completed" {
+                    let (sha, blocked) = {
                         let mut st = self.st.lock().expect("verrou");
-                        let count = st.turn.as_mut().map(|t| {
-                            t.compactions += 1;
-                            t.compactions
-                        });
-                        (st.conn_memory_sha.clone(), count)
+                        let blocked = st
+                            .turn
+                            .as_mut()
+                            .is_some_and(|t| tid.is_some() && t.id == tid && t.compactions.completed(&item));
+                        (st.conn_memory_sha.clone(), blocked)
                     };
-                    if let Some(sha) = sha {
+                    if item["type"] == "contextCompaction"
+                        && let Some(sha) = sha
+                    {
                         let _ = sessions::set_session_field(state, &self.id, "memory_seen", Some(&sha)).await;
                     }
-                    if count == Some(MAX_COMPACTIONS) {
-                        self.stop_compaction_loop(state).await;
+                    if blocked && let Some(id) = tid.as_deref() {
+                        self.stop_compaction_loop(state, id).await;
                     }
-                }
-                if method == "item/completed" {
+
                     let kind = item["type"].as_str().unwrap_or("unknown").to_string();
                     if let Err(e) = sessions::store_item(state, &self.id, tid.as_deref(), &iid, &kind, &item).await {
                         tracing::warn!("élément {iid} non stocké : {e}");

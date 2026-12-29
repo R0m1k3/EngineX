@@ -59,7 +59,9 @@ Include:
 - Important context, constraints, or user preferences
 - FILES: every file created or modified so far, one line each: path, approximate line count, and state \
 (COMPLETE, or PARTIAL with the last section written and the sections still missing)
-- What remains to be done (clear next steps, in order)
+- Checks already run, exact results, failures, and approaches that did not work. Keep concrete findings so the \
+next LLM can continue without repeating searches, reads, or browser actions.
+- What remains to be done, starting with the next specific action. If finished, say so and give the final answer.
 - Any critical data, commands, examples, or references needed to continue
 
 Files are on disk and intact. The next LLM must NOT rewrite a file marked COMPLETE; it may inspect it in \

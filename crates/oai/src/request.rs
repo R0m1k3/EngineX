@@ -451,10 +451,30 @@ impl<'a> Builder<'a> {
                 turn_calls.iter().map(|(a, b)| (a.as_str(), b.as_str())),
             ));
         }
+        // Les deux dernières séries de résultats restent intactes, appels
+        // parallèles compris. Ne pas tronquer de JSON structuré ni d'image.
+        let recent = self
+            .msgs
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| matches!(m, Msg::Assistant {calls,..} if !calls.is_empty()))
+            .nth(1)
+            .map_or(0, |(i, _)| i);
+        let mut terminals = std::collections::HashSet::new();
         for (i, m) in self.msgs.iter_mut().enumerate() {
             match m {
                 Msg::Assistant { calls, .. } if Some(i) != last => {
                     for c in calls {
+                        if i < recent
+                            && matches!(
+                                c.pointer("/function/name").and_then(Value::as_str),
+                                Some("exec_command" | "write_stdin" | "shell_command" | "shell")
+                            )
+                            && let Some(id) = c["id"].as_str().filter(|s| !s.is_empty())
+                        {
+                            terminals.insert(id.to_owned());
+                        }
                         let short = c
                             .pointer("/function/arguments")
                             .and_then(Value::as_str)
@@ -465,6 +485,12 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Msg::Tool { call_id, content } => {
+                    if i < recent
+                        && terminals.contains(call_id.as_str())
+                        && !content.trim_start().starts_with(['{', '['])
+                    {
+                        history::shorten_output(content);
+                    }
                     if let Some(n) = notes.get(call_id.as_str()).filter(|_| !call_id.is_empty()) {
                         content.push_str("\n\n");
                         content.push_str(n);

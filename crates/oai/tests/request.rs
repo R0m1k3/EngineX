@@ -484,3 +484,22 @@ fn template_effort_levels_are_sent_with_the_budget() {
     let b = think_body(json!({"reasoning": {"effort": "medium"}}), "salut");
     assert!(b.get("reasoning_effort").is_none());
 }
+
+#[test]
+fn old_terminal_output_is_bounded_without_losing_recent_parallel_calls() {
+    let long = format!("DÉBUT {} FIN", "é🛠".repeat(2500));
+    let mut input = vec![json!({"type":"message","role":"user","content":"test"})];
+    for id in 0..3 {
+        for name in ["exec_command", "custom"] {
+            input.push(json!({"type":"function_call","name":name,"call_id":format!("{id}{name}"),"arguments":"{}"}));
+        }
+        for name in ["exec_command", "custom"] {
+            input.push(json!({"type":"function_call_output","call_id":format!("{id}{name}"),"output":long}));
+        }
+    }
+    let m = msgs(base(json!(input)), &ctx());
+    let outputs: Vec<_> = m.iter().filter(|a| a["role"] == "tool").collect();
+    let short = outputs[0]["content"].as_str().unwrap();
+    assert!(short.starts_with("DÉBUT") && short.ends_with("FIN") && short.len() < 3300);
+    assert!(outputs[1..].iter().all(|v| v["content"] == long));
+}
