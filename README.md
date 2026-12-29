@@ -9,6 +9,9 @@ avec Codex dans une sandbox Docker, avec instantanés, vérification automatique
 mémoire en trois niveaux et retrouve les discussions passées. S'y ajoutent les tâches, les crons, les agents, les pages
 Fichiers et Git, l'aperçu des applis, le navigateur et le Tester de modèles.
 
+Le [guide de pilotage par API](scripts/pilotage-api.md) détaille les contrôles des moteurs, les essais de harnais,
+le suivi des suppressions et la configuration du banc GPU isolé.
+
 ## Installation (Portainer ou compose de l'Unraid)
 
 Il faut le pilote NVIDIA et le NVIDIA Container Toolkit sur l'hôte.

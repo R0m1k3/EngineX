@@ -55,7 +55,18 @@ needs no commands, use ENGINEX_FINAL immediately. Never submit an empty answer."
                          model_kwargs={"api_key": key, "api_base": url, "num_retries": 0},
                          cost_tracking="ignore_errors")
     result = DefaultAgent(model, Terminal(), **config).run(task)
-    return version("mini-swe-agent"), result.get("exit_status") == "Submitted", result.get("submission", "")
+    status = "finished" if result.get("exit_status") == "Submitted" else "incomplete"
+    return version("mini-swe-agent"), status, result.get("submission", ""), False
+
+
+def run_hands(conversation):
+    conversation.run()
+    retried = conversation.state.execution_status.value == "stuck"
+    if retried:
+        # run() réinitialise la détection de boucle seulement depuis STUCK.
+        # Un nouveau message remettrait le SDK à IDLE avant cette reprise.
+        conversation.run()
+    return conversation.state.execution_status.value, retried
 
 
 def hands(key, url, ctx, task):
@@ -85,11 +96,10 @@ def hands(key, url, ctx, task):
                                 max_iteration_per_run=100)
     try:
         conversation.send_message(task)
-        conversation.run()
-        ok = conversation.state.execution_status.value == "finished"
+        status, retried = run_hands(conversation)
     finally:
         conversation.close()
-    return version("openhands-sdk"), ok, answer
+    return version("openhands-sdk"), status, answer, retried
 
 
 def main():
@@ -105,10 +115,11 @@ def main():
     os.environ.update(LITELLM_LOCAL_MODEL_COST_MAP="True", MSWEA_SILENT_STARTUP="1",
                       OTEL_SDK_DISABLED="true", DO_NOT_TRACK="1")
     run = {"mini-swe-agent": mini, "openhands": hands}[name]
-    ver, ok, answer = run(key, url, int(ctx), task)
+    ver, status, answer, retried = run(key, url, int(ctx), task)
+    result = dict(ok=status == "finished", version=ver, status=status, retried=retried)
     if live:
-        return {"done": True, "ok": ok, "version": ver, "answer": (answer or "").strip()[:65536]}
-    return {"harness": name, "version": ver, "ok": ok, "events": events}
+        return dict(result, done=True, answer=(answer or "").strip()[:65536])
+    return dict(result, harness=name, events=events)
 
 
 if __name__ == "__main__":

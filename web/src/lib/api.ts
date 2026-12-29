@@ -443,6 +443,24 @@ export const stopEngine = () => request('POST', '/api/engine/stop');
 /** Tâche moteur en attente des requêtes : les interrompt et passe. */
 export const forceEngineJob = () => request('POST', '/api/engine/force');
 export const engineLogs = (tail = 200) => request<{ lines: string[] }>('GET', `/api/engine/logs?tail=${tail}`);
+export interface LabProfile {
+  preset_id: number; revision: number; installed: boolean; can_install: boolean;
+}
+export interface DriverState {
+  name: Driver; status: 'ready' | 'installed' | 'missing' | 'lab_offline' | 'lab_connected';
+  installed: boolean | null; profiles: LabProfile[];
+}
+export interface LabJob {
+  id: number; engine: Driver; preset_id: number; action: 'check' | 'test' | 'install';
+  status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'done' | 'failed' | 'unknown';
+  contact_lost?: boolean;
+  result?: {code: number; elapsed_ms: number; tools_ok?: boolean; text_ok?: boolean} | null;
+}
+export const engineInventory = () => request<{engines: DriverState[]; versions: Versions; lab_jobs: LabJob[]}>('GET', '/api/engines');
+export const checkDriver = (name: Driver) => request<TestResult & {build?: string}>('POST', `/api/engines/${name}/check`, {});
+export const labJob = (p: LabProfile, action: LabJob['action']) =>
+  request('POST', '/api/engine/lab/jobs', {preset_id: p.preset_id, revision: p.revision, action});
+export const cancelLab = (id: number) => request('POST', `/api/engine/lab/jobs/${id}/cancel`, {});
 export const versions = () => request<Versions>('GET', '/api/engine/versions');
 export const checkVersion = () => request<{ tag: string; build: string }>('POST', '/api/engine/versions/check');
 export const installVersion = (tag?: string) => request('POST', '/api/engine/versions/install', { tag: tag ?? null });
@@ -933,12 +951,32 @@ export const patchSession = (
   patch: { title?: string; approval?: Approval; archived?: boolean; preset_id?: number | null; effort?: Effort | null },
 ) =>
   request('PATCH', `/api/sessions/${id}`, patch);
-export async function deleteSession(id: string) {
+export async function deleteSession(id: string, progress?: (step: string) => void) {
+  type Job = { status: string; error?: string; detail?: string };
+  const path = `/api/sessions/${id}/deletion`;
   try {
-    await request('DELETE', `/api/sessions/${id}`);
+    let job = await request<Job>('POST', path);
+    let failed = 0;
+    while (job.status !== 'done') {
+      if (job.status === 'failed') throw new ApiError(409, job.error ?? 'internal', null, job.detail);
+      progress?.(job.status);
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      try {
+        job = await request<Job>('GET', path);
+        failed = 0;
+      } catch (e) {
+        if (e instanceof ApiError || ++failed >= 3) throw e;
+      }
+    }
   } catch (e) {
-    // Une seconde fenêtre a pu supprimer la même session.
+    // Après redémarrage, la disparition du suivi ne prouve pas la suppression.
     if (!(e instanceof ApiError && e.code === 'not_found')) throw e;
+    try {
+      await sessionDetail(id);
+      throw new Error('Suppression interrompue. Réessayez.');
+    } catch (check) {
+      if (!(check instanceof ApiError && check.code === 'not_found')) throw check;
+    }
   }
   uncertain.delete(id);
   try { sessionStorage.removeItem('enginex.pending.' + id); } catch { /* Stockage privé désactivé. */ }

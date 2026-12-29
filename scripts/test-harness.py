@@ -3,6 +3,8 @@ import base64
 import json
 import os
 import secrets
+import runpy
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,20 @@ from pathlib import Path
 
 runner = (Path("/usr/local/lib/enginex/harness.py") if __file__ == "<stdin>" else
           Path(__file__).resolve().parents[1] / "docker/devbox/enginex-harness.py")
+
+
+def check_resume():
+    resume = runpy.run_path(str(runner))["run_hands"]
+    for states in [["stuck", "finished"], ["stuck", "stuck"], ["error"], ["paused"],
+                   ["waiting_for_confirmation"], ["finished"]]:
+        remaining = iter(states)
+        status = SimpleNamespace(value="idle")
+        conversation = SimpleNamespace(state=SimpleNamespace(execution_status=status),
+                                       run=lambda: setattr(status, "value", next(remaining)))
+        assert resume(conversation) == (states[-1], len(states) == 2)
+
+
+check_resume()
 
 
 class Model(BaseHTTPRequestHandler):

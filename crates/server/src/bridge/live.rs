@@ -128,7 +128,7 @@ impl Hub {
         } else {
             let reply = result?;
             if reply["ok"] != true {
-                return Err(FAILED);
+                return Err(super::harness::failure(&reply, FAILED));
             }
             let answer = reply["answer"]
                 .as_str()

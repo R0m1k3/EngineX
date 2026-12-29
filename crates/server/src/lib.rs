@@ -19,13 +19,16 @@ pub mod config;
 pub mod copies;
 pub mod crons;
 pub mod db;
+mod deletions;
 mod drivers;
 pub mod engine_api;
+mod engine_control;
 pub mod error;
 pub mod feed;
 pub mod files;
 pub mod forge;
 pub mod git;
+mod lab;
 pub mod launcher;
 pub mod limiter;
 pub mod mask;
@@ -130,6 +133,11 @@ pub fn app(state: AppState) -> Router {
         .route("/api/presets/{id}/activate", post(presets::activate))
         .route("/api/presets/{id}/fit", post(presets::fit))
         .route("/api/presets/{id}/refresh-sources", post(presets::refresh_sources))
+        .route("/api/engines", get(engine_control::list))
+        .route("/api/engines/{name}/check", post(engine_control::check))
+        .route("/api/engine/lab/jobs", get(lab::list).post(lab::submit))
+        .route("/api/engine/lab/jobs/{id}/cancel", post(lab::cancel))
+        .route("/api/engine/lab/poll", post(lab::poll))
         .route("/api/engine", get(engine_api::engine))
         .route("/api/engine/stop", post(engine_api::stop))
         .route("/api/engine/force", post(engine_api::force))
@@ -199,6 +207,10 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/api/skills/{name}/enabled", put(skills::put_enabled))
         .route("/api/skills/{name}/always", put(skills::put_always))
+        .route(
+            "/api/sessions/{id}/deletion",
+            get(deletions::get).post(deletions::start),
+        )
         .route("/api/sessions", get(sessions::list).post(sessions::create))
         .route(
             "/api/sessions/{id}",

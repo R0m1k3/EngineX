@@ -392,7 +392,7 @@ fn mtime(p: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn test_json(r: &Result<TestReport, UpdateError>) -> String {
+pub(crate) fn test_json(r: &Result<TestReport, UpdateError>) -> String {
     let v = match r {
         Ok(t) => json!({"ok": true, "code": null, "message": null, "gpus": t.gpus, "has_fit": t.has_fit, "at": now()}),
         Err(e) => json!({"ok": false, "code": e.code(), "message": e.to_string(), "at": now()}),
@@ -642,6 +642,10 @@ pub(crate) fn engine_for_arch(state: &AppState, arch: &str) -> Option<PathBuf> {
 /// Architecture de Maxwell-V1-Flash (port AtomicChat, hors llama.cpp officiel).
 pub const MAXWELL_ARCH: &str = "maxwell-moe";
 
+pub(crate) fn valid_tag(tag: &str) -> bool {
+    TAG.is_match(tag)
+}
+
 pub(crate) fn bin_of(state: &AppState, tag: &str) -> PathBuf {
     if tag == IMAGE_TAG {
         state.config().image_bin.clone()
@@ -688,6 +692,7 @@ pub async fn check(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
 #[derive(Deserialize)]
 pub struct InstallBody {
     tag: Option<String>,
+    activate: Option<bool>,
 }
 
 pub async fn install(State(state): State<AppState>, ApiJson(b): ApiJson<InstallBody>) -> Result<Json<Value>, ApiError> {
@@ -703,12 +708,19 @@ pub async fn install(State(state): State<AppState>, ApiJson(b): ApiJson<InstallB
         // Seule la dernière version publiée s'installe.
         return Err(ApiError::BadRequest);
     }
+    let activate = b.activate.unwrap_or(true);
+    if !activate && (active_tag(&state).await? == rel.tag || bin_of(&state, &rel.tag).is_file()) {
+        return Err(ApiError::Invalid(
+            "Version déjà installée. Utilisez le contrôle du binaire sans bascule.".into(),
+        ));
+    }
     let reservation = begin_job(&state, "install", &rel.tag)?;
     let s = state.clone();
     tokio::spawn(async move {
         // Installer à la main une version écartée la remet en jeu.
         crate::autoupdate::unskip(&s, &rel.tag).await;
         let r = match download_version(&s, &rel).await {
+            Ok(()) if !activate => Ok(format!("{} installé et contrôlé", rel.tag)),
             Ok(()) => {
                 let gate = take_gate(&s).await;
                 switch_to(&s, &rel.tag, SwitchOrigin::Manual, gate)

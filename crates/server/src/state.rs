@@ -74,6 +74,7 @@ pub(crate) struct Inner {
     pub command: tokio::sync::Mutex<()>,
     pub admissions: tokio::sync::Mutex<()>,
     pub engine_job: Mutex<Option<JobState>>,
+    pub(crate) lab: tokio::sync::Mutex<crate::lab::Lab>,
     /// Moteur de secours : le moteur actif a échoué au lancement d'EngineX.
     pub fallback: AtomicBool,
     pub latest: Mutex<Option<Release>>,
@@ -105,6 +106,7 @@ pub(crate) struct Inner {
     pub sandboxes: crate::sandboxes::Sandboxes,
     /// Hubs des sessions ouvertes depuis le démarrage.
     pub hubs: Mutex<HashMap<String, Arc<crate::bridge::Hub>>>,
+    pub(crate) deletions: Mutex<HashMap<String, crate::deletions::Deletion>>,
     /// Un verrou par dossier de travail (instantanés, retours arrière).
     pub folder_locks: crate::snapshots::FolderLocks,
     /// Toute écriture de la mémoire passe par ce verrou (`memory::update`).
@@ -167,6 +169,7 @@ impl AppState {
             command: tokio::sync::Mutex::new(()),
             admissions: tokio::sync::Mutex::new(()),
             engine_job: Mutex::new(None),
+            lab: Default::default(),
             fallback: AtomicBool::new(false),
             latest: Mutex::new(None),
             probe: Mutex::new(None),
@@ -184,6 +187,7 @@ impl AppState {
             masker: Default::default(),
             sandboxes: Default::default(),
             hubs: Mutex::new(HashMap::new()),
+            deletions: Default::default(),
             folder_locks: Default::default(),
             memory_lock: tokio::sync::Mutex::new(()),
             board_lock: tokio::sync::Mutex::new(()),

@@ -6,6 +6,21 @@ use uuid::Uuid;
 const MISSING: &str = "Harnais indisponible ou interrompu. Vérifiez la version de la devbox dans Paramètres.";
 const STOPPED: &str = "Série arrêtée ou preset modifié.";
 
+pub(super) fn failure(report: &Value, fallback: &'static str) -> &'static str {
+    match report["status"].as_str() {
+        Some("stuck") if report["retried"] == true => {
+            "OpenHands répète les mêmes actions malgré une reprise. Les fichiers sont conservés."
+        }
+        Some("error") => "OpenHands a signalé une erreur pendant l’exécution. Les fichiers sont conservés.",
+        Some("paused") => "OpenHands s’est mis en pause. Les fichiers sont conservés.",
+        Some("waiting_for_confirmation") => {
+            "OpenHands attend une confirmation que ce mode automatique ne peut pas fournir."
+        }
+        Some("incomplete") => "mini-SWE-agent s’est arrêté sans soumettre de réponse finale.",
+        _ => fallback,
+    }
+}
+
 impl Hub {
     pub(crate) fn harness_preset(&self) -> Option<(i64, Option<String>)> {
         let st = self.st.lock().expect("verrou");
@@ -135,7 +150,7 @@ impl Hub {
                 .await;
         }
         if report["ok"] != true {
-            return Err("Le harnais n’a pas terminé l’exercice.");
+            return Err(failure(&report, "Le harnais n’a pas terminé l’exercice."));
         }
         self.on_notification(state, "turn/completed", json!({"turn":{"id":tid,"status":"completed"}}))
             .await;

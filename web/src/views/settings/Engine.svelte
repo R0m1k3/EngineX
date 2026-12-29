@@ -15,19 +15,45 @@
   import AppUpdate from './AppUpdate.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
-    versions, engine, checkVersion, installVersion, useVersion, rollbackVersion, deleteVersion, setAutoUpdate,
+    engineInventory, checkDriver, labJob, cancelLab, engine, checkVersion, installVersion, useVersion, rollbackVersion, deleteVersion, setAutoUpdate,
     driverName, message, jobError, JOB_KIND, JOB_STEP, forceEngineJob,
-    type Versions, type EngineInfo,
+    type Versions, type EngineInfo, type DriverState, type Driver, type LabJob,
   } from '../../lib/api';
 
   let v = $state<Versions | null>(null);
   let info = $state<EngineInfo | null>(null);
   let error = $state('');
   let checking = $state(false);
+  let drivers = $state<DriverState[]>([]);
+  let lab = $state<LabJob | null>(null);
+  let testing = $state<Driver | null>(null);
+  let diagnostics = $state<Partial<Record<Driver, string>>>({});
+  const states = {ready: 'En service', installed: 'Installé', missing: 'Absent', lab_offline: 'Banc non connecté', lab_connected: 'Banc connecté'};
+  const jobs = {queued: 'En attente', running: 'En cours', cancelling: 'Arrêt demandé', cancelled: 'Annulé', done: 'Terminé', failed: 'Échec', unknown: 'Arrêt à vérifier sur le banc'};
+  const actions = { check: 'Contrôle', test: 'Essai', install: 'Installation' };
+  const labBusy = $derived(lab && ['queued', 'running', 'cancelling', 'unknown'].includes(lab.status));
+
+  async function diagnose(name: Driver) {
+    testing = name;
+    try {
+      const result = await checkDriver(name);
+      diagnostics[name] = result.ok
+        ? `${result.build ?? 'Version inconnue'} · ${result.gpus ?? 0} GPU détecté(s)`
+        : result.message ?? 'Contrôle en échec.';
+    } catch (e) {
+      diagnostics[name] = message(e);
+    } finally {
+      testing = null;
+    }
+  }
 
   async function load() {
     try {
-      [v, info] = await Promise.all([versions(), engine()]);
+      const [inventory, current] = await Promise.all([engineInventory(), engine()]);
+      v = inventory.versions;
+      drivers = inventory.engines;
+      lab = inventory.lab_jobs[0] ?? null;
+      info = current;
       error = '';
     } catch (e) {
       error = message(e);
@@ -85,8 +111,43 @@
     {:else if info.state.state === 'stopped'}
       <p class="line">Moteur arrêté. <a href="#presets">Charger un preset</a></p>
     {/if}
-    <p class="line">llama.cpp · {info.build ?? 'Version inconnue'}. Maxwell est réservé aux modèles maxwell-moe.</p>
-    <p class="hint">QEngine, Strata et ik_llama.cpp sont en attente de validation GPU. Vous pouvez préparer leurs réglages dans <a href="#presets">Presets</a>.</p>
+    {#each drivers as d (d.name)}
+      <div class="driver">
+        <div>
+          <strong>{driverName(d.name)}</strong>
+          <span class="muted"> · {states[d.status]}</span>
+          {#if d.name === 'llama.cpp' && info.build}<span> · {info.build}</span>{/if}
+          {#if d.name === 'maxwell'}<p class="hint">Réservé aux modèles maxwell-moe.</p>{/if}
+          {#if diagnostics[d.name]}<p class="hint" role="status">{diagnostics[d.name]}</p>{/if}
+        </div>
+        {#if d.installed}
+          <Button size="sm" variant="ghost" disabled={running || !!testing} onclick={() => diagnose(d.name)}>
+            {testing === d.name ? 'Contrôle en cours…' : 'Contrôler'}
+          </Button>
+        {/if}
+        {#each d.profiles as profile (profile.preset_id)}
+          <div class="acts">
+            <a href={`#presets/${profile.preset_id}`}>Preset n° {profile.preset_id}</a>
+            <Button size="sm" disabled={!!labBusy} onclick={() => run(() => labJob(profile, 'check'))}>Contrôler</Button>
+            {#if profile.installed}
+              <Button size="sm" disabled={!!labBusy} onclick={() => run(() => labJob(profile, 'test'))}>Essayer sur le banc</Button>
+            {:else if profile.can_install}
+              <Button size="sm" disabled={!!labBusy} onclick={() => run(() => labJob(profile, 'install'))}>Installer sur le banc</Button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/each}
+    {#if lab}
+      <div class="acts" role="status">
+        <span>{actions[lab.action]} · {driverName(lab.engine)} · {lab.contact_lost ? 'Connexion perdue' : jobs[lab.status]}</span>
+        {#if lab.result}<span>{(lab.result.elapsed_ms / 1000).toFixed(1)} s · code {lab.result.code}</span>{/if}
+        {#if lab.status === 'running' || lab.status === 'queued'}
+          <Button size="sm" onclick={() => run(() => cancelLab(lab!.id))}>Annuler</Button>
+        {/if}
+      </div>
+    {/if}
+    <p class="hint">Les essais de QEngine, Strata et ik_llama.cpp nécessitent un banc GPU isolé. Leurs réglages sont dans <a href="#presets">Presets</a>.</p>
   </Section>
 
   <Section title="Mise à jour automatique" text="Une nouvelle version n’est installée qu’au repos : 10 min sans requête.">
@@ -171,6 +232,8 @@
 <style>
   .err { padding: var(--s4) var(--s6) 0; }
   .line { margin: 0; font-size: var(--fs-sm); }
+  .driver { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s2); border-top: 1px solid var(--line); padding-top: var(--s3); font-size: var(--fs-sm); }
+  .driver .acts { flex-basis: 100%; align-items: center; }
   .hint { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
   .muted { color: var(--muted); }
   .okc { color: var(--accent); }

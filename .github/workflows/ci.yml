@@ -54,6 +54,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build -p enginex-fake-llama
       - run: cargo test --workspace
+      - run: python3 scripts/test-engine-lab.py && python3 scripts/test-qengine.py
       - run: npm ci && npm run check && npm run build
         working-directory: web
 

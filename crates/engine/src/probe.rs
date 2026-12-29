@@ -255,7 +255,13 @@ pub async fn help(bin: &Path) -> Result<String, String> {
     {
         return Ok(out.clone());
     }
-    let (_, out) = run(bin, &["--help"], true, lib_dir(bin)).await?;
+    // A froid, le chargement des bibliothèques CUDA peut dépasser 10 s.
+    // Ne rejouer que la lecture d'aide et seulement après un délai dépassé.
+    let read = || run(bin, &["--help"], true, lib_dir(bin));
+    let (_, out) = match read().await {
+        Err(e) if e == "timeout" => read().await?,
+        result => result?,
+    };
     if let Some(k) = key {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Une entrée par chemin ; quelques moteurs installés au plus.

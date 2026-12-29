@@ -43,7 +43,7 @@
   let loaded = $state(false);
 
   let generation = 0;
-  let deleting = $state<Record<string, boolean>>({});
+  let deleting = $state<Record<string, string>>({});
   async function load() {
     const current = ++generation;
     try {
@@ -137,9 +137,12 @@
         ? `L’historique et tous les fichiers du dossier sessions/${s.work_dir} seront supprimés. Pour les conserver, archivez la session.`
         : 'L’historique sera supprimé. Les fichiers partagés du topic seront conservés.';
     if (!(await confirmDialog(msg, { title: `Supprimer « ${s.title} » ?`, confirm: 'Supprimer', danger: true }))) return;
-    deleting[s.id] = true;
+    deleting[s.id] = 'Suppression en cours…';
     try {
-      await deleteSession(s.id);
+      await deleteSession(s.id, step => {
+        deleting[s.id] = step === 'cleaning' ? 'Nettoyage des fichiers…' :
+          step === 'stopping' ? 'Arrêt de la sandbox…' : 'Fin des opérations en cours…';
+      });
       if (location.hash === `#sessions/${s.id}`) location.replace('#sessions');
       byTopic[s.topic_id] = (byTopic[s.topic_id] ?? []).filter(row => row.id !== s.id);
       if (found) found = found.filter(row => row.id !== s.id);
@@ -209,13 +212,13 @@
     <a href="#sessions/{s.id}" aria-current={s.id === selected ? 'page' : undefined}>
       <span class="t">
         <span class="ell">{s.title}</span>
-        {#if deleting[s.id]}<span class="where" role="status">Suppression en cours…</span>{/if}
+        {#if deleting[s.id]}<span class="where" role="status">{deleting[s.id]}</span>{/if}
         {#if sub}<span class="where ell">{where(s.topic_id)}</span>{/if}
       </span>
       {#if s.copy_branch}<span class="copy" use:tooltip={`Copie séparée : ${s.copy_branch}`}><Icon icon={GitBranch} size={14} />copie</span>{/if}
       {#if s.running}<StatusDot kind="ok" label="Tour en cours" />{/if}
     </a>
-    <IconButton icon={Ellipsis} disabled={deleting[s.id]} label="Actions de la session" size={screen.phone ? 'lg' : 'sm'} class="more" onclick={(e) => menu(e, s)} />
+    <IconButton icon={Ellipsis} disabled={!!deleting[s.id]} label="Actions de la session" size={screen.phone ? 'lg' : 'sm'} class="more" onclick={(e) => menu(e, s)} />
   </li>
 {/snippet}
 

@@ -1,0 +1,46 @@
+# Piloter EngineX par API
+
+Les routes ci-dessous nécessitent une session authentifiée ou une clé d’administration transmise par en-tête Bearer sur HTTPS. Injectez la clé depuis le coffre. Gardez les journaux HTTP sans en-têtes. Envoyez les corps en JSON.
+
+## Contrôler le moteur en service
+
+1. Lisez `GET /api/engines`. Vous obtenez le preset chargé, celui par défaut, les versions, les harnais et les cinq moteurs. `installed` indique la présence du fichier local. Pour un moteur externe, ce champ vaut `null` et chaque profil du banc déclare son propre état.
+2. Envoyez `POST /api/engines/llama.cpp/check` avec `{}`, ou avec `{"tag":"server-cuda-b13741"}` si cette version est déjà installée. Pour Maxwell, envoyez `{}` à `POST /api/engines/maxwell/check`. Vérifiez `ok`, `build`, `gpus` et `expected_gpus`. Ce contrôle du binaire préserve le modèle en service. Maxwell demande un modèle d’architecture `maxwell-moe`.
+3. Pour télécharger la dernière version de llama.cpp sans changer immédiatement de binaire, envoyez `{"activate":false}` à `POST /api/engine/versions/install`. Sans ce champ, l’installation lance aussi la bascule. Suivez `job` sur `GET /api/engine/versions` jusqu’à `finished` puis vérifiez `error`. Pour basculer explicitement au repos, utilisez `POST /api/engine/versions/{tag}/use`.
+
+## Modèle et harnais
+
+- `GET /api/presets` donne les identifiants, les réglages, le moteur, le harnais du Tester et la révision. Pour modifier un preset, envoyez par `PUT /api/presets/{id}` ses champs `name`, `settings`, `engine`, `driver_options`, `bench_harness` et la révision lue. En cas de conflit, relisez le preset.
+- `POST /api/presets/{id}/fit` avec les réglages dans `settings` estime la mémoire. Au repos, `POST /api/presets/{id}/try` avec `{}` mesure le modèle et tente de restaurer celui de départ. Vérifiez `GET /api/engine/trials` et `GET /api/engine`. Les actions `/load` et `/default` sont indépendantes.
+- Pour régler les prochains fils, lisez `GET /api/settings/sessions`, modifiez `harness` et renvoyez les réglages par PUT. Un fil existant conserve son harnais. Un nouveau fil accepte aussi `harness` sur `POST /api/sessions`. Les valeurs sont `codex`, `mini-swe-agent` et `openhands`. Les deux SDK expérimentaux nécessitent le mode automatique.
+- Pour comparer les trois harnais, lancez à tour de rôle `POST /api/bench/runs` avec par exemple `{"preset_id":9,"harness":"codex","cases":["bugfix"],"skills":false}`. Suivez `GET /api/bench/runs/{id}` et contrôlez le verdict de chaque exercice. Pour arrêter la série, utilisez `POST /api/bench/runs/{id}/stop`.
+
+## Suivre une suppression
+
+`POST /api/sessions/{id}/deletion` supprime définitivement le fil et son dossier. Une session en cours de travail est protégée. La réponse 202 confirme la prise en charge. Interrogez ensuite `GET /api/sessions/{id}/deletion` jusqu’à `done` ou `failed`. Les étapes intermédiaires sont `waiting`, `stopping` et `cleaning`. Le serveur poursuit le travail si le navigateur se déconnecte. Le suivi est en mémoire. Après un redémarrage, vérifiez directement la présence du fil. Le DELETE historique attend la fin de la suppression.
+
+## Brancher un banc GPU isolé
+
+Strata, ik_llama.cpp et QEngine restent réservés aux essais. Un banc connecté peut installer et lancer les profils autorisés sur sa propre machine. Il ne change jamais le moteur des sessions. Un résultat positif ne débloque pas automatiquement ces moteurs.
+
+Sur une machine de confiance dédiée, préparez un fichier JSON privé. Générez un UUID stable avec `python3 -c 'import uuid; print(uuid.uuid4())'`. Remplacez les valeurs et les chemins de cet exemple par ceux du banc.
+
+```json
+{
+  "worker": "24af059c-e52a-486f-92e9-7735bbc9ae37",
+  "profiles": [{
+    "engine": "qengine", "preset_id": 10, "revision": 3,
+    "check": ["/opt/banc/verifier-qengine"],
+    "install": ["/opt/banc/installer-qengine"],
+    "test": ["/opt/banc/essayer-qengine"],
+    "stopped": ["/opt/banc/verifier-arret"]
+  }]
+}
+```
+
+- Fixez localement chaque commande, ses arguments et les poids. Pour QEngine, exportez le script associé via `GET /api/presets/{id}/qengine/{revision}`. Il faut les poids natifs compatibles. Le GGUF du preset ne suffit pas.
+- `check` doit renvoyer zéro si le moteur est installé et utilisable. `install` est facultatif. `stopped` doit renvoyer zéro uniquement après vérification de l’arrêt effectif. Un simple contrôle de processus ne suffit pas si le moteur tourne en conteneur. En cas de doute, renvoyez un code non nul.
+- `test` doit arrêter le moteur même en cas d’annulation. Le banc transmet le code de sortie, la durée et les champs JSON facultatifs `text_ok`, `tools_ok` et `n_ctx`. Un champ absent indique une mesure manquante. Les sorties brutes restent sur le banc.
+- Injectez `ENGINEX_URL` et `ENGINEX_ADMIN_KEY` depuis le coffre du banc et lancez `python3 scripts/engine-lab.py /opt/banc/profils.json`. Le programme contacte `POST /api/engine/lab/poll` en sortie. Il ne nécessite aucun accès au Docker d’EngineX. La clé d’administration donne des droits étendus. Réservez-la à une machine de confiance.
+
+Une fois le profil visible sur `GET /api/engines`, envoyez `{"preset_id":10,"revision":3,"action":"check"}` à `POST /api/engine/lab/jobs`. Utilisez ensuite `install` si disponible puis `test`. Lisez `GET /api/engine/lab/jobs` ou annulez avec `POST /api/engine/lab/jobs/{id}/cancel`. Un seul travail peut occuper le banc. Une perte de contact après démarrage bloque toute relance jusqu’à confirmation de l’arrêt. Après contrôle sur place, utilisez le même fichier et l’option `--recover ID` puis redémarrez le programme.

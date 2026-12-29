@@ -631,10 +631,12 @@ pub(crate) async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
         return Err(ApiError::TurnInProgress);
     }
     let f = snapshots::folder(state, &r).await?;
+    crate::deletions::phase(state, id, "stopping");
     state.0.previews.forget_session(id);
     state.0.browser.close(id).await;
     // La sandbox et les terminaux doivent cesser d'écrire avant le nettoyage.
     hub.stop_conn(state, "session supprimée").await;
+    crate::deletions::phase(state, id, "cleaning");
     let mut _guard = None;
     if r.copy_branch.is_some() || r.work_dir.is_some() {
         _guard = Some(snapshots::lock(state, &f).await);

@@ -216,6 +216,7 @@ pub fn calm(state: &AppState) -> bool {
         .is_some_and(|j| !j.finished);
     state.queue().is_idle()
         && !crate::bridge::any_busy(state)
+        && !crate::deletions::busy(state)
         && now_ms() - state.last_done_ms() >= idle
         && !state.0.downloads.busy()
         && !job
