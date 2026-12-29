@@ -26,7 +26,7 @@ use crate::{
 const BASE_DEPTH: usize = 2;
 const NAME_MAX: usize = 120;
 
-const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,
+const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,p.bench_harness,
     json_set(p.driver_options,'$.qengine',json(p.qengine_options)) driver_options,
     coalesce(json_extract(m.meta,'$.arch'),'') arch,coalesce(p.external_engine,p.engine,case json_extract(m.meta,'$.arch') when 'maxwell-moe' then 'maxwell' else 'llama.cpp' end) engine
     FROM presets p JOIN models m ON m.id=p.model_id";
@@ -34,6 +34,7 @@ const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_
 #[derive(Clone, sqlx::FromRow)]
 pub struct PresetRow {
     pub engine: String,
+    pub bench_harness: String,
     pub arch: String,
     pub revision: i64,
     pub driver_options: String,
@@ -256,7 +257,7 @@ pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiEr
         "id": p.id, "name": p.name, "model_id": p.model_id,
         "settings": serde_json::to_value(serde_json::from_str::<PresetSettings>(&p.settings)?)?,
         "sources": serde_json::from_str::<Value>(&p.sources)?,
-        "active": Some(p.id) == active,"engine":p.engine,"revision":p.revision,
+        "active": Some(p.id) == active,"engine":p.engine,"bench_harness":p.bench_harness,"revision":p.revision,
         "driver_options":serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?,
         "unavailable":crate::drivers::reason(&p.engine,&p.arch),
         "qengine_supported":crate::qengine::supported(&p.arch),
@@ -280,6 +281,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     for p in &rows {
         let mut v = to_json(p, active)?;
         if let Some(l) = loaded.as_ref().filter(|l| l.id == p.id) {
+            v["loaded_harness"] = json!(l.bench_harness);
             v["loaded_revision"] = json!(l.revision);
             v["loaded_engine"] = json!(l.engine);
             v["reload_needed"] = json!(l.reload(p)?);
@@ -318,7 +320,7 @@ pub async fn copy(State(state): State<AppState>, ApiJson(b): ApiJson<CopyBody>) 
     if b.from.is_none() || b.model_id.is_some() {
         return Err(ApiError::BadRequest);
     }
-    let id:i64=sqlx::query_scalar("INSERT INTO presets(name,model_id,settings,sources,created_at,updated_at,engine,driver_options,external_engine,qengine_options) SELECT ?,model_id,settings,sources,?,?,engine,driver_options,external_engine,qengine_options FROM presets WHERE id=? RETURNING id")
+    let id:i64=sqlx::query_scalar("INSERT INTO presets(name,model_id,settings,sources,created_at,updated_at,engine,driver_options,external_engine,qengine_options,bench_harness) SELECT ?,model_id,settings,sources,?,?,engine,driver_options,external_engine,qengine_options,bench_harness FROM presets WHERE id=? RETURNING id")
         .bind(name).bind(now()).bind(now()).bind(b.from).fetch_optional(state.db()).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(json!({ "id": id })))
 }
@@ -368,6 +370,7 @@ async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Res
 
 #[derive(Deserialize)]
 pub struct UpdateBody {
+    bench_harness: Option<String>,
     engine: Option<String>,
     revision: Option<i64>,
     driver_options: Option<crate::drivers::Options>,
@@ -391,11 +394,15 @@ pub async fn update(
     let old = preset(&state, id).await?;
     check_accel(&state, old.model_id, &b.settings).await?;
     if b.revision.is_some_and(|r| r != old.revision)
-        || (b.engine.is_some() || b.driver_options.is_some()) && b.revision.is_none()
+        || (b.engine.is_some() || b.driver_options.is_some() || b.bench_harness.is_some()) && b.revision.is_none()
     {
         return Err(ApiError::ChangedSince);
     }
     let mut next = old.clone();
+    if let Some(h) = b.bench_harness {
+        crate::bench::check_harness(&h)?;
+        next.bench_harness = h;
+    }
     if let Some(engine) = b.engine {
         if !crate::drivers::ENGINES.contains(&engine.as_str()) {
             return Err(ApiError::BadRequest);
@@ -433,9 +440,9 @@ pub async fn update(
     next.revision += 1;
     let loaded = running(&state).filter(|p| p.id == id);
     let reload_needed = loaded.as_ref().map(|p| p.reload(&next)).transpose()?.unwrap_or(false);
-    let n=sqlx::query("UPDATE presets SET name=?,settings=?,engine=?,external_engine=?,driver_options=json_remove(?,'$.qengine'),qengine_options=json_extract(?,'$.qengine'),revision=revision+1,updated_at=? WHERE id=? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')")
+    let n=sqlx::query("UPDATE presets SET name=?,settings=?,engine=?,external_engine=?,driver_options=json_remove(?,'$.qengine'),qengine_options=json_extract(?,'$.qengine'),bench_harness=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')")
         .bind(&next.name).bind(&next.settings).bind((!external).then_some(&next.engine)).bind(external.then_some(&next.engine))
-        .bind(&next.driver_options).bind(&next.driver_options).bind(now()).bind(id).bind(old.revision)
+        .bind(&next.driver_options).bind(&next.driver_options).bind(&next.bench_harness).bind(now()).bind(id).bind(old.revision)
         .execute(state.db()).await?.rows_affected();
     if n == 0 {
         return Err(if preset(&state, id).await?.revision == old.revision {

@@ -458,3 +458,106 @@ async fn refused_binding_never_opens_a_sandbox() {
         0
     );
 }
+
+#[tokio::test]
+async fn harness_selected_by_preset_uses_only_the_running_case_and_is_scored() {
+    use axum::{
+        body::Body,
+        http::{Request, header},
+    };
+    use tower::ServiceExt;
+    let report = json!({"harness":"mini-swe-agent","ok":true,"version":"3.1.0",
+        "events":[{"command":"python3 -m unittest -v","exitCode":0}]})
+    .to_string();
+    let steps = script_with("text", |s| {
+        s.truncate(step_pos(s, 0, |v| v["expect"] == "turn/start"));
+        s.push(json!({"sleep_ms":1500}));
+        s.push(exec(0, &report));
+        s.extend([exec(0, ""), exec(0, "OK"), exec(0, "BENCH_SCORE 10/10"), exec(0, "")]);
+    });
+    let (e, fake) = env_sessions(&steps).await;
+    let preset = make_active_preset(&e).await;
+    let mut p = e.get("/api/presets").await.body[0].clone();
+    assert_eq!(p["bench_harness"], "codex");
+    p["bench_harness"] = json!("mini-swe-agent");
+    let r = e.send("PUT", &format!("/api/presets/{preset}"), p).await;
+    assert_eq!(r.body["reload_needed"], false, "{}", r.text);
+    for b in [
+        json!({"skills":true}),
+        json!({"cases":["landing"]}),
+        json!({"harness":"unknown"}),
+        json!({"preset_id":-1}),
+    ] {
+        assert!(e.send("POST", "/api/bench/runs", b).await.status.is_client_error());
+    }
+    let r = e.send("POST", "/api/bench/runs", json!({"cases":["bugfix"]})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let id = r.body["id"].as_i64().unwrap();
+    let run = e
+        .until(&format!("/api/bench/runs/{id}"), |v| {
+            v["cases"][0]["session_id"].is_string()
+        })
+        .await;
+    let sid = run["cases"][0]["session_id"].as_str().unwrap();
+    for _ in 0..500 {
+        if enginex_server::bridge::hub(&e.state, sid).snapshot(Value::Null)["turn"]["id"].is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // La clé de la fausse devbox n’est pas lisible. La remplacer dans cette base de test.
+    sqlx::query("DELETE FROM api_keys WHERE internal=1 AND name=?")
+        .bind(format!("sandbox:{sid}"))
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let key = sandbox_key(&e, sid).await;
+    let chat = || {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::HOST, "enginex:8090")
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"enginex","messages":[{"role":"user","content":"test"}]}).to_string(),
+            ))
+            .unwrap();
+        e.router.clone().oneshot(req)
+    };
+    assert_eq!(chat().await.unwrap().status(), StatusCode::OK);
+    let run = run_done(&e, id).await;
+    assert_eq!(run["configuration"]["harness"], "mini-swe-agent");
+    assert_eq!(run["configuration"]["harness_version"], "3.1.0");
+    assert_eq!(run["cases"][0]["points"], 20.0, "{}", run["cases"][0]);
+    assert!(fake.received("turn/start").is_empty());
+    assert_eq!(
+        fake.received("command/exec")[0]["params"]["command"][3],
+        "mini-swe-agent"
+    );
+    assert_eq!(chat().await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn missing_sdk_never_starts_codex_or_audits_the_workspace() {
+    let steps = script_with("text", |s| {
+        s.truncate(step_pos(s, 0, |v| v["expect"] == "turn/start"));
+        s.push(exec(127, ""));
+    });
+    let (e, fake) = env_sessions(&steps).await;
+    make_active_preset(&e).await;
+    let r = e
+        .send(
+            "POST",
+            "/api/bench/runs",
+            json!({"cases":["bugfix"],"harness":"openhands"}),
+        )
+        .await;
+    let run = run_done(&e, r.body["id"].as_i64().unwrap()).await;
+    let c = &run["cases"][0];
+    assert_eq!(c["status"], "failed");
+    assert!(c["reason"].as_str().unwrap().contains("devbox"), "{}", c["reason"]);
+    assert!(c["verdict"].is_null());
+    assert!(fake.received("turn/start").is_empty());
+    assert_eq!(fake.received("command/exec").len(), 1);
+}

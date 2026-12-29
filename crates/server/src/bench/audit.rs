@@ -597,6 +597,12 @@ async fn metrics(state: &AppState, sid: &str, since: i64, rows: &[(String, Strin
         })
         .sum();
     let (mut cmds, mut tools, mut tps_sum, mut tps_n) = (0, 0, 0.0, 0);
+    for (_, _, raw) in &turns {
+        if let Some(u) = raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+            tps_sum += u["speedSum"].as_f64().unwrap_or_default();
+            tps_n += u["speedCount"].as_i64().unwrap_or_default();
+        }
+    }
     for (kind, data) in rows {
         match kind.as_str() {
             "commandExecution" => cmds += 1,

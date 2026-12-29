@@ -288,10 +288,22 @@ export interface DriverOptions {
   'ik_llama.cpp': { primary: number; secondary: number | null; split_percent: number | null; margin_mib: number | null;
     batch: number | null; ubatch: number | null; cache: Cache };
 }
+export type Harness = 'codex' | 'mini-swe-agent' | 'openhands';
+export const harnessOptions: { value: Harness; label: string }[] = [
+  { value: 'codex', label: 'Codex' }, { value: 'mini-swe-agent', label: 'mini-SWE-agent' },
+  { value: 'openhands', label: 'OpenHands SDK' },
+];
+export function harnessName(config?: { harness?: Harness; harness_version?: string } | null) {
+  const name = harnessOptions.find(o => o.value === (config?.harness ?? 'codex'))?.label;
+  return config?.harness_version ? name + ' ' + config.harness_version : name;
+}
 export interface PresetDraft {
+  harness: Harness;
   base: Preset; name: string; settings: PresetSettings; driver: Driver; options: DriverOptions; extra: string; split: string;
 }
 export interface Preset {
+  bench_harness: Harness;
+  loaded_harness?: Harness;
   engine: Driver;
   revision: number;
   drivers: {name: Driver; reason: string | null}[];
@@ -408,8 +420,8 @@ export const measureStore = (store: string) =>
 export const presets = () => request<Preset[]>('GET', '/api/presets');
 export const newPreset = (model_id: number, name: string) => request<{id: number}>('POST', '/api/presets', { model_id, name });
 export const copyPreset = (from: number, name: string) => request<{ id: number }>('POST', '/api/presets', { from, name });
-export const savePreset = (id: number, name: string, settings: PresetSettings, engine: Driver, revision: number, driver_options: DriverOptions) =>
-  request<{ reload_needed: boolean }>('PUT', `/api/presets/${id}`, { name, settings, engine, revision, driver_options });
+export const savePreset = (id: number, name: string, settings: PresetSettings, engine: Driver, revision: number, driver_options: DriverOptions, bench_harness: Harness) =>
+  request<{ reload_needed: boolean }>('PUT', `/api/presets/${id}`, { name, settings, engine, revision, driver_options, bench_harness });
 export const deletePreset = (id: number, withModel = false) =>
   request<{ ok?: boolean; started?: boolean; model_kept?: boolean }>('DELETE', `/api/presets/${id}${withModel ? '?model=true' : ''}`);
 export const presetFit = (id: number, settings: PresetSettings, engine: Driver) =>
@@ -421,7 +433,7 @@ export const tryPreset = (id: number) => request('POST', `/api/presets/${id}/try
 export const cancelTrial = () => request('POST', '/api/engine/trials/cancel', {});
 export interface Trial {
   id: number; status: string; created_at: number; finished_at: number | null; error: string | null;
-  configuration: { name: string; engine: Driver; revision: number; settings: PresetSettings; file: string; build: string };
+  configuration: { harness?: Harness; harness_version?: string; name: string; engine: Driver; revision: number; settings: PresetSettings; file: string; build: string };
   result: { gpus?: Gpu[]; tools_ok?: boolean | null; n_ctx?: number | null; fallback?: [number,string] | null; load_ms: number; first_text_ms: number | null; total_ms: number; prompt_per_second: number | null; predicted_per_second: number | null } | null;
 }
 export const trials = () => request<Trial[]>('GET', '/api/engine/trials');
@@ -1595,8 +1607,8 @@ export interface BenchCompare {
 export const benchCases = () => request<BenchCaseDef[]>('GET', '/api/bench/cases');
 export const benchRuns = () => request<BenchRunSummary[]>('GET', '/api/bench/runs');
 export const benchRun = (id: number) => request<BenchRun>('GET', `/api/bench/runs/${id}`);
-export const startBench = (cases?: string[], skills = false) =>
-  request<{ id: number }>('POST', '/api/bench/runs', { cases, skills });
+export const startBench = (cases?: string[], skills = false, harness?: Harness, preset_id?: number) =>
+  request<{ id: number }>('POST', '/api/bench/runs', { cases, skills, harness, preset_id });
 export const stopBench = (id: number) => request('POST', `/api/bench/runs/${id}/stop`, {});
 export const deleteBench = (id: number) => request('DELETE', `/api/bench/runs/${id}`);
 export const rateBench = (run: number, caseId: number, b: { visual?: number; comment?: string }) =>

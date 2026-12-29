@@ -60,9 +60,11 @@ struct TurnState {
     snap_pre: Option<String>,
     begun: Instant,
     compactions: compaction::Guard,
+    harness_preset: Option<i64>,
 }
 
 mod compaction;
+mod harness;
 
 struct PendingReq {
     rid: String,
@@ -656,6 +658,7 @@ impl Hub {
             origin,
             snap_pre: None,
             compactions: Default::default(),
+            harness_preset: None,
             begun: Instant::now(),
         });
         st.last_activity = Instant::now();
@@ -902,6 +905,16 @@ impl Hub {
                 .await;
             return;
         }
+        if bench && self.turn_origin() == Some("bench") {
+            match self.run_harness(&state, &text).await {
+                Ok(true) => return,
+                Ok(false) => (),
+                Err(reason) => {
+                    self.fail_turn(&state, reason).await;
+                    return;
+                }
+            }
+        }
         match client
             .request("turn/start", types::turn_start(&thread_id, input, policy, &effort))
             .await
@@ -1141,6 +1154,13 @@ impl Hub {
                 }
             };
             if let Some((client, thread, tid)) = target {
+                if tid.starts_with("bench-") && self.turn_origin() == Some("bench") {
+                    return client
+                        .request("command/exec/terminate", types::exec_terminate(&tid))
+                        .await
+                        .map(|_| ())
+                        .map_err(|_| ApiError::Busy);
+                }
                 client
                     .request("turn/interrupt", json!({"threadId": thread, "turnId": tid}))
                     .await

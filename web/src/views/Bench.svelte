@@ -2,10 +2,10 @@
   import { poll } from '../lib/poll';
   import { onDestroy } from 'svelte';
   import {
-    benchCases, benchRuns, benchRun, startBench, stopBench, deleteBench, benchCompare, message,
+    presets, harnessName, harnessOptions, type Harness, type Preset, benchCases, benchRuns, benchRun, startBench, stopBench, deleteBench, benchCompare, message,
     type BenchCaseDef, type BenchRunSummary, type BenchRun, type BenchCase, type BenchCompare, type BenchSummary,
   } from '../lib/api';
-  import { Button, Segmented, Badge, EmptyState, Skeleton, confirmDialog, toast } from '../lib/ui';
+  import { Button, Select, Segmented, Badge, EmptyState, Skeleton, confirmDialog, toast } from '../lib/ui';
   import type { Tone } from '../lib/ui';
   import Page from '../lib/ui/Page.svelte';
   import { stamp } from '../lib/ui/format';
@@ -31,9 +31,14 @@
   let compare = $state<BenchCompare[]>([]);
   let error = $state('');
   let busy = $state(false);
+  let loaded = $state<Preset>();
+  let choice = $state<Harness>();
+  const active = $derived(runs.find((r) => r.status === 'running') ?? null);
+  const harness = $derived(active?.configuration?.harness ?? choice ?? loaded?.loaded_harness ?? 'codex');
+  const alternate = $derived(harness !== 'codex');
+  const codeKeys = $derived(defs?.filter(d => d.family === 'code').map(d => d.key) ?? []);
 
   const selected = $derived(current?.cases.find((c) => c.id === selectedId) ?? null);
-  const active = $derived(runs.find((r) => r.status === 'running') ?? null);
   let live = $state<BenchRun | null>(null);
   const liveCase = $derived(live?.cases.find((c) => c.status === 'running') ?? null);
   const liveIndex = $derived(live && liveCase ? live.cases.indexOf(liveCase) + 1 : 0);
@@ -45,7 +50,10 @@
 
   async function refresh() {
     try {
-      const [r, d] = await Promise.all([benchRuns(), defs ? Promise.resolve(defs) : benchCases()]);
+      const [ps, r, d] = await Promise.all([presets(), benchRuns(), defs ? Promise.resolve(defs) : benchCases()]);
+      const next = ps.find(p => p.loaded_engine);
+      if (next?.id !== loaded?.id) choice = undefined;
+      loaded = next;
       runs = r;
       defs = d;
       const run = r.find((x) => x.status === 'running');
@@ -75,7 +83,7 @@
   async function launch(keys?: string[]) {
     busy = true;
     try {
-      const { id } = await startBench(keys, withSkills);
+      const { id } = await startBench(keys, !alternate && withSkills, harness, loaded?.id);
       toast(keys?.length === 1 ? 'Test lancé.' : 'Lot lancé.');
       await refresh();
       await open(id);
@@ -146,10 +154,13 @@
     {#if active}
       <Button variant="danger" icon={Square} onclick={stop}>Stop</Button>
     {:else if tab === 'tests'}
+      {#if !alternate}
       <label class="skl"  title="Les compétences toujours actives et celles du dossier sont fournies au modèle pendant la série.">
         <input type="checkbox" bind:checked={withSkills} />Activer les compétences
       </label>
-      <Button variant="primary" icon={Play} onclick={() => launch()} disabled={busy}>Tout lancer ({defs?.length ?? 15})</Button>
+      <Button icon={Play} onclick={() => launch()} disabled={busy || !loaded}>Tout lancer ({defs?.length ?? 15})</Button>
+      {/if}
+      <Button variant="primary" icon={Play} onclick={() => launch(codeKeys)} disabled={busy || !loaded || !codeKeys.length}>Lancer les {codeKeys.length} tests de code</Button>
     {/if}
   {/snippet}
   {#snippet tabs()}
@@ -165,7 +176,13 @@
   {#if tab === 'speed'}
     <Speed />
   {:else if tab === 'tests'}
-    <p class="pad faint">Les exercices utilisent le preset en service, sans mémoire, clés du coffre ni serveurs MCP externes. Les compétences sont facultatives.</p>
+    <div class="pad harness">
+      <Select label="Harnais de cette série" options={harnessOptions} value={harness}
+          disabled={busy || !!active || !loaded} onchange={(e) => choice = e.currentTarget.value as Harness} />
+      <p class="faint">
+        {#if alternate}Ce harnais est réservé aux tests de code sans compétences. Les sessions restent sur Codex.{/if}
+        {#if !loaded}Chargez un preset pour commencer.{:else if !alternate}Chaque exercice démarre sans mémoire, clés du coffre ni serveurs MCP externes.{/if}</p>
+    </div>
     {#if !defs}
       <div class="pad"><Skeleton height="120px" /></div>
     {:else}
@@ -178,7 +195,7 @@
           <li>Les alertes (fichier long, commande répétée, paquet ajouté) sont pour information.</li>
         </ul>
       </details>
-      {#each FAMILIES as fam (fam)}
+      {#each FAMILIES.filter(f => !alternate || f === 'code') as fam (fam)}
         <h3 class="pad fam">{FAMILY[fam].label} <span class="faint small">· {defs.filter((d) => d.family === fam).length} tests</span></h3>
         <p class="faint small pad hint">{FAMILY[fam].hint}</p>
         <ul class="cases">
@@ -202,7 +219,7 @@
                 {#if lc.verdict}<Badge tone={VERDICT[lc.verdict].tone}>{VERDICT[lc.verdict].label} · {pts(lc.points)}/{lc.points_max}</Badge>
                 {:else}<Badge tone={tone(lc.status)} dot={lc.status === 'running'}>{STATUS[lc.status]}</Badge>{/if}
               {/if}
-              <Button size="sm" icon={Play} onclick={() => launch([d.key])} disabled={busy || !!active}>Lancer</Button>
+              <Button size="sm" icon={Play} onclick={() => launch([d.key])} disabled={busy || !!active || !loaded}>Lancer</Button>
             </li>
           {/each}
         </ul>
@@ -217,7 +234,7 @@
           {#each runs as r (r.id)}
             <li class:sel={current?.id === r.id}>
               <button type="button" class="runbtn" onclick={() => open(r.id)}>
-                <strong>Série {r.id}</strong> · {r.configuration?.name ?? r.preset} · {r.configuration ? r.configuration.engine + " rév. " + r.configuration.revision : "configuration inconnue"}{#if r.skills} <Badge>avec compétences</Badge>{/if}
+                <strong>Série {r.id}</strong> · {harnessName(r.configuration)} · {r.configuration?.name ?? r.preset} · {r.configuration ? r.configuration.engine + " rév. " + r.configuration.revision : "configuration inconnue"}{#if r.skills} <Badge>avec compétences</Badge>{/if}
                 <span class="faint small">{stamp(r.started_at)}</span>
                 <span class="small num">{line(r.summary)}</span>
               </button>
@@ -269,6 +286,8 @@
 </Page>
 
 <style>
+  .harness { margin-top: 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+  .harness p { flex: 1 1 300px; margin: 0; }
   .pad { padding: 0 var(--sp-4, 16px); }
   .howto { margin: 12px 0; }
   .howto ul { margin: 8px 0; padding-left: 20px; display: grid; gap: 4px; font-size: var(--fs-sm); }

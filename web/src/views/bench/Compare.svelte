@@ -1,23 +1,23 @@
 <script lang="ts">
   // Comparaison des presets : mêmes chiffres que le résumé d'un run, cumulés.
-  import type { BenchCaseDef, BenchCompare } from '../../lib/api';
+  import { harnessName, type BenchCaseDef, type BenchCompare } from '../../lib/api';
   import { EmptyState, Badge } from '../../lib/ui';
   import FlaskConical from '@lucide/svelte/icons/flask-conical';
   import { FAMILY, dur, pct, visual } from './shared';
 
   let { rows, defs }: { rows: BenchCompare[]; defs: BenchCaseDef[] } = $props();
-  const label = (p: BenchCompare) => p.configuration ? p.configuration.name + ' · ' + p.configuration.engine + ' rév. ' + p.configuration.revision : p.preset + ' · configuration inconnue';
+  const label = (p: BenchCompare) => p.configuration ? harnessName(p.configuration) + ' · ' + p.configuration.name + ' · ' + p.configuration.engine + ' rév. ' + p.configuration.revision : p.preset + ' · configuration inconnue';
   const avgDur = (p: BenchCompare) => (p.summary.audited ? Math.round(p.summary.duration_s / p.summary.audited) : 0);
 </script>
 
 {#if rows.length === 0}
   <div class="pad"><EmptyState icon={FlaskConical} title="Rien à comparer" text="La comparaison se remplit à chaque test contrôlé." /></div>
 {:else}
-  <p class="faint pad">Seules les séries de même configuration sont regroupées. Les anciennes séries sans configuration restent séparées. Résultat = points gagnés sur points possibles ; visuel = moyenne de vos notes.</p>
+  <p class="faint pad">Les séries sont regroupées par harnais, preset, réglages et exercices. Pour comparer les harnais, lancez les cinq tests de code sans compétences.</p>
   <div class="scroll">
     <table class="grid">
       <thead>
-        <tr><th>Preset</th><th class="num">Séries</th><th class="num">Réussis</th><th class="num">Résultat</th><th class="num">Visuel</th><th class="num">Durée moy.</th><th class="num">t/s</th></tr>
+        <tr><th>Harnais et preset</th><th class="num">Séries</th><th class="num">Réussis</th><th class="num">Résultat</th><th class="num">Visuel</th><th class="num">Durée moy.</th><th class="num">t/s</th></tr>
       </thead>
       <tbody>
         {#each rows as p, index (index)}

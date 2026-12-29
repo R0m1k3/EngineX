@@ -21,6 +21,16 @@ RUN apt-get update \
 # uv (script officiel), binaires dans /usr/local/bin.
 RUN curl -LsSf --retry 5 --retry-all-errors https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh
 
+# Un environnement par harnais. Les deux utilisent uniquement l’API du preset en service.
+ENV UV_PYTHON_INSTALL_DIR=/opt/enginex/python
+RUN uv python install 3.12 \
+    && uv venv --python 3.12 /opt/enginex/mini-swe-agent \
+    && uv pip install --no-cache --python /opt/enginex/mini-swe-agent/bin/python mini-swe-agent \
+    && uv venv --python 3.12 /opt/enginex/openhands \
+    && uv pip install --no-cache --python /opt/enginex/openhands/bin/python openhands-sdk openhands-tools \
+    && chmod -R a+rX /opt/enginex
+COPY enginex-harness.py /usr/local/lib/enginex/harness.py
+
 # Rust stable : rustup et la chaîne dans /usr/local ; CARGO_HOME pointe
 # ensuite vers le cache du projet (/cache/cargo).
 ENV RUSTUP_HOME=/usr/local/rustup

@@ -140,11 +140,32 @@ pub(crate) fn peer_of(ext: &axum::http::Extensions) -> SocketAddr {
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)))
 }
 
+async fn harness_session(state: &AppState, name: &str) -> Option<(String, i64)> {
+    let sid = name.strip_prefix("sandbox:")?;
+    if !state.queue().holds(&crate::queue::Who::Session(sid.into())) {
+        return None;
+    }
+    let preset = crate::bridge::hub(state, sid).harness_preset()?;
+    let running: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bench_cases c JOIN bench_runs r ON r.id=c.run_id
+        WHERE c.session_id=? AND r.preset_id=? AND c.status='running' AND r.status='running'
+        AND json_extract(r.configuration,'$.harness') IN ('mini-swe-agent','openhands'))",
+    )
+    .bind(sid)
+    .bind(preset)
+    .fetch_one(state.db())
+    .await
+    .ok()?;
+    running.then(|| (sid.into(), preset))
+}
+
 pub async fn require_api_key(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     match authenticate(&state, peer_of(req.extensions()), req.headers()).await {
         Ok((_, internal, name)) => {
-            req.extensions_mut().insert(Caller { internal, name });
-            if internal && !INTERNAL_ROUTES.contains(&req.uri().path()) {
+            if internal
+                && !INTERNAL_ROUTES.contains(&req.uri().path())
+                && !(req.uri().path() == "/v1/chat/completions" && harness_session(&state, &name).await.is_some())
+            {
                 return V1Error::new(
                     StatusCode::FORBIDDEN,
                     "key_scope",
@@ -152,6 +173,7 @@ pub async fn require_api_key(State(state): State<AppState>, mut req: Request, ne
                 )
                 .into_response();
             }
+            req.extensions_mut().insert(Caller { internal, name });
             next.run(req).await
         }
         Err(e) => e.into_response(),
@@ -481,6 +503,14 @@ impl Log {
             let d: Vec<String> = self.dropped.iter().map(|(k, n)| format!("{k}×{n}")).collect();
             format!(" ignorés=[{}]", d.join(", "))
         };
+        if self.route == "/v1/chat/completions"
+            && let Some(sid) = &self.session
+        {
+            crate::bridge::hub(state, sid).harness_usage(
+                tok("prompt_tokens") + tok("completion_tokens"),
+                timings.and_then(|t| t["predicted_per_second"].as_f64()),
+            );
+        }
         let (mut speed, stats) = speed_of(timings);
         let cores = cpu_cores(state, self.cpu0);
         if let Some(c) = cores {
@@ -489,7 +519,9 @@ impl Log {
         if let Some(mut st) = stats {
             st["preset"] = json!(self.preset);
             st["cpu_cores"] = json!(cores);
-            if let Some(sid) = &self.session {
+            if let Some(sid) = &self.session
+                && self.route == "/v1/responses"
+            {
                 crate::bridge::hub(state, sid).note_gen(&st);
             }
             *state.0.last_gen.lock().expect("stats") = Some(st);
@@ -938,6 +970,32 @@ pub async fn chat_completions(
     let mut abort = state.v1_abort_rx();
     req["model"] = json!(p.name);
     sampling::inject(&mut req, &p.settings.sampling);
+    let session = if let Some(c) = caller.as_ref().filter(|c| c.internal) {
+        let Some((sid, _)) = harness_session(&state, &c.name).await.filter(|(_, id)| *id == p.id) else {
+            return V1Error::new(
+                StatusCode::FORBIDDEN,
+                "key_scope",
+                "Exercice terminé ou preset modifié.",
+            )
+            .into_response();
+        };
+        let t = think(&state, &p);
+        if t.on {
+            if let Some(n) = t.budget {
+                req["reasoning_budget_tokens"] = json!(n);
+            }
+            if let Some(e) = enginex_oai::native_effort(Some("medium"), t.levels) {
+                req["reasoning_effort"] = json!(e);
+            }
+        }
+        if let Some(n) = p.settings.max_output {
+            req.as_object_mut().unwrap().remove("max_completion_tokens");
+            req["max_tokens"] = json!(n);
+        }
+        Some(sid)
+    } else {
+        None
+    };
     let log = Log {
         route: "/v1/chat/completions",
         preset: p.name.clone(),
@@ -945,7 +1003,7 @@ pub async fn chat_completions(
         started,
         dropped: BTreeMap::new(),
         cpu0: llama_cpu(&state),
-        session: None,
+        session,
     };
     let streamed = req.get("stream").and_then(Value::as_bool) == Some(true);
     let sent = tokio::select! {

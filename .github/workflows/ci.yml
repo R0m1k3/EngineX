@@ -95,6 +95,10 @@ jobs:
           build-args: CODEX_VERSION=${{ needs.contract.outputs.codex_version }}
           cache-from: type=gha,scope=devbox
           cache-to: type=gha,scope=devbox,mode=max
+      - name: Harnais du Tester avec un modèle simulé hors ligne
+        run: |
+          docker run --rm -i --network none -e CODEX_BIN=/usr/local/bin/codex enginex-devbox:ci \
+            python3 - /opt/enginex/mini-swe-agent/bin/python /opt/enginex/openhands/bin/python < scripts/test-harness.py
       # Le relais filtrant de la stack (`enginex dockergate`) à la place d'un
       # accès direct : le test passe par les mêmes contrôles qu'en production.
       - name: Réseau et relais Docker

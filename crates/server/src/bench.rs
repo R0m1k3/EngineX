@@ -63,21 +63,48 @@ pub async fn list_cases() -> Json<Value> {
     ))
 }
 
+pub(crate) fn check_harness(h: &str) -> Result<(), ApiError> {
+    match h {
+        "codex" | "mini-swe-agent" | "openhands" => Ok(()),
+        _ => Err(ApiError::Invalid("Harnais inconnu.".into())),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct StartBody {
+    harness: Option<String>,
+    preset_id: Option<i64>,
     cases: Option<Vec<String>>,
     #[serde(default)]
     skills: bool,
 }
 
 pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>) -> Result<Json<Value>, ApiError> {
+    let saved = presets::running(&state);
+    let harness = b
+        .harness
+        .as_deref()
+        .or_else(|| saved.as_ref().map(|p| p.bench_harness.as_str()))
+        .unwrap_or("codex");
+    check_harness(harness)?;
+    let alternate = harness != "codex";
     let keys: Vec<&'static Case> = match b.cases.filter(|c| !c.is_empty()) {
         Some(list) => list
             .iter()
             .map(|k| cases::get(k).ok_or_else(|| ApiError::Invalid(format!("test inconnu : {k}"))))
             .collect::<Result<_, _>>()?,
+        None if alternate => cases::all()
+            .iter()
+            .copied()
+            .filter(|c| c.family == Family::Code)
+            .collect(),
         None => cases::all().to_vec(),
     };
+    if alternate && (b.skills || keys.iter().any(|c| c.family != Family::Code)) {
+        return Err(ApiError::Invalid(
+            "Ce harnais accepte uniquement les exercices de code sans compétences.".into(),
+        ));
+    }
     let _g = START.lock().await;
     let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bench_runs WHERE status = 'running'")
         .fetch_one(state.db())
@@ -107,7 +134,13 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
     let loaded = presets::running(&state)
         .filter(|p| p.id == preset)
         .ok_or(ApiError::EngineNotReady)?;
+    if b.preset_id.is_some_and(|id| id != loaded.id)
+        || saved.as_ref().map(|s| (s.id, s.revision)) != Some((loaded.id, loaded.revision))
+    {
+        return Err(ApiError::ChangedSince);
+    }
     let mut config = crate::trials::configuration(&state, &loaded).await?;
+    config["harness"] = json!(harness);
     config["cases"] = json!(keys.iter().map(|k| k.key).collect::<Vec<_>>());
     config["probe"] = json!(state.0.probe.lock().expect("sonde").clone());
     config["fallback"] = json!(state.supervisor().fell_back().is_some());
@@ -134,7 +167,7 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
     }
     tx.commit().await?;
     let st = state.clone();
-    tokio::spawn(async move { run_task(st, run_id, preset, ids).await });
+    tokio::spawn(async move { run_task(st, run_id, preset, ids, alternate).await });
     Ok(Json(json!({"id": run_id})))
 }
 
@@ -504,7 +537,7 @@ async fn finish_run(state: &AppState, run_id: i64, status: &str) {
     }
 }
 
-async fn run_task(state: AppState, run_id: i64, preset: i64, cases_list: Vec<(i64, &'static Case)>) {
+async fn run_task(state: AppState, run_id: i64, preset: i64, cases_list: Vec<(i64, &'static Case)>, alternate: bool) {
     let topic = match workspace::ensure_topic(&state, "bench", "bench").await {
         Ok(t) => t,
         Err(e) => {
@@ -526,7 +559,7 @@ async fn run_task(state: AppState, run_id: i64, preset: i64, cases_list: Vec<(i6
             stopped = true;
             break;
         }
-        run_case(&state, run_id, preset, case_id, case, &topic).await;
+        run_case(&state, run_id, preset, case_id, case, &topic, alternate).await;
     }
     finish_run(&state, run_id, if stopped { "stopped" } else { "done" }).await;
     let word = if run_status(&state, run_id).await == "stopped" {
@@ -572,6 +605,7 @@ async fn run_case(
     case_id: i64,
     case: &'static Case,
     topic: &workspace::TopicInfo,
+    alternate: bool,
 ) {
     let (sid, _, work_dir) = match sessions::create_bound_session(
         state,
@@ -631,6 +665,11 @@ async fn run_case(
     }
     let timeout = Duration::from_secs(case.timeout_s.min(MAX_TURN_S));
     let (outcome, message) = crate::crons::run_prompt(state, &sid, case.prompt, timeout, "bench").await;
+    if alternate && outcome != "ok" {
+        // Un harnais absent ou interrompu ne doit pas recevoir un score, ni voir les tests cachés.
+        fail_case(state, case_id, &message).await;
+        return;
+    }
     let (status, reason) = if outcome == "ok" {
         ("done", None)
     } else if message.starts_with("délai dépassé") {

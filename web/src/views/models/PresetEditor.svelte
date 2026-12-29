@@ -19,7 +19,7 @@
   import Section from '../settings/Section.svelte';
   import Note from '../settings/Note.svelte';
   import {
-    savePreset, presetFit, message, engine, hasMtp, ApiError, VERDICT,
+    harnessOptions, savePreset, presetFit, message, engine, hasMtp, ApiError, VERDICT,
     type Preset, type PresetDraft, type LocalModel, type PresetSettings, type EngineInfo,
     type FitReport, type Gpu, type Verdict,
   } from '../../lib/api';
@@ -31,19 +31,20 @@
   const restored = untrack(() => $state.snapshot(previous));
   const base = untrack(() => restored?.base ?? $state.snapshot(preset));
   let options = $state(restored?.options ?? structuredClone(base.driver_options));
+  let harness = $state(restored?.harness ?? base.bench_harness);
   let driver = $state(restored?.driver ?? base.engine);
   let tab = $state('motor');
   let rename = $state(false);
   const native = $derived(driver === 'llama.cpp' || driver === 'maxwell');
-  const draft = () => JSON.stringify([name,s,options,driver,extra,split]);
+  const draft = () => JSON.stringify([name,s,options,driver,harness,extra,split]);
   let name = $state(restored?.name ?? base.name);
   let s = $state<PresetSettings>(restored?.settings ?? structuredClone(base.settings));
   let split = $state(restored?.split ?? base.settings.tensor_split?.join(',') ?? '');
   let extra = $state(restored?.extra ?? base.settings.extra_args.join(' '));
-  const original = JSON.stringify([base.name,base.settings,base.driver_options,base.engine,base.settings.extra_args.join(' '),base.settings.tensor_split?.join(',') ?? '']);
+  const original = JSON.stringify([base.name,base.settings,base.driver_options,base.engine,base.bench_harness,base.settings.extra_args.join(' '),base.settings.tensor_split?.join(',') ?? '']);
   const dirty = $derived(draft() !== original);
   $effect(() => {
-    const current = dirty ? $state.snapshot({base, name, settings:s, options, driver, extra, split}) : undefined;
+    const current = dirty ? $state.snapshot({base, name, settings:s, options, driver, harness, extra, split}) : undefined;
     untrack(() => changed(current));
   });
   let error = $state('');
@@ -167,7 +168,7 @@
     };
     busy = true;
     try {
-      const r = await savePreset(preset.id, name, settings, driver, base.revision, $state.snapshot(options));
+      const r = await savePreset(preset.id, name, settings, driver, base.revision, $state.snapshot(options), harness);
       toast(r.reload_needed ? 'Enregistré. Rechargez le preset pour appliquer ces réglages.' : 'Preset enregistré.', 'ok');
       await saved();
     } catch (e) {
@@ -207,6 +208,11 @@
   {#if tab === 'motor'}
     <DriverOptions {preset} arch={model?.meta.arch} {dirty} bind:driver bind:options />
     {#if driver !== 'qengine'}
+    {#if native}
+      <Section title="Exercices de code" text="Ce choix s’applique au Tester. Les sessions utilisent toujours Codex.">
+        <Select label="Harnais par défaut" bind:value={harness} options={harnessOptions} />
+      </Section>
+    {/if}
   <Section title="Contexte" text="QEngine utilise son propre contexte de test.">
     <div class="g4">
       <Input label="Contexte" unit="jetons" type="number" min="512" max={model?.meta.context_length ?? 1048576} step="1024"
