@@ -164,9 +164,12 @@ pub(crate) async fn post_in(
         let payload = json!({"title": title, "body": body, "link": note.link, "level": note.level, "id": id});
         tokio::spawn(async move { send_push(&s, &payload).await });
     }
-    let s = state.clone();
-    tokio::spawn(async move { crate::agents::on_note(&s, &note, &title, &body).await });
+    notify_agents(state.clone(), note, title, body);
     Ok(id)
+}
+
+fn notify_agents(s: AppState, note: Note, title: String, body: String) {
+    tokio::spawn(async move { crate::agents::on_note(&s, &note, &title, &body).await });
 }
 
 async fn unread(state: &AppState) -> Result<i64, sqlx::Error> {
