@@ -198,7 +198,7 @@ pub fn summarize(cs: &[Value]) -> Value {
     json!({
         "cases": cs.len(), "audited": audited.len(), "passed": passed, "partial": partial,
         "failed": audited.len() - passed - partial,
-        "result": (max > 0.0).then(|| pts / max * 100.0),
+        "result": if max > 0.0 { Some(pts / max * 100.0) } else { None },
         "visual": (!visuals.is_empty()).then(|| visuals.iter().sum::<f64>() / visuals.len() as f64),
         "visual_rated": visuals.len(), "to_rate": to_rate, "duration_s": duration,
         "tps": (!tps.is_empty()).then(|| tps.iter().sum::<f64>() / tps.len() as f64),
@@ -704,6 +704,7 @@ mod tests {
 
     #[test]
     fn summary_counts() {
+        assert!(summarize(&[])["result"].is_null());
         let c = |v: &str, p: f64, fam: &str, vis: Option<i64>| json!({"verdict": v, "points": p, "points_max": 20, "family": fam, "visual": vis});
         let s = summarize(&[
             c("passed", 20.0, "visual", Some(4)),

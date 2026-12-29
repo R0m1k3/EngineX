@@ -620,7 +620,7 @@ async fn metrics(state: &AppState, sid: &str, since: i64, rows: &[(String, Strin
     }
     json!({
         "duration_s": duration, "tokens": tokens, "commands": cmds, "tools": tools,
-        "tps": (tps_n > 0).then(|| tps_sum / tps_n as f64), "turns": turns.len(),
+        "tps": if tps_n > 0 { Some(tps_sum / tps_n as f64) } else { None }, "turns": turns.len(),
     })
 }
 
