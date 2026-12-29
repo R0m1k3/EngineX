@@ -449,7 +449,20 @@ pub async fn get(
     let more = items.len() as i64 > limit;
     items.truncate(limit as usize);
     items.reverse();
-    let ids = serde_json::to_string(&items.iter().filter_map(|x| x.0.as_ref()).collect::<Vec<_>>())?;
+    let ids = if items.is_empty() && q.before.is_none() {
+        // Un ancien tour interrompu peut n’avoir encore produit aucun élément.
+        serde_json::to_string(
+            &sqlx::query_scalar::<_, String>(
+                "SELECT id FROM chat_turns WHERE session_id=? ORDER BY rowid DESC LIMIT ?",
+            )
+            .bind(&id)
+            .bind(limit)
+            .fetch_all(state.db())
+            .await?,
+        )?
+    } else {
+        serde_json::to_string(&items.iter().filter_map(|x| x.0.as_ref()).collect::<Vec<_>>())?
+    };
     let turns: Vec<TurnRow> = sqlx::query_as(
         "SELECT id, status, error, usage, started_at, completed_at, origin, snap_pre, snap_post, changes \
          FROM chat_turns WHERE session_id = ? AND id IN (SELECT value FROM json_each(?)) ORDER BY started_at, rowid",
@@ -718,6 +731,7 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     // Moteur arrêté par Michael : rien ne se charge tout seul.
     presets::active_id(&state).await?.ok_or(ApiError::NoActivePreset)?;
     let want = preset_for(&state, &r).await.ok_or(ApiError::NoActivePreset)?;
+    presets::preset(&state, want).await?.usable()?;
     let wanted = v1::preset_info(&state, want)
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.message)))?

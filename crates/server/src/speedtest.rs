@@ -96,6 +96,7 @@ pub async fn run(State(state): State<AppState>, ApiJson(b): ApiJson<SpeedBody>) 
         "prompt": {"tokens": rate(&t, "prompt_n"), "per_second": rate(&t, "prompt_per_second")},
         "gen": {"tokens": rate(&t, "predicted_n"), "per_second": rate(&t, "predicted_per_second")},
         "draft": draft,
+        "first_text_ms":t["first_text_ms"],
         "total_ms": started.elapsed().as_millis() as u64,
         "log": log,
     })))
@@ -123,6 +124,18 @@ async fn measure(state: &AppState, ptok: u32, gtok: u32) -> Result<(v1::Active, 
         .await
         .map_err(|_| ApiError::NoActivePreset)?
         .ok_or(ApiError::NoActivePreset)?;
+    let mut stop = state.0.stop_epoch.subscribe();
+    tokio::select! {r=sample(state,p,ptok,gtok)=>r,_=stop.changed()=>Err(ApiError::EngineNotReady)}
+}
+
+pub(crate) async fn sample(
+    state: &AppState,
+    p: v1::Active,
+    ptok: u32,
+    gtok: u32,
+) -> Result<(v1::Active, Value), ApiError> {
+    let started = Instant::now();
+    let mut first = None;
     let mut req = json!({
         "model": p.name,
         "messages": [{"role": "user", "content": prompt(ptok)}],
@@ -153,12 +166,24 @@ async fn measure(state: &AppState, ptok: u32, gtok: u32) -> Result<(v1::Active, 
     let (mut pending, mut timings) = (Vec::<u8>::new(), None::<Value>);
     while let Some(chunk) = stream.next().await {
         let b = chunk.map_err(|e| ApiError::Invalid(format!("flux coupé : {e}")))?;
+        if pending.len() + b.len() > 8 << 20 {
+            return Err(ApiError::Invalid("Réponse trop volumineuse".into()));
+        }
         pending.extend_from_slice(&b);
         while let Some(i) = pending.iter().position(|c| *c == b'\n') {
             let line: Vec<u8> = pending.drain(..=i).collect();
             let Some(data) = line.strip_prefix(b"data: ") else {
                 continue;
             };
+            if first.is_none()
+                && serde_json::from_slice::<Value>(data).ok().is_some_and(|v| {
+                    v.pointer("/choices/0/delta/content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                })
+            {
+                first = Some(started.elapsed().as_millis() as u64);
+            }
             if !data.windows(9).any(|w| w == b"\"timings\"") {
                 continue;
             }
@@ -169,6 +194,8 @@ async fn measure(state: &AppState, ptok: u32, gtok: u32) -> Result<(v1::Active, 
             }
         }
     }
-    let t = timings.ok_or_else(|| ApiError::Invalid("llama-server n'a pas renvoyé de timings".into()))?;
+    let mut t = timings.ok_or_else(|| ApiError::Invalid("llama-server n'a pas renvoyé de timings".into()))?;
+    t["first_text_ms"] = json!(first);
+    t["total_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok((p, t))
 }

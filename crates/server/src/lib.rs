@@ -19,6 +19,7 @@ pub mod config;
 pub mod copies;
 pub mod crons;
 pub mod db;
+mod drivers;
 pub mod engine_api;
 pub mod error;
 pub mod feed;
@@ -46,6 +47,7 @@ pub mod state;
 pub mod stores;
 pub mod system;
 pub mod terminal;
+mod trials;
 pub mod v1;
 pub mod vault;
 pub mod verify;
@@ -121,6 +123,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/stores/move/cancel", post(model_move::cancel))
         .route("/api/presets", get(presets::list).post(presets::copy))
         .route("/api/presets/{id}", put(presets::update).delete(presets::delete))
+        .route("/api/presets/{id}/load", post(presets::load_saved))
+        .route("/api/presets/{id}/default", post(presets::set_default))
         .route("/api/presets/{id}/activate", post(presets::activate))
         .route("/api/presets/{id}/fit", post(presets::fit))
         .route("/api/presets/{id}/refresh-sources", post(presets::refresh_sources))
@@ -128,6 +132,9 @@ pub fn app(state: AppState) -> Router {
         .route("/api/engine/stop", post(engine_api::stop))
         .route("/api/engine/force", post(engine_api::force))
         .route("/api/engine/auto-update", put(autoupdate::set_auto))
+        .route("/api/presets/{id}/try", post(trials::start))
+        .route("/api/engine/trials", get(trials::list))
+        .route("/api/engine/trials/cancel", post(trials::cancel))
         .route("/api/engine/speedtest", post(speedtest::run))
         .route("/api/app/version", get(appupdate::version))
         .route("/api/app/check", post(appupdate::check))

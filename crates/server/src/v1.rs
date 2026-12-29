@@ -233,6 +233,9 @@ pub(crate) struct Active {
 }
 
 pub(crate) async fn active(state: &AppState) -> Result<Option<Active>, V1Error> {
+    if let Some(p) = presets::running(state) {
+        return info_from_row(state, p).await;
+    }
     let id = presets::active_id(state).await.map_err(internal_err)?;
     match id {
         Some(id) => preset_info(state, id).await,
@@ -256,6 +259,10 @@ pub(crate) async fn preset_info(state: &AppState, id: i64) -> Result<Option<Acti
         Err(crate::error::ApiError::NotFound) => return Ok(None),
         Err(e) => return Err(internal_err(e)),
     };
+    info_from_row(state, p).await
+}
+async fn info_from_row(state: &AppState, p: presets::PresetRow) -> Result<Option<Active>, V1Error> {
+    let id = p.id;
     let settings: PresetSettings = serde_json::from_str(&p.settings).map_err(|e| internal_err(e.into()))?;
     let m = models::model(state, p.model_id).await.map_err(internal_err)?;
     let vision = settings.mmproj && m.mmproj.is_some();

@@ -95,6 +95,9 @@ enum Action {
 
 /// Preset chargé (ou en chargement, ou en échec) selon le superviseur.
 fn loaded(state: &AppState) -> Option<i64> {
+    if state.0.reload.load(Ordering::SeqCst) {
+        return None;
+    }
     match state.supervisor().state() {
         EngineState::Stopped | EngineState::Stopping => None,
         s => s.preset_id(),
@@ -180,6 +183,15 @@ impl Queue {
         g.holders.is_empty() && g.waiting.is_empty()
     }
 
+    pub(crate) fn sessions_idle(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("file")
+            .holders
+            .keys()
+            .all(|who| !matches!(who, Who::Session(_)))
+    }
+
     pub fn holds(&self, who: &Who) -> bool {
         self.inner.lock().expect("file").holders.contains_key(who)
     }
@@ -203,10 +215,16 @@ impl Queue {
         on_wait: &(dyn Fn(Option<Value>) + Send + Sync),
         cancel: impl std::future::Future<Output = ()>,
     ) -> Result<Lease, String> {
+        if state.0.trial.load(Ordering::SeqCst) {
+            return Err("Essai temporaire en cours".into());
+        }
         let mut stopped = state.0.stop_epoch.subscribe();
         tokio::pin!(cancel);
         let ticket = {
             let mut g = self.inner.lock().expect("file");
+            if state.0.trial.load(Ordering::SeqCst) {
+                return Err("Essai temporaire en cours".into());
+            }
             g.next_ticket += 1;
             let ticket = g.next_ticket;
             g.waiting.push(Waiter {

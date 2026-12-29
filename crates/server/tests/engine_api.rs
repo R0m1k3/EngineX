@@ -238,3 +238,40 @@ async fn speedtest_refused_when_engine_not_ready() {
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
     assert_eq!(r.body["error"], "engine_not_ready", "{}", r.text);
 }
+
+#[tokio::test]
+async fn drivers_revision_and_trial() {
+    let e = env().await;
+    let a = common::make_active_preset(&e).await;
+    let b = e
+        .send("POST", "/api/presets", json!({"from":a,"name":"copie"}))
+        .await
+        .body["id"]
+        .as_i64()
+        .unwrap();
+    let p = e.get("/api/presets").await.body;
+    let settings = &p[0]["settings"];
+    let path = format!("/api/presets/{b}");
+    let mut edit = json!({"name":"copie","settings":settings,"revision":1,"engine":"strata","driver_options":{"strata":{"primary":0,"peer":1,"peer_pool":true}}});
+    assert_eq!(e.send("PUT", &path, edit.clone()).await.status, 200);
+    assert_eq!(e.send("PUT", &path, edit.clone()).await.status, 409);
+    for action in ["load", "try", "default"] {
+        assert_eq!(e.send("POST", &format!("{path}/{action}"), json!({})).await.status, 400)
+    }
+    assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], a);
+    edit["revision"] = json!(2);
+    edit["engine"] = json!("llama.cpp");
+    edit.as_object_mut().unwrap().remove("driver_options");
+    assert_eq!(e.send("PUT", &path, edit).await.status, 200);
+    let list = e.get("/api/presets").await.body;
+    let copy = list.as_array().unwrap().iter().find(|p| p["id"] == b).unwrap();
+    assert_eq!(copy["driver_options"]["strata"]["peer"], 1);
+    assert_eq!(copy["revision"], 3);
+    assert_eq!(e.send("POST", &format!("{path}/default"), json!({})).await.status, 200);
+    assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], a);
+    assert_eq!(e.send("POST", &format!("{path}/try"), json!({})).await.status, 200);
+    let trials = e.until("/api/engine/trials", |v| v[0]["status"] != "running").await;
+    assert_eq!(trials[0]["status"], "done", "{trials}");
+    assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], a);
+    assert_eq!(enginex_server::presets::default_id(&e.state).await.unwrap(), Some(b));
+}

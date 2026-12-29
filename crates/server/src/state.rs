@@ -64,6 +64,10 @@ pub(crate) struct Inner {
     /// (`timings` de llama-server), pour la page Modèles.
     pub last_gen: Mutex<Option<serde_json::Value>>,
     /// Installation ou bascule de moteur en cours (ou la dernière terminée).
+    pub loaded: Mutex<Option<crate::presets::PresetRow>>,
+    pub reload: AtomicBool,
+    pub cancel_trial: tokio::sync::watch::Sender<u64>,
+    pub trial: AtomicBool,
     pub stop_epoch: tokio::sync::watch::Sender<u64>,
     pub stop_pending: AtomicBool,
     pub command: tokio::sync::Mutex<()>,
@@ -151,6 +155,10 @@ impl AppState {
             stores: Default::default(),
             vram_others: Mutex::new(None),
             last_gen: Mutex::new(None),
+            loaded: Mutex::new(None),
+            reload: AtomicBool::new(false),
+            cancel_trial: tokio::sync::watch::channel(0).0,
+            trial: AtomicBool::new(false),
             stop_epoch: tokio::sync::watch::channel(0).0,
             stop_pending: AtomicBool::new(false),
             command: tokio::sync::Mutex::new(()),

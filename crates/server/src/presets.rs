@@ -5,7 +5,7 @@ use axum::{
     Json,
     extract::{Path as UrlPath, Query, State},
 };
-use enginex_engine::args::{DraftKind, PresetSettings, Reasoning, needs_reload};
+use enginex_engine::args::{DraftKind, PresetSettings, Reasoning};
 use enginex_hub::{
     fit::Verdict,
     gguf::GgufMeta,
@@ -26,8 +26,16 @@ use crate::{
 const BASE_DEPTH: usize = 2;
 const NAME_MAX: usize = 120;
 
-#[derive(sqlx::FromRow)]
+const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,p.driver_options,
+    coalesce(json_extract(m.meta,'$.arch'),'') arch,coalesce(p.engine,case json_extract(m.meta,'$.arch') when 'maxwell-moe' then 'maxwell' else 'llama.cpp' end) engine
+    FROM presets p JOIN models m ON m.id=p.model_id";
+
+#[derive(Clone, sqlx::FromRow)]
 pub struct PresetRow {
+    pub engine: String,
+    pub arch: String,
+    pub revision: i64,
+    pub driver_options: String,
     pub id: i64,
     pub name: String,
     pub model_id: i64,
@@ -37,7 +45,7 @@ pub struct PresetRow {
 }
 
 pub async fn preset(state: &AppState, id: i64) -> Result<PresetRow, ApiError> {
-    sqlx::query_as("SELECT id, name, model_id, settings, sources, updated_at FROM presets WHERE id = ?")
+    sqlx::query_as(&format!("{SELECT} WHERE p.id=?"))
         .bind(id)
         .fetch_optional(&state.0.db)
         .await?
@@ -238,25 +246,33 @@ pub async fn create_auto(state: &AppState, model_id: i64) -> anyhow::Result<i64>
     Ok(id)
 }
 
-fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiError> {
+pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiError> {
     Ok(json!({
         "id": p.id, "name": p.name, "model_id": p.model_id,
         "settings": serde_json::to_value(serde_json::from_str::<PresetSettings>(&p.settings)?)?,
         "sources": serde_json::from_str::<Value>(&p.sources)?,
-        "active": Some(p.id) == active,
+        "active": Some(p.id) == active,"engine":p.engine,"revision":p.revision,
+        "driver_options":serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?,
+        "unavailable":crate::drivers::reason(&p.engine,&p.arch),
+        "drivers":crate::drivers::ENGINES.map(|name|json!({"name":name,"reason":crate::drivers::reason(name,&p.arch)})),
     }))
 }
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<PresetRow> =
-        sqlx::query_as("SELECT id, name, model_id, settings, sources, updated_at FROM presets ORDER BY name, id")
-            .fetch_all(&state.0.db)
-            .await?;
-    let active = active_id(&state).await?;
+    let rows: Vec<PresetRow> = sqlx::query_as(&format!("{SELECT} ORDER BY p.name,p.id"))
+        .fetch_all(&state.0.db)
+        .await?;
+    let loaded = running(&state);
+    let active = loaded.as_ref().map(|p| p.id).or(state.supervisor().state().preset_id());
     let default = default_id(&state).await?;
     let mut out = Vec::new();
     for p in &rows {
         let mut v = to_json(p, active)?;
+        if let Some(l) = loaded.as_ref().filter(|l| l.id == p.id) {
+            v["loaded_revision"] = json!(l.revision);
+            v["loaded_engine"] = json!(l.engine);
+            v["reload_needed"] = json!(l.reload(p)?);
+        }
         v["default"] = json!(Some(p.id) == default);
         out.push(v);
     }
@@ -279,20 +295,8 @@ pub struct CopyBody {
 
 pub async fn copy(State(state): State<AppState>, ApiJson(b): ApiJson<CopyBody>) -> Result<Json<Value>, ApiError> {
     let name = check_name(&b.name)?;
-    let src = preset(&state, b.from).await?;
-    let t = now();
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO presets (name, model_id, settings, sources, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-    )
-    .bind(name)
-    .bind(src.model_id)
-    .bind(&src.settings)
-    .bind(&src.sources)
-    .bind(t)
-    .bind(t)
-    .fetch_one(&state.0.db)
-    .await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO presets(name,model_id,settings,sources,created_at,updated_at,engine,driver_options) SELECT ?,model_id,settings,sources,?,?,engine,driver_options FROM presets WHERE id=? RETURNING id")
+        .bind(name).bind(now()).bind(now()).bind(b.from).fetch_optional(state.db()).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -341,6 +345,9 @@ async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Res
 
 #[derive(Deserialize)]
 pub struct UpdateBody {
+    engine: Option<String>,
+    revision: Option<i64>,
+    driver_options: Option<crate::drivers::Options>,
     name: String,
     settings: PresetSettings,
 }
@@ -356,21 +363,58 @@ pub async fn update(
     }
     let old = preset(&state, id).await?;
     check_accel(&state, old.model_id, &b.settings).await?;
-    let old_s: PresetSettings = serde_json::from_str(&old.settings)?;
-    let reload_needed = active_id(&state).await? == Some(id) && needs_reload(&old_s, &b.settings);
-    sqlx::query("UPDATE presets SET name = ?, settings = ?, updated_at = ? WHERE id = ?")
-        .bind(name)
-        .bind(serde_json::to_string(&b.settings)?)
-        .bind(now())
-        .bind(id)
-        .execute(&state.0.db)
-        .await?;
+    if b.revision.is_some_and(|r| r != old.revision)
+        || (b.engine.is_some() || b.driver_options.is_some()) && b.revision.is_none()
+    {
+        return Err(ApiError::ChangedSince);
+    }
+    let mut next = old.clone();
+    if let Some(engine) = b.engine {
+        if !crate::drivers::ENGINES.contains(&engine.as_str()) {
+            return Err(ApiError::BadRequest);
+        }
+        next.engine = engine;
+    }
+    if let Some(opts) = b.driver_options {
+        opts.validate()?;
+        next.driver_options = serde_json::to_string(&opts)?;
+    }
+    next.name = name;
+    next.settings = serde_json::to_string(&b.settings)?;
+    next.revision += 1;
+    let loaded = running(&state).filter(|p| p.id == id);
+    let reload_needed = loaded.as_ref().map(|p| p.reload(&next)).transpose()?.unwrap_or(false);
+    let n=sqlx::query("UPDATE presets SET name=?,settings=?,engine=?,driver_options=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')")
+        .bind(&next.name).bind(&next.settings).bind(&next.engine).bind(&next.driver_options).bind(now()).bind(id).bind(old.revision)
+        .execute(state.db()).await?.rows_affected();
+    if n == 0 {
+        return Err(if preset(&state, id).await?.revision == old.revision {
+            ApiError::Busy
+        } else {
+            ApiError::ChangedSince
+        });
+    }
+    if loaded.is_some() {
+        let mut current = state.0.loaded.lock().expect("preset");
+        if current
+            .as_ref()
+            .is_some_and(|p| p.id == id && p.revision < next.revision)
+        {
+            if reload_needed {
+                state.0.reload.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                *current = Some(next);
+                state.0.reload.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
     Ok(Json(json!({ "reload_needed": reload_needed })))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FitBody {
+    engine: Option<String>,
     settings: PresetSettings,
 }
 
@@ -385,6 +429,9 @@ pub async fn fit(
     }
     let p = preset(&state, id).await?;
     let m: ModelRow = models::model(&state, p.model_id).await?;
+    if let Some(reason) = crate::drivers::reason(b.engine.as_deref().unwrap_or(&p.engine), &p.arch) {
+        return Err(ApiError::Invalid(reason.into()));
+    }
     Ok(Json(models::local_fit(&state, &m, &b.settings).await?))
 }
 
@@ -484,6 +531,26 @@ pub struct ActivateBody {
     temporary: bool,
 }
 
+pub(crate) fn running(state: &AppState) -> Option<PresetRow> {
+    let id = state.supervisor().state().preset_id()?;
+    state.0.loaded.lock().expect("preset").clone().filter(|p| p.id == id)
+}
+
+pub async fn set_default(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {
+    preset(&state, id).await?.usable()?;
+    set_setting(&state, "preset.default", Some(&id.to_string())).await?;
+    Ok(Json(json!({"default":id})))
+}
+
+pub async fn load_saved(
+    state: State<AppState>,
+    id: UrlPath<i64>,
+    ApiJson(mut b): ApiJson<ActivateBody>,
+) -> Result<Json<Value>, ApiError> {
+    b.temporary = true;
+    activate(state, id, ApiJson(b)).await
+}
+
 pub async fn activate(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<i64>,
@@ -491,6 +558,7 @@ pub async fn activate(
 ) -> Result<Json<Value>, ApiError> {
     let epoch = *state.0.stop_epoch.borrow();
     let p = preset(&state, id).await?;
+    p.usable()?;
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     let m: ModelRow = models::model(&state, p.model_id).await?;
     let report = models::local_fit(&state, &m, &s).await?;
@@ -498,12 +566,22 @@ pub async fn activate(
         return Err(ApiError::NofitConfirmRequired);
     }
     let reservation = engine_api::begin_job(&state, "activate", &id.to_string())?;
-    // Choix de Michael : preset par défaut des sessions.
+    // Compatibilité de /activate. /load et /default sont indépendants.
+    if b.temporary
+        && setting(&state, "preset.default").await?.is_none()
+        && let Some(previous) = active_id(&state).await?
+    {
+        set_setting(&state, "preset.default", Some(&previous.to_string())).await?;
+    }
     if !b.temporary {
         set_setting(&state, "preset.default", Some(&id.to_string())).await?;
     }
     let s = state.clone();
     tokio::spawn(async move {
+        while !s.queue().sessions_idle() && epoch == *s.0.stop_epoch.borrow() {
+            engine_api::set_job(&s, |j| j.step = "wait_sessions");
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
         let r = load(&s, id, &p.name, epoch).await;
         engine_api::end_job(&s, r);
         std::mem::drop(reservation);
@@ -522,13 +600,19 @@ pub async fn refresh_sources(
     let inputs = read_sources(&state, &m.repo, &meta).await;
     let merged: Merged = sampling::merge(&inputs, s.reasoning == Reasoning::On);
     s.sampling = merged.values.clone();
-    sqlx::query("UPDATE presets SET settings = ?, sources = ?, updated_at = ? WHERE id = ?")
-        .bind(serde_json::to_string(&s)?)
-        .bind(serde_json::to_string(&merged)?)
-        .bind(now())
-        .bind(id)
-        .execute(&state.0.db)
-        .await?;
+    let changed = sqlx::query(
+        "UPDATE presets SET settings = ?, sources = ?, updated_at = ?,revision=revision+1 WHERE id = ? AND revision=?",
+    )
+    .bind(serde_json::to_string(&s)?)
+    .bind(serde_json::to_string(&merged)?)
+    .bind(now())
+    .bind(id)
+    .bind(p.revision)
+    .execute(&state.0.db)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(ApiError::ChangedSince);
+    }
     let p = preset(&state, id).await?;
     Ok(Json(to_json(&p, active_id(&state).await?)?))
 }

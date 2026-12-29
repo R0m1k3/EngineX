@@ -1,0 +1,149 @@
+//! Essai exclusif. Le candidat ne devient jamais le preset actif persistant.
+use crate::{
+    engine_api,
+    error::ApiError,
+    presets::{self, PresetRow},
+    state::{AppState, now},
+    v1,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use serde_json::{Value, json};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+
+struct Exclusive(AppState);
+impl Drop for Exclusive {
+    fn drop(&mut self) {
+        self.0.0.trial.store(false, Ordering::SeqCst);
+    }
+}
+
+pub(crate) async fn configuration(state: &AppState, p: &PresetRow) -> Result<Value, ApiError> {
+    let (repo, file, sha, store): (String, String, String, Option<String>) =
+        sqlx::query_as("SELECT repo,file,sha256,store FROM models WHERE id=?")
+            .bind(p.model_id)
+            .fetch_one(state.db())
+            .await?;
+    let tag = if p.engine == "maxwell" {
+        "maxwell".to_string()
+    } else {
+        engine_api::active_tag(state).await?
+    };
+    let build: Option<String> = sqlx::query_scalar("SELECT build FROM engine_versions WHERE tag=?")
+        .bind(&tag)
+        .fetch_optional(state.db())
+        .await?;
+    Ok(
+        json!({"name":p.name,"id":p.id,"engine":p.engine,"revision":p.revision,"repo":repo,"file":file,"sha256":serde_json::from_str::<Value>(&sha)?,"store":store,"settings":serde_json::from_str::<Value>(&p.settings)?,"tag":tag,"build":build}),
+    )
+}
+
+pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
+    let mut stop = state.0.stop_epoch.subscribe();
+    let mut cancel = state.0.cancel_trial.subscribe();
+    let epoch = *stop.borrow();
+    let p = presets::preset(&state, id).await?;
+    p.usable()?;
+    let job = engine_api::begin_job(&state, "trial", &id.to_string())?;
+    state.0.trial.store(true, Ordering::SeqCst);
+    let exclusive = Exclusive(state.clone());
+    if !state.queue().is_idle()
+        || crate::bridge::any_busy(&state)
+        || sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM bench_runs WHERE status='running')")
+            .fetch_one(state.db())
+            .await?
+    {
+        return Err(ApiError::Busy);
+    }
+    let initial = match state.supervisor().state() {
+        enginex_engine::supervisor::EngineState::Stopped => None,
+        enginex_engine::supervisor::EngineState::Ready { .. } => {
+            Some(presets::running(&state).ok_or(ApiError::EngineNotReady)?)
+        }
+        _ => return Err(ApiError::EngineNotReady),
+    };
+    let config = configuration(&state, &p).await?;
+    let trial:i64=sqlx::query_scalar("INSERT INTO engine_trials(created_at,configuration,initial_id,epoch,status) VALUES(?,?,?,?,'running') RETURNING id")
+        .bind(now()).bind(config.to_string()).bind(initial.as_ref().map(|p|p.id)).bind(epoch as i64).fetch_one(state.db()).await?;
+    tokio::spawn(async move {
+        let _job = job;
+        let _exclusive = exclusive;
+        let started = Instant::now();
+        let gate = engine_api::take_gate(&state).await;
+        let mut prepared = false;
+        let attempt = async {
+            if epoch != *state.0.stop_epoch.borrow() {
+                return Err("Arrêt demandé".to_owned());
+            }
+            engine_api::launch_row(&state, p).await.map_err(|e| e.to_string())?;
+            prepared = true;
+            if !engine_api::wait_loaded(&state).await {
+                return Err("Chargement impossible".to_string());
+            }
+            let load_ms = started.elapsed().as_millis() as u64;
+            drop(gate);
+            let active = v1::active(&state)
+                .await
+                .map_err(|e| e.message)?
+                .ok_or("Moteur indisponible")?;
+            let (_, mut result) = crate::speedtest::sample(&state, active, 2048, 128)
+                .await
+                .map_err(|e| e.to_string())?;
+            result["load_ms"] = json!(load_ms);
+            Ok::<_, String>(result)
+        };
+        let mut outcome = tokio::select! {
+            biased;
+            _=stop.changed()=>Err("Arrêt demandé".into()),
+            _=cancel.changed()=>Err("Essai annulé".into()),
+            result=tokio::time::timeout(Duration::from_secs(3000),attempt)=>result.unwrap_or_else(|_|Err("Délai dépassé".into()))
+        };
+        let _gate = engine_api::take_gate(&state).await;
+        if prepared || state.supervisor().state().preset_id() != initial.as_ref().map(|p| p.id) {
+            if !state.supervisor().stop(true).await {
+                outcome = Err("Arrêt du candidat non confirmé".into())
+            } else if let Some(old) = initial
+                && epoch == *state.0.stop_epoch.borrow()
+            {
+                if engine_api::launch_row(&state, old).await.is_err() || !engine_api::wait_loaded(&state).await {
+                    outcome = Err("Impossible de rétablir le preset précédent".into());
+                }
+            }
+        }
+        let status = if outcome.is_ok() { "done" } else { "failed" };
+        let saved = sqlx::query("UPDATE engine_trials SET status=?,finished_at=?,result=?,error=? WHERE id=?")
+            .bind(status)
+            .bind(now())
+            .bind(outcome.as_ref().ok().map(Value::to_string))
+            .bind(outcome.as_ref().err())
+            .bind(trial)
+            .execute(state.db())
+            .await;
+        engine_api::end_job(
+            &state,
+            saved
+                .map_err(|e| e.to_string())
+                .and(outcome.map(|_| "Essai terminé".into())),
+        );
+    });
+    Ok(Json(json!({"id":trial})))
+}
+
+pub async fn cancel(State(s): State<AppState>) -> Json<Value> {
+    s.0.cancel_trial.send_modify(|e| *e += 1);
+    Json(json!({"ok":true}))
+}
+
+pub async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rows:Vec<String>=sqlx::query_scalar("SELECT json_object('id',id,'created_at',created_at,'finished_at',finished_at,'configuration',json(configuration),'status',status,'result',json(result),'error',error) FROM engine_trials ORDER BY id DESC LIMIT 100").fetch_all(s.db()).await?;
+    Ok(Json(Value::Array(
+        rows.into_iter()
+            .map(|s| serde_json::from_str(&s))
+            .collect::<Result<_, _>>()?,
+    )))
+}

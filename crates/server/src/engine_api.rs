@@ -163,6 +163,12 @@ pub fn effective_ctx(state: &AppState, preset_id: i64, preset_ctx: u64) -> u64 {
 /// Lance le preset `id` avec le moteur courant (arrête l'éventuel précédent).
 pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
     let p = presets::preset(state, id).await?;
+    launch_row(state, p).await
+}
+
+pub(crate) async fn launch_row(state: &AppState, p: presets::PresetRow) -> Result<(), ApiError> {
+    p.usable()?;
+    let id = p.id;
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     let epoch = *state.0.stop_epoch.borrow();
     let m = models::model(state, p.model_id).await?;
@@ -279,6 +285,8 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
         })
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+    *state.0.loaded.lock().expect("preset") = Some(p);
+    state.0.reload.store(false, Ordering::SeqCst);
     state.queue().note_launch(id, s.parallel);
     Ok(())
 }
@@ -436,6 +444,10 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
         }
         Origin::Env => {}
     }
+    if sqlx::query("UPDATE engine_trials SET status='interrupted',finished_at=?,error='Serveur redémarré. Vérifiez le moteur avant de recharger.' WHERE status='running'").bind(now()).execute(state.db()).await?.rows_affected()>0 {
+        set_setting(state,"preset.active",None).await?;
+        return Ok(());
+    }
     if let Some(epoch) = setting(state, "engine.stop_epoch").await? {
         state.0.stop_epoch.send_replace(epoch.parse()?);
     }
@@ -495,7 +507,10 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     };
     Ok(Json(json!({
         "state": st,
-        "preset_id": presets::active_id(&state).await?,
+        "preset_id":st.preset_id(),
+        "loaded":presets::running(&state).map(|p|json!({"id":p.id,"name":p.name,"revision":p.revision,"engine":p.engine})),
+        "trial":state.0.trial.load(Ordering::SeqCst),
+        "reload_needed":state.0.reload.load(Ordering::SeqCst),
         "gpus": gpus,
         "tools_ok": probe.as_ref().and_then(|p| p.tools_ok),
         "n_ctx": probe.as_ref().and_then(|p| p.n_ctx),

@@ -1,0 +1,100 @@
+//! Options conservées même pour un pilote en attente de qualification.
+//! Aucun chemin, argument libre ou accès réseau dans les profils candidats.
+use crate::{engine_api::MAXWELL_ARCH, error::ApiError, presets::PresetRow};
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Options {
+    pub strata: Strata,
+    #[serde(rename = "ik_llama.cpp")]
+    pub ik: Ik,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Strata {
+    primary: u8,
+    peer: Option<u8>,
+    peer_pool: bool,
+    primary_mib: Option<u32>,
+    peer_mib: Option<u32>,
+    ram_mib: Option<u32>,
+    cache: Cache,
+    auto_fit: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ik {
+    primary: u8,
+    secondary: Option<u8>,
+    split_percent: Option<u8>,
+    margin_mib: Option<u32>,
+    batch: Option<u32>,
+    ubatch: Option<u32>,
+    cache: Cache,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum Cache {
+    #[default]
+    Auto,
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl Options {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let s = &self.strata;
+        let i = &self.ik;
+        if s.peer == Some(s.primary)
+            || (s.peer_pool && s.peer.is_none())
+            || i.secondary == Some(i.primary)
+            || i.split_percent
+                .is_some_and(|p| !(1..100).contains(&p) || i.secondary.is_none())
+            || i.batch.zip(i.ubatch).is_some_and(|(b, u)| u > b)
+            || [i.batch, i.ubatch]
+                .into_iter()
+                .flatten()
+                .any(|b| !(1..=65536).contains(&b))
+        {
+            return Err(ApiError::Invalid(
+                "Vérifiez les cartes, la répartition et la taille des lots.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub const ENGINES: [&str; 4] = ["llama.cpp", "maxwell", "strata", "ik_llama.cpp"];
+
+pub fn reason(engine: &str, arch: &str) -> Option<&'static str> {
+    match engine {
+        "maxwell" if arch != MAXWELL_ARCH => Some("Maxwell exige un modèle maxwell-moe."),
+        "llama.cpp" if arch == MAXWELL_ARCH => Some("Ce modèle exige la variante Maxwell."),
+        "maxwell" | "llama.cpp" => None,
+        "strata" => Some("Strata reste à valider sur le banc isolé avant son utilisation en session."),
+        "ik_llama.cpp" => Some("ik_llama.cpp reste à valider sur le banc isolé avant son utilisation en session."),
+        _ => Some("Moteur inconnu."),
+    }
+}
+
+impl PresetRow {
+    pub fn usable(&self) -> Result<(), ApiError> {
+        if let Some(reason) = reason(&self.engine, &self.arch) {
+            return Err(ApiError::Invalid(reason.into()));
+        }
+        Ok(())
+    }
+    pub fn reload(&self, other: &Self) -> Result<bool, ApiError> {
+        Ok(self.id != other.id
+            || self.model_id != other.model_id
+            || self.engine != other.engine
+            || enginex_engine::args::needs_reload(
+                &serde_json::from_str(&self.settings)?,
+                &serde_json::from_str(&other.settings)?,
+            ))
+    }
+}

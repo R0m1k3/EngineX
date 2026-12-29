@@ -98,13 +98,25 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
             "navigateur de l'audit indisponible, rien n'est lancé : {e}"
         )));
     }
+    if state.0.trial.load(std::sync::atomic::Ordering::SeqCst)
+        || state.0.reload.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(ApiError::Busy);
+    }
+    let loaded = presets::running(&state)
+        .filter(|p| p.id == preset)
+        .ok_or(ApiError::EngineNotReady)?;
+    let mut config = crate::trials::configuration(&state, &loaded).await?;
+    config["cases"] = json!(keys.iter().map(|k| k.key).collect::<Vec<_>>());
+    config["probe"] = json!(state.0.probe.lock().expect("sonde").clone());
+    config["fallback"] = json!(state.supervisor().fell_back().is_some());
     let mut tx = state.db().begin().await?;
     let run_id: i64 = sqlx::query_scalar(
-        "INSERT INTO bench_runs (preset_id, status, started_at, skills) VALUES (?, 'running', ?, ?) RETURNING id",
+        "INSERT INTO bench_runs (preset_id, status, started_at, skills,configuration) VALUES (?, 'running', ?, ?,?) RETURNING id",
     )
     .bind(preset)
     .bind(now())
-    .bind(b.skills)
+    .bind(b.skills).bind(config.to_string())
     .fetch_one(&mut *tx)
     .await?;
     let mut ids = Vec::new();
@@ -160,18 +172,51 @@ pub fn summarize(cs: &[Value]) -> Value {
 }
 
 pub async fn list_runs(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<(i64, i64, String, i64, Option<i64>, bool)> = sqlx::query_as(
-        "SELECT id, preset_id, status, started_at, finished_at, skills != 0 FROM bench_runs ORDER BY id DESC LIMIT 100",
+    #[derive(sqlx::FromRow)]
+    struct Summary {
+        id: i64,
+        preset_id: i64,
+        name: Option<String>,
+        status: String,
+        started_at: i64,
+        finished_at: Option<i64>,
+        skills: bool,
+        configuration: Option<String>,
+    }
+    let mut tx = state.db().begin().await?;
+    let rows: Vec<Summary> = sqlx::query_as(
+        "SELECT r.*,p.name FROM bench_runs r LEFT JOIN presets p ON p.id=r.preset_id ORDER BY r.id DESC LIMIT 100",
     )
-    .fetch_all(state.db())
+    .fetch_all(&mut *tx)
     .await?;
+    let cases:Vec<(i64,String,String)>=sqlx::query_as("SELECT run_id,case_key,json_object('visual',visual,'verdict',verdict,'points',points,'points_max',points_max,'audit',json_object('metrics',CASE WHEN json_valid(audit_json) THEN json_extract(audit_json,'$.metrics') END)) FROM bench_cases WHERE run_id IN (SELECT id FROM bench_runs ORDER BY id DESC LIMIT 100) ORDER BY id").fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let mut grouped: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+    for (id, key, data) in cases {
+        let mut v: Value = serde_json::from_str(&data)?;
+        if let Some(case) = cases::get(&key) {
+            v["family"] = json!(case.family.key());
+            if v["points_max"].is_null() {
+                v["points_max"] = json!(case.points_max());
+            }
+        }
+        grouped.entry(id).or_default().push(v);
+    }
     let mut out = Vec::new();
-    for (id, preset, status, started, finished, skills) in rows {
-        let cs = case_rows(&state, id).await?;
-        out.push(json!({
-            "id": id, "preset_id": preset, "preset": preset_name(&state, preset).await, "status": status,
-            "started_at": started, "finished_at": finished, "skills": skills, "summary": summarize(&cs),
-        }));
+    for row in rows {
+        let config = row
+            .configuration
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()?;
+        let name = config
+            .as_ref()
+            .and_then(|c| c["name"].as_str())
+            .map(str::to_string)
+            .or(row.name)
+            .unwrap_or_else(|| format!("preset {} (supprimé)", row.preset_id));
+        out.push(json!({"id":row.id,"preset_id":row.preset_id,"preset":name,"configuration":config,"status":row.status,
+            "started_at":row.started_at,"finished_at":row.finished_at,"skills":row.skills,"summary":summarize(&grouped.remove(&row.id).unwrap_or_default())}));
     }
     Ok(Json(json!(out)))
 }
@@ -183,9 +228,15 @@ pub async fn get_run(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -
             .fetch_optional(state.db())
             .await?
             .ok_or(ApiError::NotFound)?;
+    let config = sqlx::query_scalar::<_, Option<String>>("SELECT configuration FROM bench_runs WHERE id=?")
+        .bind(id)
+        .fetch_one(state.db())
+        .await?
+        .map(|s| serde_json::from_str::<Value>(&s))
+        .transpose()?;
     let cs = case_rows(&state, id).await?;
     Ok(Json(json!({
-        "id": id, "preset_id": preset, "preset": preset_name(&state, preset).await, "status": status,
+        "configuration":config,"id": id, "preset_id": preset, "preset": preset_name(&state, preset).await, "status": status,
         "started_at": started, "finished_at": finished, "skills": skills, "summary": summarize(&cs), "cases": cs,
     })))
 }
@@ -359,11 +410,11 @@ pub async fn delete_run(State(state): State<AppState>, UrlPath(id): UrlPath<i64>
 
 /// Par preset et par réglage des compétences : résumé de tous ses tests audités, et résultat moyen par test.
 pub async fn compare(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let runs: Vec<(i64, i64, bool)> = sqlx::query_as("SELECT id, preset_id, skills != 0 FROM bench_runs ORDER BY id")
+    let runs: Vec<(i64, i64, bool,String)> = sqlx::query_as("SELECT id, preset_id, skills != 0,coalesce(configuration,printf('historique-%d',id)) FROM bench_runs ORDER BY id")
         .fetch_all(state.db())
         .await?;
-    let mut per_preset: BTreeMap<(i64, bool), (Vec<Value>, usize)> = BTreeMap::new();
-    for (run, preset, skills) in runs {
+    let mut per_preset: BTreeMap<_, (Vec<Value>, usize)> = BTreeMap::new();
+    for (run, preset, skills, config) in runs {
         let cs: Vec<Value> = case_rows(&state, run)
             .await?
             .into_iter()
@@ -372,12 +423,12 @@ pub async fn compare(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
         if cs.is_empty() {
             continue;
         }
-        let e = per_preset.entry((preset, skills)).or_default();
+        let e = per_preset.entry((preset, skills, config)).or_default();
         e.0.extend(cs);
         e.1 += 1;
     }
     let mut out = Vec::new();
-    for ((preset, skills), (cs, nruns)) in per_preset {
+    for ((preset, skills, config), (cs, nruns)) in per_preset {
         let mut by_case: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
         for c in &cs {
             by_case
@@ -402,7 +453,7 @@ pub async fn compare(State(state): State<AppState>) -> Result<Json<Value>, ApiEr
             })
             .collect();
         out.push(json!({
-            "preset_id": preset, "preset": preset_name(&state, preset).await, "skills": skills, "runs": nruns,
+            "configuration":serde_json::from_str::<Value>(&config).ok(),"preset_id": preset, "preset": preset_name(&state, preset).await, "skills": skills, "runs": nruns,
             "summary": summarize(&cs), "cases": cases_json,
         }));
     }
