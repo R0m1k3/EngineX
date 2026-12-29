@@ -43,6 +43,9 @@
       {#if green}<Badge tone="ok">dernier état vert</Badge>{/if}
     </summary>
     <div class="body">
+      {#if last.status === 'passed'}
+        <p>{green && last.verified_sha ? 'Révision restaurable ' + last.verified_sha.slice(0, 10) : 'Tests réussis. Cette vérification ne permet pas de restaurer les fichiers.'} Les fichiers ignorés par Git sont exclus.</p>
+      {/if}
       {#each last.steps ?? [] as s, i (i)}
         {#if s.error}<p class="error step">{s.error}</p>
         {:else}

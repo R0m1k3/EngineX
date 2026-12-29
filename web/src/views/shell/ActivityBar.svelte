@@ -19,12 +19,12 @@
     onLogout,
   }: { page: string; onPalette: () => void; onPassword: () => void; onLogout: () => void } = $props();
 
-  const groups = [1, 2, 3, 4].map((g) => PAGES.filter((p) => p.group === g));
+  const groups = [1, 2, 3].map((g) => PAGES.filter((p) => p.group === g));
   const settings = pageDef('settings')!;
-  let wide = $state(typeof localStorage !== 'undefined' && localStorage.getItem('enginex.sidebar') === 'wide');
+  let wide = $state(typeof localStorage !== 'undefined' && (localStorage.getItem('enginex.sidebar') ?? (innerWidth >= 1024 ? 'wide' : 'narrow')) === 'wide');
   $effect(() => {
     document.documentElement.style.setProperty('--act-w', wide ? '208px' : '52px');
-    localStorage.setItem('enginex.sidebar', wide ? 'wide' : 'narrow');
+
   });
   const tip = (text: string) => (wide ? null : { text, side: 'right' as const });
   let account = $state(false);
@@ -32,15 +32,15 @@
 </script>
 
 <nav class="activity" class:wide aria-label="Pages">
-  <a class="logo" href="#dashboard" aria-label="EngineX, tableau de bord"><Logo size={24} /></a>
+  <a class="logo" href="#dashboard" aria-label="EngineX, tableau de bord"><Logo size={24} />{#if wide}<strong>EngineX</strong>{/if}</a>
   <button class="act" onclick={onPalette} use:tooltip={wide ? null : { text: 'Commandes', side: 'right', kbd: 'Ctrl K' }} aria-label="Commandes (Ctrl+K)">
     <Icon icon={Search} size={20} />{#if wide}<span class="lb">Commandes</span><kbd>Ctrl K</kbd>{/if}
   </button>
   {#each groups as g, i (i)}
-    <hr />
+    {#if wide}<div class="group">{['Espace de travail', 'Automatisation', 'Modèles et calcul'][i]}</div>{:else}<hr />{/if}
     {#each g as p (p.id)}
       <a class="act" class:on={page === p.id} href="#{p.id}" aria-current={page === p.id ? 'page' : undefined} aria-label={p.label} use:tooltip={tip(p.label)}>
-        <Icon icon={p.icon} size={22} />{#if wide}<span class="lb">{p.label}</span>{/if}
+        <Icon icon={p.icon} size={wide ? 17 : 22} />{#if wide}<span class="lb">{p.label}</span>{/if}
       </a>
     {/each}
   {/each}
@@ -55,14 +55,14 @@
     use:tooltip={tip('Compte')}
     onclick={() => (account = !account)}
   >
-    <Icon icon={CircleUser} size={22} />{#if wide}<span class="lb">Compte</span>{/if}
+    <Icon icon={CircleUser} size={wide ? 17 : 22} />{#if wide}<span class="lb">Compte</span>{/if}
   </button>
   <a class="act" class:on={page === settings.id} href="#settings" aria-current={page === 'settings' ? 'page' : undefined} aria-label={settings.label} use:tooltip={tip(settings.label)}>
-    <Icon icon={settings.icon} size={22} />{#if wide}<span class="lb">{settings.label}</span>{/if}
+    <Icon icon={settings.icon} size={wide ? 17 : 22} />{#if wide}<span class="lb">{settings.label}</span>{/if}
   </a>
   <button class="act" aria-label={wide ? 'Replier la barre latérale' : 'Déplier la barre latérale'} aria-expanded={wide}
-    use:tooltip={tip('Déplier la barre latérale')} onclick={() => (wide = !wide)}>
-    <Icon icon={wide ? PanelLeftClose : PanelLeftOpen} size={22} />{#if wide}<span class="lb">Replier</span>{/if}
+    use:tooltip={tip('Déplier la barre latérale')} onclick={() => { wide = !wide; localStorage.setItem('enginex.sidebar', wide ? 'wide' : 'narrow'); }}>
+    <Icon icon={wide ? PanelLeftClose : PanelLeftOpen} size={wide ? 17 : 22} />{#if wide}<span class="lb">Replier</span>{/if}
   </button>
 </nav>
 
@@ -116,7 +116,17 @@
   .wide .act.on::before { left: -8px; }
   .lb { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; justify-self: start; }
   kbd { font: inherit; font-size: var(--fs-xs); color: var(--faint); }
-  .wide hr { width: auto; }
+  .activity.wide { background: #18292e; color: #d3e2e4; padding-inline: 11px; }
+  .wide .logo { text-decoration: none; grid-template-columns:24px auto; justify-items:start; gap: 8px; height: 48px; min-height: 48px; color: #86d9c4; }
+  .wide strong { color: white; font-size: 19px; }
+  .group { font-weight: 600; color: #a4bbc2; font-size: 13px; padding: 18px 12px 6px; }
+  .wide .act { height: 37px; color: inherit; gap: 7px; font-size: 15px; border-radius: 7px; }
+  .wide .act:hover { background: #253b40; color: white; }
+  .wide .act.on { background: #284e49; color: #a0efdb; font-weight: 600; }
+  .wide .act.on::before { display: none; }
+  .wide kbd { color: #b7cacc; background: transparent; }
+  .wide .end { border-bottom: 1px solid #3c5156; padding-top: 16px; margin-bottom: 8px; }
+  @media(max-height: 850px) { .wide .act {height: 34px} .group {padding-top: 10px} }
   hr { width: 24px; margin: 6px 0; border: 0; border-top: 1px solid var(--line-strong); flex: none; }
   .end { margin-top: auto; }
 </style>

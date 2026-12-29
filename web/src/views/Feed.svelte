@@ -5,7 +5,7 @@
     webhooks, createWebhook, patchWebhook, deleteWebhook, agents, message,
     type FeedItem, type FeedLevel, type PushStatus, type PushMode, type Webhook, type Agent,
   } from '../lib/api';
-  import { openEvents } from '../lib/sse';
+  import { onFeedChange } from '../lib/sse';
   import {
     Button, IconButton, Input, Select, Switch, Tabs, Badge, EmptyState, Skeleton, confirmDialog, toast, int,
   } from '../lib/ui';
@@ -41,9 +41,15 @@
     download: 'téléchargement', engine: 'moteur', verify: 'vérification', disk: 'disque',
   };
 
+  let revision = 0;
+  let gap = $state(false);
+  let pageBusy = $state(false);
   async function load() {
+    const current = ++revision;
     try {
       const r = await feed({ limit: 50, unread: onlyUnread });
+      if (current !== revision) return;
+      if (!onlyUnread && r.oldest && items?.length && items[0].id < r.oldest - 1) gap = true;
       items = r.items;
       unread = r.unread;
       more = r.items.length === 50;
@@ -54,10 +60,16 @@
   }
 
   async function loadMore() {
-    if (!items?.length) return;
-    const r = await feed({ limit: 50, before: items[items.length - 1].id, unread: onlyUnread });
-    items = [...items, ...r.items];
-    more = r.items.length === 50;
+    if (!items?.length || pageBusy) return;
+    const current = revision;
+    pageBusy = true;
+    try {
+      const r = await feed({ limit: 50, before: items[items.length - 1].id, unread: onlyUnread });
+      if (current !== revision) return;
+      items = [...items, ...r.items];
+      more = r.items.length === 50;
+    } catch (e) { error = message(e); }
+    finally { pageBusy = false; }
   }
 
   const act = async (f: () => Promise<{ unread: number }>) => {
@@ -79,15 +91,7 @@
   }
 
   load();
-  const close = openEvents('/api/feed/events', {
-    feed: (d) => {
-      if (typeof d.unread === 'number') unread = d.unread;
-      if (d.item && items && !onlyUnread) items = [d.item, ...items.filter((x) => x.id !== d.item.id)];
-      else if (d.item || d.reload) load();
-    },
-  });
-  onDestroy(close);
-
+  onDestroy(onFeedChange(load));
   // Regroupement par jour pour la lecture.
   const dayKey = (t: number) => new Date(t * 1000).toDateString();
   function dayLabel(t: number) {
@@ -102,7 +106,10 @@
   }
   const groups = $derived.by(() => {
     const g: { key: string; label: string; items: FeedItem[] }[] = [];
+    const pending = (items ?? []).filter(i => i.source === 'approval' && !i.read && Date.now()/1000-i.at<3600);
+    if (pending.length) g.push({key:'approval',label:'Demandes d’accord à vérifier',items:pending});
     for (const i of items ?? []) {
+      if (pending.includes(i)) continue;
       const k = dayKey(i.at);
       if (g.at(-1)?.key !== k) g.push({ key: k, label: dayLabel(i.at), items: [] });
       g.at(-1)!.items.push(i);
@@ -278,6 +285,7 @@
         <Button variant="ghost" size="sm" icon={CheckCheck} onclick={() => act(() => feedRead({ all: true }))} disabled={!unread}>Tout marquer lu</Button>
         <Button variant="ghost" size="sm" icon={Trash2} onclick={clearAll} disabled={!items?.length}>Vider</Button>
       </div>
+      {#if gap}<p role="status">Une partie de l’historique n’est plus disponible. Le fil conserve les 500 dernières notifications.</p>{/if}
       {#if items && !items.length}
         <EmptyState icon={Bell} title={onlyUnread ? 'Tout est lu' : 'Rien pour l’instant'} text="Les crons finis, les tours longs, les vérifications rouges, les demandes d’accord, les téléchargements et les webhooks arrivent ici." />
       {:else if items}

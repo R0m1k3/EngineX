@@ -66,6 +66,7 @@
   let conflict = $state(false);
   let mdSource = $state(false);
   let editor = $state<ReturnType<typeof Editor> | null>(null);
+  let transfer = $state('');
   let uploadInput: HTMLInputElement;
 
   const join = (dir: string, name: string) => (dir ? `${dir}/${name}` : name);
@@ -210,8 +211,11 @@
     uploadInput.value = '';
     if (!files.length) return;
     await act(async () => {
-      for (const f of files) {
-        const p = join(folder, f.name);
+      const destination = folder;
+      try {
+      for (const [i,f] of files.entries()) {
+        transfer = `Envoi de ${f.name} (${i+1}/${files.length})`;
+        const p = join(destination, f.name);
         try {
           await wsUpload(p, f);
         } catch (e) {
@@ -224,7 +228,8 @@
           } else throw e;
         }
       }
-      opened[folder] = true;
+      opened[destination] = true;
+      } finally { transfer = ''; }
     }, files.length === 1 ? `${files[0].name} envoyé.` : `${files.length} fichiers envoyés.`);
   }
 
@@ -357,6 +362,9 @@
       <p class="alert err" role="alert"><Icon icon={TriangleAlert} size={16} /><span>{error}</span></p>
     {/if}
 
+    <div class="location">{folder.includes('/sessions/') ? 'Dossier de session' : 'Espace de travail'} · {where(folder)}
+      {#if transfer}<div role="status">{transfer}</div>{/if}
+    </div>
     <div class="tree">
       <div class="node root" class:here={folder === ''} style:--d={0}>
         <button class="hit" onclick={() => (folder = '')}>
@@ -476,6 +484,7 @@
 
 
 <style>
+  .location { padding: 8px 14px; font-size:var(--fs-sm); color:var(--muted); overflow-wrap:anywhere; border-bottom:1px solid var(--line); }
   /* Page bord à bord : la vue de la coquille perd sa marge tant que Fichiers est affiché. */
 
   .fx {

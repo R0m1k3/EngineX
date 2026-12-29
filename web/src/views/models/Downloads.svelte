@@ -61,7 +61,7 @@
   {#if error}<Note tone="danger">{error}</Note>{/if}
   {#if loaded && list.length === 0}
     <EmptyState icon={DownloadIcon} title="Aucun téléchargement" text="Choisissez une quantification dans la recherche Hugging Face : son avancement s’affiche ici.">
-      {#snippet action()}<Button href="#models">Chercher un modèle</Button>{/snippet}
+      {#snippet action()}<Button href="#models/search">Chercher un modèle</Button>{/snippet}
     </EmptyState>
   {/if}
 

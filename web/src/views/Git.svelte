@@ -152,13 +152,13 @@
 {#snippet remote()}
   {#if repo}
       <div class="remote-acts">
-        <Button icon={RefreshCw} onclick={() => act('fetch', () => gitFetch(id), 'Fetch fait.')} disabled={!!busy || !repo.origin} busy={busy === 'fetch'}>
+        <Button icon={RefreshCw} title="Récupérer les références distantes sans modifier le dossier" onclick={() => act('fetch', () => gitFetch(id), 'Fetch fait.')} disabled={!!busy || !repo.origin} busy={busy === 'fetch'}>
           {busy === 'fetch' ? 'Fetch…' : 'Fetch'}
         </Button>
-        <Button icon={CloudDownload} onclick={() => act('pull', () => gitPull(id), 'À jour.')} disabled={!!busy || !repo.origin} busy={busy === 'pull'}>
+        <Button icon={CloudDownload} title="Mettre à jour la branche locale depuis le dépôt distant" onclick={() => act('pull', () => gitPull(id), 'À jour.')} disabled={!!busy || !repo.origin} busy={busy === 'pull'}>
           {busy === 'pull' ? 'Pull…' : 'Pull'}
         </Button>
-        <Button icon={CloudUpload} onclick={() => act('push', () => gitPush(id), 'Poussé.')} disabled={!!busy || !repo.origin || repo.detached} busy={busy === 'push'}>
+        <Button icon={CloudUpload} title="Publier les commits de cette branche sur le dépôt distant" onclick={() => act('push', () => gitPush(id), 'Poussé.')} disabled={!!busy || !repo.origin || repo.detached} busy={busy === 'push'}>
           {busy === 'push' ? 'Push…' : 'Push'}
         </Button>
       </div>
@@ -225,7 +225,7 @@
                 <div class="br-acts">
                   <Button size="sm" variant="ghost" onclick={() => act('checkout', () => gitCheckout(id, b.name), `Sur ${b.name}.`)} disabled={!!busy}>Basculer</Button>
                   {#if repo.head}<Button size="sm" variant="ghost" icon={GitMerge} onclick={() => merge(b.name)} disabled={!!busy}>Fusionner dans {repo.head}</Button>{/if}
-                  {#if repo.origin}<Button size="sm" variant="ghost" icon={CloudUpload} onclick={() => act('push', () => gitPush(id, b.name), `${b.name} poussée.`)} disabled={!!busy}>Pousser</Button>{/if}
+                  {#if repo.origin}<Button size="sm" variant="ghost" icon={CloudUpload} title="Publier les commits de cette branche sur le dépôt distant" onclick={() => act('push', () => gitPush(id, b.name), `${b.name} poussée.`)} disabled={!!busy}>Pousser</Button>{/if}
                 </div>
               {/if}
             </li>

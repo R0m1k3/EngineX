@@ -11,11 +11,11 @@
   import Button from '../../lib/ui/Button.svelte';
   import Badge from '../../lib/ui/Badge.svelte';
   import EmptyState from '../../lib/ui/EmptyState.svelte';
-  import { confirmDialog } from '../../lib/ui/dialog.svelte';
+  import { confirmDialog, promptDialog } from '../../lib/ui/dialog.svelte';
   import { toast } from '../../lib/ui/toast.svelte';
   import Note from '../settings/Note.svelte';
   import {
-    models, deleteModel, moveModel, stores, message, type LocalModel, type Stores as StoresInfo,
+    models, newPreset, deleteModel, moveModel, stores, message, type LocalModel, type Stores as StoresInfo,
   } from '../../lib/api';
 
   let list = $state<LocalModel[]>([]);
@@ -35,6 +35,15 @@
     } finally {
       loaded = true;
     }
+  }
+
+  async function create(m: LocalModel) {
+    const name = await promptDialog('Nom du preset', {title:'Nouveau preset', value:m.file.split('/').pop()?.replace(/\.gguf$/i,'') ?? '', confirm:'Créer', maxlength:120});
+    if (!name) return;
+    try {
+      const result = await newPreset(m.id,name);
+      location.hash = 'presets/' + result.id;
+    } catch(e) { error = message(e); }
   }
 
   async function remove(m: LocalModel) {
@@ -97,7 +106,7 @@
   {#if info}<Stores {info} models={list} reload={load} />{/if}
   {#if loaded && list.length === 0}
     <EmptyState icon={HardDrive} title="Aucun modèle local" text="Les fichiers GGUF téléchargés depuis Hugging Face apparaissent ici.">
-      {#snippet action()}<Button href="#models">Chercher un modèle</Button>{/snippet}
+      {#snippet action()}<Button href="#models/search">Chercher un modèle</Button>{/snippet}
     </EmptyState>
   {/if}
 
@@ -113,7 +122,7 @@
               <div class="name">
                 <strong>{m.repo}</strong>
                 {#if m.mtp_file}<span><Badge>Brouillon MTP</Badge></span>{/if}
-                <span class="file">{m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}</span>
+                <span class="file">{m.presets.length} preset{m.presets.length > 1 ? 's' : ''} · {m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}</span>
               </div>
             </td>
             <td data-l="Emplacement">
@@ -124,6 +133,9 @@
             <td class="r num" data-l="Contexte max">{m.meta.context_length != null ? int(m.meta.context_length) : '?'}</td>
             <td data-l="Vision">{#if m.mmproj}<Badge tone="ok">oui</Badge>{:else}<span class="faint">non</span>{/if}</td>
             <td class="act">
+              {#if !m.mtp_file}
+                <Button disabled={m.moving || !m.available} onclick={() => create(m)}>Nouveau preset</Button>
+              {/if}
               {#if (info?.stores.length ?? 0) > 1}
                 <Button variant="ghost" icon={FolderInput} label="Déplacer {m.file}" disabled={m.moving || !m.available || !!info?.job}
                   onclick={(ev) => openMove(m, ev)} />

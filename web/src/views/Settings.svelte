@@ -19,13 +19,13 @@
 
   let { sub }: { sub: string } = $props();
   const tabs = [
-    { id: 'engine', label: 'Moteur', text: 'llama.cpp, versions, mise à jour', icon: Cpu },
+    { id: 'engine', label: 'Moteurs', text: 'Installer ou mettre à jour llama.cpp', icon: Cpu },
     { id: 'sessions', label: 'Sessions', text: 'Sandboxes, vérification, git', icon: MessageSquare },
-    { id: 'skills', label: 'Skills', text: 'Fichiers SKILL.md donnés à EX', icon: Sparkles },
-    { id: 'mcp', label: 'MCP', text: 'Serveurs d’outils donnés à EX', icon: Blocks },
-    { id: 'vault', label: 'Clés', text: 'Secrets des sandboxes', icon: KeyRound },
+    { id: 'skills', label: 'Compétences', text: 'Consignes réutilisables par EX', icon: Sparkles },
+    { id: 'mcp', label: 'Outils MCP', text: 'Services externes accessibles à EX', icon: Blocks },
+    { id: 'vault', label: 'Coffre', text: 'Clés fournies aux sessions', icon: KeyRound },
     { id: 'api', label: 'API', text: 'Clés d’API et configuration d’EX', icon: Plug },
-    { id: 'appearance', label: 'Apparence', text: 'Thème et taille du texte', icon: Palette },
+    { id: 'appearance', label: 'Préférences', text: 'Page d’ouverture, thème et texte', icon: Palette },
   ];
   // Bureau : #settings seul ouvre Moteur. Téléphone : #settings seul montre la liste.
   let tab = $derived(tabs.some((t) => t.id === sub) ? sub : 'engine');

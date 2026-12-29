@@ -1,6 +1,6 @@
 <script lang="ts">
   // « Nouvelle session » : choix du topic (et de la copie séparée si le topic est un dépôt git).
-  import { createSession, message, type Project } from '../../lib/api';
+  import { createSession, message, presets, type Preset, type Project } from '../../lib/api';
   import Dialog from '../../lib/ui/Dialog.svelte';
   import Button from '../../lib/ui/Button.svelte';
   import Select from '../../lib/ui/Select.svelte';
@@ -16,6 +16,13 @@
     created: (id: string) => void;
   } = $props();
 
+  let list = $state<Preset[]>([]);
+  let choice = $state('');
+  const preferred = $derived(list.find(p => p.default));
+  const selectPreset = $derived([
+    {value:'', label: preferred ? 'Suivre le défaut · ' + preferred.name + ' · ' + preferred.engine : 'Suivre le défaut'},
+    ...list.map(p=>({value:String(p.id),label:p.name + ' · ' + p.engine + (p.unavailable ? ' · indisponible' : ''), disabled:!!p.unavailable}))
+  ]);
   let chosen = $state(0);
   let copy = $state(false);
   let busy = $state(false);
@@ -28,6 +35,8 @@
 
   $effect(() => {
     if (!open) return;
+    choice = '';
+    presets().then(p => list = p).catch(e => error = message(e));
     const ids = options.map((o) => o.value);
     let last = 0;
     try {
@@ -54,7 +63,7 @@
     busy = true;
     error = '';
     try {
-      const s = await createSession(chosen, 'auto', copy);
+      const s = await createSession(chosen, 'auto', copy, choice ? Number(choice) : null);
       store('enginex.sessions.topic', chosen);
       open = false;
       created(s.id);
@@ -69,7 +78,8 @@
 <Dialog bind:open title="Nouvelle session" width="460px">
   <form id="new-session" class="form" onsubmit={submit}>
     {#if options.length}
-      <Select label="Topic" bind:value={chosen} options={options} size="lg" />
+      <Select label="Projet et sujet" bind:value={chosen} options={options} size="lg" />
+      <Select label="Preset de la session" bind:value={choice} options={selectPreset} size="lg" />
       {#if gitTopic}
         <Switch bind:checked={copy}>Copie séparée du dépôt git (branche à part)</Switch>
       {/if}

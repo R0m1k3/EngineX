@@ -1,5 +1,9 @@
 <script lang="ts">
   // Thème et taille du texte : réglages du navigateur (localStorage), appliqués tout de suite.
+  import Select from '../../lib/ui/Select.svelte';
+  import { PAGES } from '../shell/pages';
+  let start = $state(localStorage.getItem('enginex.start') || 'dashboard');
+  $effect(() => localStorage.setItem('enginex.start',start));
   import Segmented from '../../lib/ui/Segmented.svelte';
   import { ui, setTheme, setSize, THEME_LABEL, SIZE_LABEL, type ThemeChoice, type TextSize } from '../../lib/ui/theme.svelte';
   import Section from './Section.svelte';
@@ -8,6 +12,10 @@
   const sizes: TextSize[] = ['s', 'm', 'l'];
   const px: Record<TextSize, number> = { s: 15, m: 16, l: 18 };
 </script>
+
+<Section title="Page d’ouverture" text="Quand vous ouvrez EngineX sans lien direct dans ce navigateur.">
+  <Select aria-label="Page d’ouverture" bind:value={start} options={PAGES.map(p => ({value:p.id,label:p.label}))} />
+</Section>
 
 <Section title="Thème" text="Système suit le réglage clair ou sombre de l’appareil.">
   <Segmented label="Thème" size="lg" value={ui.theme} options={themes.map((t) => ({ value: t, label: THEME_LABEL[t] }))} onchange={setTheme} />

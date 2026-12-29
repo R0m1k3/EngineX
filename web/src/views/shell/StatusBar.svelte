@@ -28,7 +28,7 @@
 </script>
 
 <footer class="statusbar" aria-label="État du moteur">
-  <a class="it model" href="#models" use:tooltip={'Modèles et presets'}>
+  <a class="it model" href="#presets" use:tooltip={'Modèles et presets'}>
     <StatusDot kind={status.error ? 'err' : sum.dot} />
     <span class="ell name">{status.error ? 'Serveur injoignable' : sum.model}</span>
     {#if !status.error}<span class="muted st">{sum.state}</span>{/if}

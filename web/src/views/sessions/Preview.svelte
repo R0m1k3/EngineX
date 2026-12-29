@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { poll } from '../../lib/poll';
   import { message, previewOpen, previewStatus, type PreviewStatus } from '../../lib/api';
   import RotateCw from '@lucide/svelte/icons/rotate-cw';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
@@ -26,6 +27,13 @@
     try {
       st = await previewStatus(sessionId);
       error = '';
+      if (port && (!st.running || !st.ports.includes(port))) {
+        error = `Le port ${port} ne répond plus. Relancez le serveur depuis le terminal puis relisez les ports.`;
+        url = '';
+        port = null;
+        return;
+      }
+      if (port === FILES && !st.pages?.includes(page)) { port = null; url = ''; }
       // Un seul port : ouvert tout de suite ; aucune app mais un index.html : la page.
       if (port === null && st.running && st.ports.length === 1) await show(st.ports[0]);
       else if (port === null && (!st.running || !st.ports.length) && st.pages?.length) await show(FILES, st.pages[0]);
@@ -47,14 +55,7 @@
     }
   }
 
-  $effect(() => {
-    load();
-    // Ports relus tant qu'aucune app n'est montrée (la page du dossier compte comme aucune).
-    const t = setInterval(() => {
-      if (port === null || port === FILES) load();
-    }, 5000);
-    return () => clearInterval(t);
-  });
+  $effect(() => poll(load, 10000));
 </script>
 
 <div class="preview">
@@ -96,7 +97,7 @@
     {#key frame}
       <iframe title="Aperçu de l'app" src={url}></iframe>
     {/key}
-    <p class="note">Servie sur une adresse à part : l’app n’a pas accès à EngineX. Un aperçu à la fois par navigateur.</p>
+    <p class="note">{port === FILES ? 'Page statique du dossier de session' : 'Serveur de la session sur le port ' + port}. L’aperçu est isolé d’EngineX.</p>
   {/if}
 </div>
 

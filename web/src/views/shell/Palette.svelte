@@ -1,7 +1,7 @@
 <script lang="ts">
   // Palette de commandes (Ctrl+K) : pages, sessions récentes, nouvelle session dans un topic, changer de preset,
   // thème, taille du texte. Mêmes appels que l'arbre des sessions (GET /api/sessions, /api/projects, POST /api/sessions)
-  // et que le bouton Activer de Modèles → Presets (POST /api/presets/<id>/activate).
+  // et que le bouton Charger de Modèles → Presets (POST /api/presets/<id>/load).
   import MessageSquare from '@lucide/svelte/icons/message-square';
   import MessageSquarePlus from '@lucide/svelte/icons/message-square-plus';
   import Palette from '@lucide/svelte/icons/palette';
@@ -47,7 +47,7 @@
     if (pr.status === 'fulfilled') presetList = pr.value;
   }
 
-  // Même suite que le bouton Activer de Modèles → Presets (confirmation si le preset ne tient pas en VRAM).
+  // Même suite que le bouton Charger de Modèles → Presets (confirmation si le preset ne tient pas en VRAM).
   const started = 'Chargement lancé : avancement dans la barre du moteur.';
   async function activate(p: Preset) {
     try {
@@ -56,8 +56,8 @@
     } catch (e) {
       if (e instanceof ApiError && e.code === 'nofit_confirm_required') {
         const ok = await confirmDialog(
-          'Ce preset ne tient pas en VRAM : llama.cpp mettra des couches sur le processeur, beaucoup plus lent. Activer quand même ?',
-          { title: 'Activer sans place en VRAM', confirm: 'Activer quand même' },
+          'Ce preset ne tient pas en VRAM : llama.cpp mettra des couches sur le processeur, beaucoup plus lent. Charger quand même ?',
+          { title: 'Charger sans place en VRAM', confirm: 'Charger quand même' },
         );
         if (!ok) return;
         try {
@@ -106,7 +106,7 @@
     ...presetList.map((p) => ({
       id: `m-${p.id}`,
       group: 'Changer de preset',
-      label: `${p.active ? 'Relancer' : 'Activer'} le preset ${p.name}`,
+      label: `${p.active ? 'Recharger' : 'Charger'} le preset ${p.name}`,
       hint: [p.active && 'chargé', p.default && 'par défaut'].filter(Boolean).join(', '),
       icon: Layers,
       run: () => activate(p),

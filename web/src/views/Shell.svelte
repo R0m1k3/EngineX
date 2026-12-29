@@ -3,7 +3,7 @@
   import { onDestroy } from 'svelte';
   import type { Component } from 'svelte';
   import Dashboard from './Dashboard.svelte';
-  import { openEvents } from '../lib/sse';
+  import { openEvents, feedChanged } from '../lib/sse';
   import Sessions from './Sessions.svelte';
   import ActivityBar from './shell/ActivityBar.svelte';
   import StatusBar from './shell/StatusBar.svelte';
@@ -31,6 +31,7 @@
     files: () => import('./Files.svelte'),
     git: () => import('./Git.svelte'),
     memory: () => import('./Memory.svelte'),
+    presets: () => import('./models/Presets.svelte'),
     models: () => import('./Models.svelte'),
   };
   const loaded: Record<string, Promise<Component<any>>> = {};
@@ -39,7 +40,7 @@
   let { loggedOut }: { loggedOut: () => void } = $props();
 
   // Routage par l'ancre : #sessions/<id>, #models/presets, #settings/engine...
-  const read = () => location.hash.replace(/^#/, '') || 'dashboard';
+  const read = () => location.hash.replace(/^#/, '').replace(/^models\/presets\b/, 'presets') || localStorage.getItem('enginex.start') || 'dashboard';
   let route = $state(read());
   // Changer de page avec un texte non enregistré (Fichiers, Mémoire) : on
   // revient d'abord à l'adresse d'avant, puis on demande.
@@ -85,7 +86,7 @@
 
   // Non lues du fil, en direct.
   let unread = $state(0);
-  const closeFeed = openEvents('/api/feed/events', { feed: (d) => typeof d.unread === 'number' && (unread = d.unread) });
+  const closeFeed = openEvents('/api/feed/events', { feed: (d) => { if (typeof d.unread === 'number') unread = d.unread; feedChanged(); } });
   onDestroy(closeFeed);
 
   // Palette (Ctrl+K / Cmd+K), « Plus » du téléphone, mot de passe.

@@ -2,8 +2,13 @@
   import { poll } from '../../lib/poll';
   import { onDestroy } from 'svelte';
   import Layers from '@lucide/svelte/icons/layers';
-  import ChevronRight from '@lucide/svelte/icons/chevron-right';
-  import ArrowLeft from '@lucide/svelte/icons/arrow-left';
+  import Play from '@lucide/svelte/icons/play';
+  import Plus from '@lucide/svelte/icons/plus';
+  import Square from '@lucide/svelte/icons/square';
+  import Star from '@lucide/svelte/icons/star';
+  import { guardUnsaved } from '../../lib/unsaved';
+  import { status, poll as refreshStatus, gpuRows } from '../shell/status.svelte';
+  import { Input, Gauge, Select } from '../../lib/ui';
   import Copy from '@lucide/svelte/icons/copy';
   import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Trash2 from '@lucide/svelte/icons/trash-2';
@@ -17,25 +22,43 @@
   import { toast } from '../../lib/ui/toast.svelte';
   import Note from '../settings/Note.svelte';
   import {
-    presets, models, activatePreset, copyPreset, deletePreset, refreshSources, ApiError, message,
-    type Preset, type LocalModel,
+    presets, models, stopEngine, activatePreset, defaultPreset, tryPreset, driverName, copyPreset, deletePreset, refreshSources, ApiError, message,
+    type Preset, type PresetDraft, type LocalModel,
   } from '../../lib/api';
   import PresetEditor from './PresetEditor.svelte';
 
   let list = $state<Preset[]>([]);
   let mods = $state<LocalModel[]>([]);
-  let open = $state<number | null>(null);
-  /** Choisi à la main (au téléphone : la fiche remplace la liste). */
-  let picked = $state(false);
+  let open = $state<number | null>(Number(location.hash.split('/')[1]) || null);
+  let search = $state('');
+  let drafts = $state.raw<Record<number, PresetDraft | undefined>>({});
+  const dirty = $derived(open != null && !!drafts[open]);
+  function remember(id: number, draft?: PresetDraft) {
+    drafts = {...drafts, [id]: draft};
+  }
+  let generation = $state(0);
+  let version = $state(0);
+  let request = 0;
+  let locked = $state(false);
+  onDestroy(guardUnsaved(() => Object.values(drafts).some(Boolean)));
   let loaded = $state(false);
   let error = $state('');
 
   async function load() {
+    const id = ++request;
     try {
-      [list, mods] = await Promise.all([presets(), models()]);
-      error = '';
+      const [next, files] = await Promise.all([presets(), models()]);
+      if (id !== request) return;
+      if (dirty && !next.some(p => p.id === open)) {
+        error = 'Ce preset a été supprimé dans une autre fenêtre.';
+        return;
+      }
+      list = next;
+      status.presets = next;
+      mods = files;
       // Sélection par défaut : le preset chargé, sinon le premier.
       if (open === null || !list.some((p) => p.id === open)) open = (list.find((p) => p.active) ?? list[0])?.id ?? null;
+      if (!dirty) version = list.find(p => p.id === open)?.revision ?? 0;
     } catch (e) {
       error = message(e);
     } finally {
@@ -44,33 +67,35 @@
   }
 
   async function run(fn: () => Promise<unknown>, ok = '') {
+    if (locked) return;
+    locked = true;
     error = '';
     try {
       await fn();
       if (ok) toast(ok, 'ok');
-      await load();
+      await Promise.all([load(), refreshStatus()]);
     } catch (e) {
       error = message(e);
-    }
+    } finally { locked = false; }
   }
 
   // L'activation est une tâche en fond (elle attend la fin des requêtes
   // /v1 en cours) : son avancement s'affiche dans la barre du moteur.
-  const started = 'Chargement lancé : avancement dans la barre du moteur.';
+  const started = 'Chargement lancé. Le preset par défaut reste inchangé.';
 
-  async function activate(p: Preset, temporary = false) {
+  async function activate(p: Preset) {
     error = '';
     try {
-      await activatePreset(p.id, false, temporary);
+      await activatePreset(p.id);
       toast(started, 'ok');
     } catch (e) {
       if (e instanceof ApiError && e.code === 'nofit_confirm_required') {
         const ok = await confirmDialog(
-          'Ce preset ne tient pas en VRAM : llama.cpp mettra des couches sur le processeur, beaucoup plus lent. Activer quand même ?',
-          { title: 'Activer sans place en VRAM', confirm: 'Activer quand même' },
+          'Ce preset ne tient pas en VRAM : llama.cpp mettra des couches sur le processeur, beaucoup plus lent. Charger quand même ?',
+          { title: 'Charger sans place en VRAM', confirm: 'Charger quand même' },
         );
         if (!ok) return;
-        await run(() => activatePreset(p.id, true, temporary), started);
+        await run(() => activatePreset(p.id, true), started);
         return;
       }
       error = message(e);
@@ -82,7 +107,7 @@
   // Dupliquer : nom demandé dans une modale (remplace prompt()).
   async function duplicate(p: Preset) {
     const name = await promptDialog('Nom de la copie', { title: 'Dupliquer le preset', value: `${p.name} (copie)`, confirm: 'Dupliquer', maxlength: 120 });
-    if (name) await run(() => copyPreset(p.id, name), `Copie « ${name} » créée.`);
+    if (name) await run(async () => { const r = await copyPreset(p.id, name); search = ''; open = r.id; }, `Copie « ${name} » créée.`);
   }
 
   async function remove(p: Preset) {
@@ -109,154 +134,132 @@
   }
 
   const modelOf = (p: Preset) => mods.find((m) => m.id === p.model_id);
-  const k = (n: number) => `${Math.round(n / 1024)}k`;
-  const draftLabel = (p: Preset) => {
-    const d = p.settings.spec.draft;
-    const parts = [d === 'mtp' ? 'MTP' : d === 'model' ? 'petit modèle' : '', p.settings.spec.ngram ? 'ngram' : ''];
-    return parts.filter(Boolean).join(', ');
-  };
-  const meta = (p: Preset) => [k(p.settings.ctx), `KV ${p.settings.kv_type}`, draftLabel(p)].filter(Boolean).join(', ');
-  let current = $derived(list.find((p) => p.id === open) ?? null);
 
+  const current = $derived(list.find(p => p.id === open));
+  const filtered = $derived(list.filter(p => [p.name, p.engine, modelOf(p)?.file].join(' ').toLowerCase().includes(search.trim().toLowerCase())));
+  const gpu = $derived(gpuRows(status.eng));
   function pick(id: number) {
+    if (id === open) return;
+    version = list.find(p => p.id === id)?.revision ?? 0;
     open = id;
-    picked = true;
   }
-
-  // Relu régulièrement : une activation ou une suppression finit en fond.
-  onDestroy(poll(load, 3000));
+  async function saved(id: number) {
+    remember(id);
+    error = '';
+    await Promise.all([load(),refreshStatus()]);
+    generation++;
+  }
+  async function stop() {
+    if (await confirmDialog('Les générations en cours seront interrompues. Le moteur restera arrêté, même si un essai est en cours.',{title:'Arrêter le moteur',confirm:'Arrêter',danger:true})) {
+      await run(stopEngine,'Arrêt demandé.');
+    }
+  }
+  async function trial(p: Preset) {
+    if (!await confirmDialog(`EngineX réserve les cartes et teste « ${p.name} ». À la fin, il rétablit le moteur précédent, sauf si vous l’arrêtez.`, {title:'Mesurer la vitesse',confirm:'Essayer'})) return;
+    await run(async () => { await tryPreset(p.id); location.hash = 'bench/speed'; });
+  }
+  onDestroy(poll(load, 10000));
 </script>
 
-{#if error}<div class="err"><Note tone="danger">{error}</Note></div>{/if}
-
-{#if loaded && list.length === 0}
-  <div class="empty">
-    <EmptyState icon={Layers} title="Aucun preset" text="Un preset est créé à la fin de chaque téléchargement de modèle.">
-      {#snippet action()}<Button href="#models">Chercher un modèle</Button>{/snippet}
+<div class="presets">
+  <header>
+    <div><h1>Presets</h1><p>Un modèle, un moteur et ses réglages pour chaque usage.</p></div>
+    <div class="head-actions">
+      {#if status.eng && status.eng.state.state !== 'stopped'}<Button variant="ghost" icon={Square} onclick={stop} disabled={locked} aria-label="Arrêter le moteur"><span class="stop-text">Arrêter le moteur</span></Button>{/if}
+      <Button icon={Plus} variant="primary" href="#models/local">Nouveau preset</Button>
+    </div>
+  </header>
+  {#if error}<Note tone="danger">{error}</Note>{/if}
+  {#if loaded && !list.length}
+    <EmptyState icon={Layers} title="Aucun preset" text="EngineX crée le premier preset quand le modèle est téléchargé.">
+      {#snippet action()}<Button href="#models/search">Chercher un modèle</Button>{/snippet}
     </EmptyState>
-  </div>
-{:else if list.length}
-  <div class="split" class:picked>
-    <div class="col">
-    <ul class="list" aria-label="Presets">
-      {#each list as p (p.id)}
-        {@const m = modelOf(p)}
-        <li>
-          <button type="button" class="item" class:sel={p.id === open} aria-current={p.id === open ? 'true' : undefined} onclick={() => pick(p.id)}>
-            <span class="iname">
-              {#if p.active}<StatusDot kind="ok" label="Chargé" />{/if}
-              <span class="ell">{p.name}</span>
-            </span>
-            <span class="imeta ell">{meta(p)}</span>
-            {#if m}<span class="imeta ell faint">{m.repo}</span>{/if}
-            {#if p.active || p.default || p.sources.error}
-              <span class="tags">
-                {#if p.active}<Badge tone="ok">Chargé</Badge>{/if}
-                {#if p.default}<Badge>Par défaut</Badge>{/if}
-                {#if p.sources.error}<Badge tone="danger">Sources non lues</Badge>{/if}
-              </span>
-            {/if}
-            <span class="chev"><Icon icon={ChevronRight} size={18} /></span>
-          </button>
-        </li>
-      {/each}
-    </ul>
+  {:else if current}
+    {@const p = current}
+    <div class="mobile">
+      <Select label="Preset" value={p.id} options={list.map(t=>({value:t.id,label:t.name + (drafts[t.id] ? ' · modifié' : '') + (t.default ? ' · défaut' : '') + (t.loaded_engine ? ' · en service' : '')}))}
+        onchange={e => { const id = Number(e.currentTarget.value); e.currentTarget.value = String(p.id); pick(id); }} />
     </div>
-
-    <div class="detail">
-      {#if current}
-        {@const p = current}
-        <a class="back" href="#models/presets" onclick={(e) => { e.preventDefault(); picked = false; }}>
-          <Icon icon={ArrowLeft} size={18} />Presets
-        </a>
-        {#key p.id}
-          <PresetEditor preset={p} model={modelOf(p)} models={mods} saved={load}>
-            {#snippet actions()}
-              {#if !p.default && !p.active}
-                <Button onclick={() => activate(p, true)} title="Charger sans changer le preset par défaut">Essayer</Button>
+    <div class="split">
+      <aside>
+        <Input type="search" aria-label="Rechercher un preset" placeholder="Rechercher un preset" bind:value={search} />
+        <div class="list">
+          {#each filtered as t (t.id)}
+            <button type="button" class:sel={p.id === t.id} aria-current={p.id === t.id ? 'true' : undefined} onclick={() => pick(t.id)}>
+              <strong>{t.name}{#if drafts[t.id]} · modifié{/if}</strong>
+              <span>{driverName(t.engine)} · {t.settings.ctx.toLocaleString('fr-FR')}</span>
+              {#if t.loaded_engine || t.default || t.sources.error}
+                <span class="tags">
+                  {#if t.loaded_engine}<StatusDot kind="ok" />{t.reload_needed ? 'À recharger' : 'En service'}{/if}
+                  {#if t.default}<Icon icon={Star} size={13} /> Par défaut{/if}
+                  {#if t.sources.error}<Badge tone="danger">Sources</Badge>{/if}
+                </span>
               {/if}
-              <Button icon={Power} onclick={() => activate(p)}>{p.active ? 'Relancer' : 'Activer'}</Button>
-              <Button variant="ghost" icon={Copy} label="Dupliquer" onclick={() => duplicate(p)} />
-              <Button variant="ghost" icon={RefreshCw} label="Relire les sources" onclick={() => run(() => refreshSources(p.id), 'Sources relues.')} />
-              <Button variant="ghost" icon={Trash2} label="Supprimer" onclick={() => remove(p)} />
-            {/snippet}
-          </PresetEditor>
-        {/key}
-      {/if}
+            </button>
+          {:else}<p>Aucun résultat</p>{/each}
+        </div>
+        {#if gpu.length}
+          <div class="gpu"><h3>Mémoire graphique</h3><Gauge rows={gpu} size="lg" />
+            <a href="#system">État du système</a>
+          </div>
+        {/if}
+      </aside>
+      {#key [p.id, version, generation].join('/')}
+        <PresetEditor preset={p} model={modelOf(p)} models={mods} saved={() => saved(p.id)} previous={drafts[p.id]} changed={value => remember(p.id, value)}>
+          {#snippet tools(blocked: boolean)}
+            <Button icon={Copy} disabled={blocked || locked} onclick={() => duplicate(p)}>Dupliquer</Button>
+            <Button variant="ghost" icon={RefreshCw} disabled={blocked || locked} label="Relire les sources" onclick={() => run(() => refreshSources(p.id), 'Sources relues.')} />
+            <Button variant="ghost" icon={Trash2} disabled={blocked || locked} label="Supprimer" onclick={() => remove(p)} />
+          {/snippet}
+          {#snippet actions(blocked: boolean)}
+            {@const disabled = blocked || locked || !!p.unavailable || !!status.eng?.trial}
+            <div class="choice">
+              {#if p.default}<span class="tags"><Icon icon={Star} size={16}/> Par défaut</span>
+              {:else}<Button variant="ghost" icon={Star} {disabled} onclick={() => run(() => defaultPreset(p.id),'Les sessions sans choix explicite suivront ce preset.')}>Définir par défaut</Button>{/if}
+              <a href="#bench/speed">Comparer</a>
+            </div>
+            <Button icon={Play} {disabled} onclick={() => trial(p)}>Essayer</Button>
+            <Button icon={Power} {disabled} variant="primary" onclick={() => activate(p)}>{p.loaded_engine ? 'Recharger' : 'Charger'}</Button>
+          {/snippet}
+        </PresetEditor>
+      {/key}
     </div>
-  </div>
-{/if}
-
+  {/if}
+</div>
 
 <style>
-  .err { padding: var(--s3) var(--s6) 0; }
-  .empty { padding: var(--s6); }
-  .split { flex: 1; display: grid; grid-template-columns: 340px minmax(0, 1fr); min-height: 0; }
-  .col { background: var(--panel); border-right: 1px solid var(--line); min-width: 0; }
-  .list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    overflow: auto;
-    position: sticky;
-    top: 0;
-    max-height: calc(100dvh - var(--status-h));
-  }
-  .item {
-    position: relative;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 2px;
-    width: 100%;
-    min-height: 0;
-    padding: var(--s3) var(--s4) var(--s3) var(--s5);
-    border: 0;
-    border-bottom: 1px solid var(--line);
-    border-radius: 0;
-    background: none;
-    color: var(--text);
-    text-align: left;
-    font: inherit;
-    font-weight: 400;
-    cursor: pointer;
-    filter: none;
-  }
-  @media (hover: hover) { .item:hover { background: var(--raised); } }
-  .item.sel { background: var(--accent-soft); }
-  .item.sel::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--accent); }
-  .iname { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-md); font-weight: 600; min-width: 0; }
-  .imeta { color: var(--muted); font-size: var(--fs-sm); }
-  .imeta.faint { color: var(--faint); }
-  .tags { display: flex; gap: var(--s2); flex-wrap: wrap; margin-top: var(--s2); }
-  .chev { display: none; }
-  .detail { min-width: 0; }
-  .back { display: none; }
-
-  @media (max-width: 1023px) {
-    .split { grid-template-columns: 280px minmax(0, 1fr); }
-  }
-  @media (max-width: 767px) {
-    .err { padding: var(--s3) var(--s4) 0; }
-    .empty { padding: var(--s4); }
-    .split { display: block; }
-    .col { border-right: 0; background: var(--bg); }
-    .list { position: static; max-height: none; }
-    .item { grid-template-columns: minmax(0, 1fr) auto; min-height: 60px; padding: var(--s3) var(--s3) var(--s3) var(--s4); }
-    .item > :not(.chev) { grid-column: 1; }
-    .chev { display: flex; grid-column: 2; grid-row: 1 / span 4; align-self: center; color: var(--faint); }
-    .item.sel { background: none; }
-    .item.sel::before { display: none; }
-    .split:not(.picked) .detail { display: none; }
-    .split.picked .col { display: none; }
-    .back {
-      display: flex;
-      align-items: center;
-      gap: var(--s2);
-      height: var(--touch);
-      padding: 0 var(--s4);
-      color: var(--muted);
-      text-decoration: none;
-      border-bottom: 1px solid var(--line);
-    }
+  .presets { padding: clamp(16px,2.4vw,36px); width: 100%; max-width: 1330px; margin: 0 auto; }
+  header, .choice, .tags, .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  header { justify-content: space-between; margin-bottom: 22px; }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -.025em; }
+  p { color: var(--muted); margin: 4px 0 0; }
+  .split { display:grid; grid-template-columns: minmax(220px,27%) minmax(0,1fr); border: 1px solid var(--line); border-radius: 10px; }
+  aside { min-width: 0; padding: 16px 12px; background: var(--panel); border-radius: 10px 0 0 10px; }
+  @media(min-width:981px) { .split :global(.pe) { border-left:1px solid var(--line); } }
+  .list { margin-top: 14px; max-height: 58vh; overflow-y: auto; }
+  button { display: grid; justify-items: start; justify-content: stretch; grid-template-columns: minmax(0,1fr); width: 100%; gap: 4px; padding: 13px 10px; border: 1px solid transparent; border-radius: 7px; color: var(--text); background: transparent; text-align: left; font-weight: normal; overflow-wrap: anywhere; }
+  button:hover { background: var(--raised); }
+  strong { font-size: 16px; font-weight: 600; }
+  span { color: var(--muted); font-size: var(--fs-sm); }
+  button.sel { background: color-mix(in srgb,var(--accent) 10%,var(--bg)); color: var(--accent); border-color: var(--accent); }
+  .tags { font-size: 13px; color: var(--accent); gap: 5px; font-weight: 600; }
+  .gpu { padding: 18px 8px 0; border-top: 1px solid var(--line); margin-top: 18px; }
+  h3 { margin: 0 0 12px; font-size: 16px; }
+  a { font-size: var(--fs-sm); }
+  .gpu a { display: inline-block; margin-top: 12px; }
+  .choice { margin-right: auto; gap: 16px; }
+  .mobile { display:none; }
+  @media(max-width: 980px) {
+    aside { display:none; }
+    .split { grid-template-columns: minmax(0,1fr); }
+    .mobile { display: block; margin-bottom: 12px; }
+    .mobile :global(select) { height: 44px; }
+    .choice { width: 100%; justify-content: space-between; }
+    .presets { padding: 12px; }
+    header p {display:none;}
+    .stop-text {display:none;}
+    .head-actions :global(.btn) {min-height:44px;min-width:44px;}
+    header {margin-bottom: 10px;}
+    h1 { font-size:22px; }
   }
 </style>

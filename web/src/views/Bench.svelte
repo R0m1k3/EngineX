@@ -18,9 +18,12 @@
   import FlaskConical from '@lucide/svelte/icons/flask-conical';
   import Star from '@lucide/svelte/icons/star';
 
-  type Tab = 'tests' | 'results' | 'compare';
+  import Speed from './bench/Speed.svelte';
+  import { untrack } from 'svelte';
+  let { sub }: {sub: string} = $props();
+  type Tab = 'speed' | 'tests' | 'results' | 'compare';
   const FAMILIES = ['visual', 'code', 'tools'] as const;
-  let tab = $state<Tab>('tests');
+  let tab = $state<Tab>(untrack(() => sub === 'speed' ? 'speed' : 'tests'));
   let defs = $state<BenchCaseDef[] | null>(null);
   let runs = $state<BenchRunSummary[]>([]);
   let current = $state<BenchRun | null>(null);
@@ -47,14 +50,24 @@
       defs = d;
       const run = r.find((x) => x.status === 'running');
       live = run ? await benchRun(run.id) : null;
-      if (current) current = await benchRun(current.id);
+      if (current) current = current.id === live?.id ? live : await benchRun(current.id);
       error = '';
     } catch (e) {
       error = message(e);
     }
   }
   refresh();
-  const stopPoll = poll(() => { if (active || current?.status === 'running') refresh(); }, 3000);
+  const stopPoll = poll(async () => {
+    const id = active?.id;
+    if (!id) return;
+    try {
+      const row = await benchRun(id);
+      if (active?.id !== id) return;
+      live = row;
+      if (current?.id === id) current = row;
+      if (row.status !== 'running') await refresh();
+    } catch (e) { error = message(e); }
+  }, 3000);
   const clock = setInterval(() => { if (live) nowS = Math.floor(Date.now() / 1000); }, 1000);
   onDestroy(() => { stopPoll(); clearInterval(clock); });
 
@@ -80,7 +93,7 @@
 
   async function open(id: number) {
     try {
-      current = await benchRun(id);
+      current = live?.id === id ? live : await benchRun(id);
       selectedId = null;
       tab = 'results';
     } catch (e) {
@@ -127,13 +140,13 @@
   </div>
 {/snippet}
 
-<Page title="Tester">
+<Page title="Comparer">
   {#snippet meta()}{#if active}<span class="num">run {active.id} · {active.preset}{#if liveCase} · test {liveIndex}/{live?.cases.length} : {liveCase.title} · {dur(elapsed(liveCase) ?? 0)}{#if liveCase.reason} · {liveCase.reason}{/if}{/if}</span>{/if}{/snippet}
   {#snippet actions()}
     {#if active}
       <Button variant="danger" icon={Square} onclick={stop}>Stop</Button>
-    {:else}
-      <label class="skl" title="Les compétences toujours actives et celles du dossier sont fournies au modèle pendant la série.">
+    {:else if tab === 'tests'}
+      <label class="skl"  title="Les compétences toujours actives et celles du dossier sont fournies au modèle pendant la série.">
         <input type="checkbox" bind:checked={withSkills} />Activer les compétences
       </label>
       <Button variant="primary" icon={Play} onclick={() => launch()} disabled={busy}>Tout lancer ({defs?.length ?? 15})</Button>
@@ -143,13 +156,16 @@
     <Segmented
       label="Vue"
       bind:value={tab}
-      options={[{ value: 'tests', label: 'Tests' }, { value: 'results', label: 'Résultats' }, { value: 'compare', label: 'Comparaison' }]}
+      options={[{ value: 'tests', label: 'Qualité' }, { value: 'speed', label: 'Vitesse' }, { value: 'results', label: 'Historique' }, { value: 'compare', label: 'Écarts' }]}
       onchange={(v) => { if (v === 'compare') showCompare(); }}
     />
   {/snippet}
   {#if error}<p class="err-line" role="alert">{error}</p>{/if}
 
-  {#if tab === 'tests'}
+  {#if tab === 'speed'}
+    <Speed />
+  {:else if tab === 'tests'}
+    <p class="pad faint">Les exercices utilisent le preset en service, sans mémoire, clés du coffre ni serveurs MCP externes. Les compétences sont facultatives.</p>
     {#if !defs}
       <div class="pad"><Skeleton height="120px" /></div>
     {:else}
@@ -201,7 +217,7 @@
           {#each runs as r (r.id)}
             <li class:sel={current?.id === r.id}>
               <button type="button" class="runbtn" onclick={() => open(r.id)}>
-                <strong>Run {r.id}</strong> · {r.preset}{#if r.skills} <Badge>avec compétences</Badge>{/if}
+                <strong>Série {r.id}</strong> · {r.configuration?.name ?? r.preset} · {r.configuration ? r.configuration.engine + " rév. " + r.configuration.revision : "configuration inconnue"}{#if r.skills} <Badge>avec compétences</Badge>{/if}
                 <span class="faint small">{stamp(r.started_at)}</span>
                 <span class="small num">{line(r.summary)}</span>
               </button>

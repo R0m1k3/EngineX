@@ -6,23 +6,23 @@
   import { FAMILY, dur, pct, visual } from './shared';
 
   let { rows, defs }: { rows: BenchCompare[]; defs: BenchCaseDef[] } = $props();
-  const key = (p: BenchCompare) => `${p.preset_id}:${p.skills}`;
+  const label = (p: BenchCompare) => p.configuration ? p.configuration.name + ' · ' + p.configuration.engine + ' rév. ' + p.configuration.revision : p.preset + ' · configuration inconnue';
   const avgDur = (p: BenchCompare) => (p.summary.audited ? Math.round(p.summary.duration_s / p.summary.audited) : 0);
 </script>
 
 {#if rows.length === 0}
   <div class="pad"><EmptyState icon={FlaskConical} title="Rien à comparer" text="La comparaison se remplit à chaque test contrôlé." /></div>
 {:else}
-  <p class="faint pad">Tous les tests contrôlés de chaque preset, tous runs confondus. Résultat = points gagnés sur points possibles ; visuel = moyenne de vos notes.</p>
+  <p class="faint pad">Seules les séries de même configuration sont regroupées. Les anciennes séries sans configuration restent séparées. Résultat = points gagnés sur points possibles ; visuel = moyenne de vos notes.</p>
   <div class="scroll">
     <table class="grid">
       <thead>
-        <tr><th>Preset</th><th class="num">Runs</th><th class="num">Réussis</th><th class="num">Résultat</th><th class="num">Visuel</th><th class="num">Durée moy.</th><th class="num">t/s</th></tr>
+        <tr><th>Preset</th><th class="num">Séries</th><th class="num">Réussis</th><th class="num">Résultat</th><th class="num">Visuel</th><th class="num">Durée moy.</th><th class="num">t/s</th></tr>
       </thead>
       <tbody>
-        {#each rows as p (key(p))}
+        {#each rows as p, index (index)}
           <tr>
-            <td>{p.preset}{#if p.skills} <Badge>avec compétences</Badge>{/if}</td>
+            <td>{label(p)}{#if p.skills} <Badge>avec compétences</Badge>{/if}</td>
             <td class="num">{p.runs}</td>
             <td class="num">{p.summary.passed} / {p.summary.audited}</td>
             <td class="num"><strong>{pct(p.summary.result)}</strong></td>
@@ -39,7 +39,7 @@
   <div class="scroll">
     <table class="grid">
       <thead>
-        <tr><th>Test</th>{#each rows as p (key(p))}<th class="num">{p.preset}{#if p.skills}<br /><span class="faint small">avec compétences</span>{/if}</th>{/each}</tr>
+        <tr><th>Test</th>{#each rows as p, index (index)}<th class="num">{label(p)}{#if p.skills}<br /><span class="faint small">avec compétences</span>{/if}</th>{/each}</tr>
       </thead>
       <tbody>
         {#each (['visual', 'code', 'tools'] as const) as fam (fam)}
@@ -47,7 +47,7 @@
           {#each defs.filter((d) => d.family === fam) as d (d.key)}
             <tr>
               <td>{d.title}</td>
-              {#each rows as p (key(p))}
+              {#each rows as p, index (index)}
                 {@const x = p.cases.find((k) => k.key === d.key)}
                 <td class="num" title={x ? `${x.passed} réussi(s) sur ${x.samples}` : ''}>
                   {x ? pct(x.result) : '—'}{#if x && fam === 'visual' && x.visual != null}<span class="faint">&nbsp;· {visual(x.visual)}</span>{/if}

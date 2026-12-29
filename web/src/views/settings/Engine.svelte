@@ -77,10 +77,14 @@
 
 {#if v && info}
   <AppUpdate />
+  <Section title="Moteurs disponibles" text="Vous choisissez le moteur et ses réglages dans chaque preset.">
+    <p class="line">llama.cpp · {info.build ?? 'Version inconnue'}. Maxwell est réservé aux modèles maxwell-moe.</p>
+    <p class="hint">Strata et ik_llama.cpp sont à valider sur le banc GPU. Vous pouvez préparer leurs réglages dans <a href="#presets">Presets</a>.</p>
+  </Section>
 
   <Section title="Mise à jour automatique" text="Une nouvelle version n’est installée qu’au repos : 10 min sans requête.">
     <Switch checked={info.auto_update} disabled={v.env_override} onchange={(c) => run(() => setAutoUpdate(c))}>
-      Installer les nouvelles versions de llama.cpp toute seule
+      Installer automatiquement les nouvelles versions de llama.cpp
     </Switch>
     {#if info.pending}
       <p class="line">{info.pending.build} en attente de repos depuis le {date(info.pending.since)}</p>

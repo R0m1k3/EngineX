@@ -58,6 +58,7 @@ export interface Gpu {
 }
 
 export interface SystemInfo {
+  measured_at: number | null;
   version: string;
   uptime_s: number;
   llama: { bin: string; version: string | null; devices: Device[]; error: string | null } | null;
@@ -277,7 +278,27 @@ export interface Sources {
   error: string | null;
 }
 
+export type Driver = 'llama.cpp' | 'maxwell' | 'strata' | 'ik_llama.cpp';
+export const driverName = (id: Driver) => id === 'strata' ? 'Strata' : id === 'maxwell' ? 'Maxwell' : id;
+type Cache = 'auto' | 'f16' | 'q8_0' | 'q4_0';
+export interface DriverOptions {
+  strata: { primary: number; peer: number | null; peer_pool: boolean; primary_mib: number | null; peer_mib: number | null;
+    ram_mib: number | null; cache: Cache; auto_fit: boolean };
+  'ik_llama.cpp': { primary: number; secondary: number | null; split_percent: number | null; margin_mib: number | null;
+    batch: number | null; ubatch: number | null; cache: Cache };
+}
+export interface PresetDraft {
+  base: Preset; name: string; settings: PresetSettings; driver: Driver; options: DriverOptions; extra: string; split: string;
+}
 export interface Preset {
+  engine: Driver;
+  revision: number;
+  drivers: {name: Driver; reason: string | null}[];
+  unavailable: string | null;
+  driver_options: DriverOptions;
+  loaded_engine?: Driver;
+  loaded_revision?: number;
+  reload_needed?: boolean;
   id: number;
   name: string;
   model_id: number;
@@ -297,6 +318,9 @@ export type EngineState =
   | { state: 'stopping' };
 
 export interface EngineInfo {
+  loaded?: {id: number; name: string; engine: Driver; revision: number} | null;
+  reload_needed: boolean;
+  trial: boolean;
   ram_available_mib: number | null;
   state: EngineState;
   preset_id: number | null;
@@ -380,15 +404,25 @@ export const setDefaultStore = (store: string) => request('PUT', '/api/stores/de
 export const measureStore = (store: string) =>
   request<{ read_mbps: number; write_mbps: number; direct: boolean }>('POST', '/api/stores/measure', { store });
 export const presets = () => request<Preset[]>('GET', '/api/presets');
+export const newPreset = (model_id: number, name: string) => request<{id: number}>('POST', '/api/presets', { model_id, name });
 export const copyPreset = (from: number, name: string) => request<{ id: number }>('POST', '/api/presets', { from, name });
-export const savePreset = (id: number, name: string, settings: PresetSettings) =>
-  request<{ reload_needed: boolean }>('PUT', `/api/presets/${id}`, { name, settings });
+export const savePreset = (id: number, name: string, settings: PresetSettings, engine: Driver, revision: number, driver_options: DriverOptions) =>
+  request<{ reload_needed: boolean }>('PUT', `/api/presets/${id}`, { name, settings, engine, revision, driver_options });
 export const deletePreset = (id: number, withModel = false) =>
   request<{ ok?: boolean; started?: boolean; model_kept?: boolean }>('DELETE', `/api/presets/${id}${withModel ? '?model=true' : ''}`);
-export const presetFit = (id: number, settings: PresetSettings) =>
-  request<FitReport>('POST', `/api/presets/${id}/fit`, { settings });
-export const activatePreset = (id: number, confirm_nofit = false, temporary = false) =>
-  request<{ started: boolean; fit: FitReport }>('POST', `/api/presets/${id}/activate`, { confirm_nofit, temporary });
+export const presetFit = (id: number, settings: PresetSettings, engine: Driver) =>
+  request<FitReport>('POST', `/api/presets/${id}/fit`, { settings, engine });
+export const activatePreset = (id: number, confirm_nofit = false) =>
+  request<{ started: boolean; fit: FitReport }>('POST', `/api/presets/${id}/load`, { confirm_nofit });
+export const defaultPreset = (id: number) => request('POST', `/api/presets/${id}/default`, {});
+export const tryPreset = (id: number) => request('POST', `/api/presets/${id}/try`, {});
+export const cancelTrial = () => request('POST', '/api/engine/trials/cancel', {});
+export interface Trial {
+  id: number; status: string; created_at: number; finished_at: number | null; error: string | null;
+  configuration: { name: string; engine: Driver; revision: number; settings: PresetSettings; file: string; build: string };
+  result: { gpus?: Gpu[]; tools_ok?: boolean | null; n_ctx?: number | null; fallback?: [number,string] | null; load_ms: number; first_text_ms: number | null; total_ms: number; prompt_per_second: number | null; predicted_per_second: number | null } | null;
+}
+export const trials = () => request<Trial[]>('GET', '/api/engine/trials');
 export const refreshSources = (id: number) => request<Preset>('POST', `/api/presets/${id}/refresh-sources`);
 export const engine = () => request<EngineInfo>('GET', '/api/engine');
 export const stopEngine = () => request('POST', '/api/engine/stop');
@@ -540,7 +574,7 @@ export function message(e: unknown): string {
     case 'already_setup':
       return 'Déjà configuré : connectez-vous.';
     case 'model_in_use':
-      return 'Modèle utilisé par le preset actif : arrêtez-le ou activez-en un autre.';
+      return 'Un preset, une session ou un essai utilise encore ce modèle. Libérez-le avant de réessayer.';
     case 'engine_in_use':
       return 'Ce moteur est utilisé (actif ou moteur de l’image).';
     case 'not_audited':
@@ -764,6 +798,7 @@ export interface StepResult {
 }
 
 export interface Verification {
+  verified_sha?: string | null;
   id: number;
   turn_id: string;
   attempt: number;
@@ -872,8 +907,8 @@ export function sessions(f: { topic?: number; q?: string; archived?: boolean }) 
   if (f.archived) p.set('archived', '1');
   return request<{ sessions: Session[] }>('GET', `/api/sessions?${p}`).then((r) => r.sessions);
 }
-export const createSession = (topic_id: number, approval: Approval = 'auto', copy = false) =>
-  request<{ id: string; copy_branch: string | null }>('POST', '/api/sessions', { topic_id, approval, copy });
+export const createSession = (topic_id: number, approval: Approval = 'auto', copy = false, preset_id: number | null = null) =>
+  request<{ id: string; copy_branch: string | null }>('POST', '/api/sessions', { topic_id, approval, copy, preset_id });
 export const sessionDetail = (id: string, before?: number) =>
   request<SessionDetail>('GET', `/api/sessions/${id}${before === undefined ? '' : `?before=${before}`}`);
 export const patchSession = (
@@ -882,8 +917,28 @@ export const patchSession = (
 ) =>
   request('PATCH', `/api/sessions/${id}`, patch);
 export const deleteSession = (id: string) => request('DELETE', `/api/sessions/${id}`);
-export const postTurn = (id: string, text: string, attachments: string[]) =>
-  request('POST', `/api/sessions/${id}/turns`, { text, attachments });
+// Seuls une empreinte et un identifiant aléatoire survivent à la perte de réponse.
+const uncertain = new Map<string, {content: string; client_id: string}>();
+export async function postTurn(id: string, text: string, attachments: string[]) {
+  const key = 'enginex.pending.' + id;
+  const content = JSON.stringify([text.trim(), attachments]);
+  const prior = uncertain.get(id);
+  let client_id = prior?.content === content ? prior.client_id : Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  if (crypto.subtle) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(content))).join('.');
+    try {
+      const cached = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+      if (cached?.digest === digest) client_id = cached.client_id;
+      sessionStorage.setItem(key, JSON.stringify({digest, client_id}));
+    } catch { /* Stockage privé désactivé. */ }
+  }
+  uncertain.set(id, {content, client_id});
+  await request('POST', `/api/sessions/${id}/turns`, { text, attachments, client_id });
+  if (uncertain.get(id)?.client_id === client_id) {
+    uncertain.delete(id);
+    try { sessionStorage.removeItem(key); } catch { /* Stockage privé désactivé. */ }
+  }
+}
 export const interruptTurn = (id: string) => request('POST', `/api/sessions/${id}/interrupt`);
 export const answerRequest = (id: string, rid: string, body: { decision?: string; answers?: unknown }) =>
   request('POST', `/api/sessions/${id}/requests/${q(rid)}`, body);
@@ -1392,7 +1447,7 @@ export const feed = (o: { before?: number; limit?: number; unread?: boolean } = 
   if (o.before !== undefined) p.set('before', String(o.before));
   if (o.limit !== undefined) p.set('limit', String(o.limit));
   if (o.unread) p.set('unread', 'true');
-  return request<{ items: FeedItem[]; unread: number }>('GET', `/api/feed?${p}`);
+  return request<{ items: FeedItem[]; unread: number; oldest?: number }>('GET', `/api/feed?${p}`);
 };
 export const feedRead = (b: { ids?: number[]; all?: boolean }) => request<{ unread: number }>('POST', '/api/feed/read', b);
 export const feedDelete = (id: number) => request<{ unread: number }>('DELETE', `/api/feed/${id}`);
@@ -1509,6 +1564,7 @@ export interface BenchSummary {
 }
 
 export interface BenchRunSummary {
+  configuration: Trial['configuration'] | null;
   id: number;
   preset_id: number;
   preset: string;
@@ -1525,6 +1581,7 @@ export interface BenchRun extends BenchRunSummary {
 }
 
 export interface BenchCompare {
+  configuration: Trial['configuration'] | null;
   preset_id: number;
   preset: string;
   skills: boolean;

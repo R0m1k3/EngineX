@@ -13,22 +13,21 @@
   import Presets from './models/Presets.svelte';
 
   let { sub }: { sub: string } = $props();
-  // Mêmes routes qu'avant (#models = recherche) ; ordre d'affichage de la maquette.
   const items: TabItem[] = [
-    { id: 'presets', label: 'Presets', icon: Layers, href: '#models/presets' },
+    { id: 'presets', label: 'Presets', icon: Layers, href: '#presets' },
     { id: 'local', label: 'Locaux', icon: HardDrive, href: '#models/local' },
-    { id: '', label: 'Recherche HF', icon: Search, href: '#models' },
+    { id: 'search', label: 'Hugging Face', icon: Search, href: '#models/search' },
     { id: 'downloads', label: 'Téléchargements', icon: Download, href: '#models/downloads' },
   ];
 </script>
 
 <Page title="Modèles">
-  {#snippet tabs()}<Tabs {items} active={sub} label="Modèles" />{/snippet}
+  {#snippet tabs()}<Tabs {items} active={sub || 'local'} label="Modèles" />{/snippet}
   <EngineBar />
   <div class="body">
     {#if sub === 'downloads'}
       <Downloads />
-    {:else if sub === 'local'}
+    {:else if !sub || sub === 'local'}
       <Local />
     {:else if sub === 'presets'}
       <Presets />

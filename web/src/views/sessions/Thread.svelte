@@ -7,6 +7,7 @@
     type Session, type Effort, type StoredItem, type TurnInfo, type ItemData, type PendingRequest, type Usage, type Approval as Mode,
     type Verification, type Preset, type QueueWait,
   } from '../../lib/api';
+  import { reconnect } from '../../lib/history';
   import { openEvents } from '../../lib/sse';
   import Item from './Item.svelte';
   import Approval from './Approval.svelte';
@@ -89,33 +90,53 @@
   let redone = $state(false);
   let loading = $state(true);
 
-  async function loadHistory() {
+  let epoch = 0;
+  let bridging = $state(false);
+  let missing = $state(false);
+  let anchor: {items: StoredItem[]; more: boolean} | null = null;
+  let generation = '';
+
+  async function loadHistory(reset = false) {
+    const revision = ++epoch;
+    if (reset) { history = []; turns = {}; anchor = null; more = false; }
+    anchor ??= {items: history, more};
+    bridging = true;
+    missing = false;
     try {
-      const d = await sessionDetail(id);
-      session = d.session;
-      // Les « messages plus anciens » déjà affichés restent : le serveur ne
-      // renvoie que la dernière page, on garde ce qui la précède.
-      const first = d.items[0]?.seq;
-      const kept = first === undefined ? [] : history.filter((i) => i.seq < first);
-      history = [...kept, ...d.items];
-      if (!kept.length) more = d.more;
-      turns = Object.fromEntries(d.turns.map((t) => [t.id, t]));
-      green = d.green_turn;
+      await reconnect(anchor.items, anchor.more, before => sessionDetail(id, before), (page, latest, pending) => {
+        session = latest.session;
+        history = page.items;
+        more = page.more;
+        for (const t of page.turns) turns[t.id] = t;
+        green = latest.green_turn;
+        if (!pending) {
+          anchor = null;
+          const ids = new Set(history.map(i => i.turn_id));
+          if (live?.id) ids.add(live.id);
+          for (const tid of Object.keys(turns)) if (!ids.has(tid) && !latest.turns.some(t => t.id === tid)) delete turns[tid];
+        }
+      }, () => revision === epoch);
     } catch (e) {
-      error = message(e);
+      if (revision === epoch) { error = message(e); missing = true; }
     } finally {
-      loading = false;
+      if (revision === epoch) { loading = false; bridging = false; }
     }
   }
 
   async function older() {
-    if (!history.length) return;
+    if (!history.length || bridging) return;
+    const revision = ++epoch;
+    bridging = true;
     try {
       const d = await sessionDetail(id, history[0].seq);
+      if (revision !== epoch) return;
       history = [...d.items, ...history];
+      for (const t of d.turns) turns[t.id] = t;
       more = d.more;
     } catch (e) {
       error = message(e);
+    } finally {
+      if (revision === epoch) bridging = false;
     }
   }
 
@@ -194,7 +215,9 @@
         live = s.turn
           ? { id: s.turn.id, items: s.turn.items ?? [], partial: s.turn.partial ?? {}, usage: null }
           : null;
-        loadHistory().then(() => follow());
+        const reset = !!generation && generation !== s.stream_id;
+        generation = s.stream_id;
+        loadHistory(reset).then(() => follow());
       },
       sandbox: (d) => (sandbox = d),
       queue: (d) => (wait = d.wait ?? null),
@@ -225,18 +248,20 @@
           if (i >= 0) list[i] = d;
           else list.push(d);
         }
-        if (d.status === 'passed') green = d.turn_id;
+        if (d.status === 'passed') green = d.verified_sha ? d.turn_id : null;
         follow();
       },
       session: (d) => {
         session = d;
         if (!d.undo) redone = false;
       },
-      history: () => loadHistory(),
+      history: () => loadHistory(true),
       notice: () => loadHistory().then(() => follow()),
       turn_stored: async (d) => {
         turns[d.turn.id] = { ...turns[d.turn.id], ...d.turn };
+        const ending = live;
         await loadHistory();
+        if (live !== ending) return;
         live = null;
         // La carte d'une compétence reste après le tour (le serveur l'enregistre à l'accord).
         requests = requests.filter((r) => r.method === 'enginex/consent' && r.params.kind === 'skills');
@@ -247,6 +272,7 @@
     (open) => (connected = open),
   );
   onDestroy(() => {
+    epoch++;
     close();
     if (flushTimer) clearTimeout(flushTimer);
   });
@@ -407,6 +433,11 @@
   async function send(text: string, attachments: string[]) {
     error = '';
     try {
+      const selected = session?.preset_id == null ? preferred : presetList.find(p => p.id === session?.preset_id);
+      if (selected?.unavailable) {error = selected.unavailable; return false;}
+      if (selected?.reload_needed && !(await confirmDialog(
+        `Le moteur utilise la révision ${selected.loaded_revision}. Ce message chargera la révision ${selected.revision} de « ${selected.name} ».`,
+        {title:'Recharger le preset avant l’envoi',confirm:'Recharger et envoyer'}))) return false;
       await postTurn(id, text, attachments);
       return true;
     } catch (e) {
@@ -434,7 +465,8 @@
   }
 
   const presetName = (pid: number | null) => presetList.find((p) => p.id === pid)?.name ?? `preset ${pid}`;
-  const defaultName = $derived(presetList.find((p) => p.default)?.name ?? '');
+  const preferred = $derived(presetList.find(p => p.default));
+  const defaultName = $derived(preferred ? preferred.name + ' · ' + preferred.engine : '');
   const ago = (t: number) => {
     const m = Math.max(0, Math.round((Date.now() / 1000 - t) / 60));
     return m < 1 ? 'à l’instant' : `depuis ${m} min`;
@@ -494,7 +526,7 @@
 
   async function toGreen() {
     if (
-      !(await confirmDialog('Les fichiers reprennent l’état du dernier tour dont la vérification a réussi.', {
+      !(await confirmDialog('EngineX rétablit la révision vérifiée du dossier. Les fichiers ajoutés depuis sont supprimés, sauf ceux ignorés par Git.', {
         title: 'Revenir au dernier état vert ?',
         confirm: 'Revenir',
       }))
@@ -574,8 +606,8 @@
     high: 'Réflexion longue',
   };
   const modelOptions = $derived([
-    { value: '', label: `Par défaut${defaultName ? ` (${defaultName})` : ''}` },
-    ...presetList.map((p) => ({ value: String(p.id), label: `${p.name}${p.active ? ' · chargé' : ''}` })),
+    { value: '', label: `Suivre le défaut${defaultName ? ` (${defaultName})` : ''}` },
+    ...presetList.map((p) => ({ value: String(p.id), disabled: !!p.unavailable, label: `${p.name} · ${p.engine}${p.unavailable ? ' · indisponible' : p.reload_needed ? ' · à recharger' : p.loaded_engine ? ' · en service' : ''}` })),
   ]);
   const modeOptions: { value: Mode; label: string }[] = [
     { value: 'auto', label: 'Automatique' },
@@ -705,7 +737,9 @@
 
   <div class="scroll" bind:this={scroller} onscroll={onScroll}>
     <div class="in" bind:this={inner}>
-      {#if more}<div class="older"><Button size="sm" variant="ghost" onclick={older}>Messages plus anciens</Button></div>{/if}
+      {#if missing}<div class="older"><Button onclick={() => loadHistory()}>Reprendre la récupération des messages</Button></div>
+      {:else if bridging && history.length}<div class="older" role="status">Récupération des messages…</div>
+      {:else if more}<div class="older"><Button size="sm" variant="ghost" onclick={older}>Messages plus anciens</Button></div>{/if}
       {#if loading && !history.length && !live}
         <div class="sk"><Skeleton height="56px" width="60%" /><Skeleton lines={3} /><Skeleton height="40px" /><Skeleton lines={2} /></div>
       {:else if !history.length && !live}
@@ -746,13 +780,13 @@
               <p class="pre">{end.error ?? 'erreur inconnue'}</p>
               {#if end.error?.includes('max_output_tokens')}
                 <p class="muted">Le modèle a écrit jusqu’à la limite : « Sortie max » du preset, ou contexte plein (réflexion + prompt > contexte).
-                  Réglages du preset : « Réflexion max par réponse » et « Sortie max par réponse » (<a href="#models/presets">Modèles → Presets</a>).</p>
+                  Réglages du preset : « Réflexion max par réponse » et « Sortie max par réponse » (<a href="#presets">Presets</a>).</p>
               {/if}
             </div>
           {/if}
           {#if end.status === 'interrupted' || tokens(end.usage) || turnTps[end.id]}
             <p class="foot num">
-              {#if end.status === 'interrupted'}<span>Tour interrompu.</span>{/if}
+              {#if end.status === 'interrupted'}<span>{end.error || "Tour interrompu."}</span>{/if}
               {#if tokens(end.usage)}<span>{tokens(end.usage)}</span>{/if}
               {#if turnTps[end.id]}<span>moyenne {fmtTps(turnTps[end.id]!)}</span>{/if}
             </p>

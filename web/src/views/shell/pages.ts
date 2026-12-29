@@ -1,3 +1,4 @@
+import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal';
 // Pages de la coquille : routes `#<id>`, libellés, icônes, groupes de la barre d'activité.
 import LayoutDashboard from '@lucide/svelte/icons/layout-dashboard';
 import MessageSquare from '@lucide/svelte/icons/message-square';
@@ -27,17 +28,18 @@ export interface PageDef {
 }
 
 export const PAGES: PageDef[] = [
-  { id: 'dashboard', label: 'Tableau de bord', short: 'Accueil', icon: LayoutDashboard, group: 1 },
+  { id: 'dashboard', label: 'Accueil', short: 'Accueil', icon: LayoutDashboard, group: 1 },
   { id: 'sessions', label: 'Sessions', icon: MessageSquare, group: 1, fill: true },
   { id: 'tasks', label: 'Tâches', icon: SquareCheck, group: 1 },
-  { id: 'agents', label: 'Agents', icon: Bot, group: 1 },
-  { id: 'crons', label: 'Crons', icon: Clock, group: 1 },
-  { id: 'bench', label: 'Tester', icon: FlaskConical, group: 1 },
-  { id: 'files', label: 'Fichiers', icon: Folder, group: 2, fill: true },
-  { id: 'git', label: 'Git', icon: GitBranch, group: 2, fill: true },
+  { id: 'files', label: 'Fichiers', icon: Folder, group: 1, fill: true },
+  { id: 'git', label: 'Git', icon: GitBranch, group: 1, fill: true },
+  { id: 'memory', label: 'Mémoire', icon: BookOpen, group: 1 },
+  { id: 'agents', label: 'Agents', icon: Bot, group: 2 },
+  { id: 'crons', label: 'Planification', icon: Clock, group: 2 },
+  { id: 'presets', label: 'Presets', icon: SlidersHorizontal, group: 3 },
   { id: 'models', label: 'Modèles', icon: Box, group: 3 },
+  { id: 'bench', label: 'Comparer', icon: FlaskConical, group: 3 },
   { id: 'system', label: 'Système', icon: Cpu, group: 3 },
-  { id: 'memory', label: 'Mémoire', icon: BookOpen, group: 4 },
   { id: 'feed', label: 'Notifications', icon: Bell, group: 0 },
   { id: 'settings', label: 'Paramètres', icon: Settings, group: 0 },
 ];
@@ -45,4 +47,4 @@ export const PAGES: PageDef[] = [
 export const page = (id: string) => PAGES.find((p) => p.id === id);
 
 /** Onglets du téléphone ; le reste passe dans « Plus ». */
-export const PHONE_TABS = ['sessions', 'dashboard', 'tasks', 'feed'];
+export const PHONE_TABS = ['sessions', 'presets', 'tasks', 'feed'];

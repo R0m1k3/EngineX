@@ -65,6 +65,7 @@
     sock.binaryType = 'arraybuffer';
     ws = sock;
     sock.onmessage = (ev) => {
+      if (ws !== sock) return;
       if (ev.data instanceof ArrayBuffer) {
         term?.write(new Uint8Array(ev.data));
         return;

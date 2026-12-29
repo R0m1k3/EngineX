@@ -2,13 +2,13 @@
   import { poll } from '../lib/poll';
   import { onDestroy } from 'svelte';
   import {
-    engine, presets, queueState, board, crons, agents, feed, sessions, projects, interruptTurn, message,
-    type EngineInfo, type Preset, type QueueState, type Task, type Cron, type Agent, type FeedItem, type Session, type Project,
+    presets, board, crons, agents, feed, sessions, projects, interruptTurn, message,
+    type Preset, type Task, type Cron, type Agent, type FeedItem, type Session, type Project,
   } from '../lib/api';
-  import { openEvents } from '../lib/sse';
+  import { onFeedChange } from '../lib/sse';
   import { Card, Button, EmptyState, Gauge, StatusDot, ProgressBar, Skeleton, int, dec1, toast } from '../lib/ui';
   import type { DotKind } from '../lib/ui';
-  import { gpuRows } from './shell/status.svelte';
+  import { gpuRows, status } from './shell/status.svelte';
   import Page from '../lib/ui/Page.svelte';
   import { ago, ahead, scheduleText } from '../lib/ui/format';
   import Cpu from '@lucide/svelte/icons/cpu';
@@ -24,9 +24,9 @@
   import CircleAlert from '@lucide/svelte/icons/circle-alert';
   import TriangleAlert from '@lucide/svelte/icons/triangle-alert';
 
-  let eng = $state<EngineInfo | null>(null);
+  const eng = $derived(status.eng);
   let presetList = $state<Preset[]>([]);
-  let queue = $state<QueueState | null>(null);
+  const queue = $derived(status.queue);
   let tasks = $state<Task[]>([]);
   let taskProjects = $state<{ id: string; name: string }[]>([]);
   let next = $state<Cron[]>([]);
@@ -60,11 +60,10 @@
   };
 
   async function load() {
-    const r = await Promise.allSettled([engine(), queueState(), presets(), board(), crons(), feed({ limit: 6 }), sessions({}), agents()]);
-    const [e, q, p, b, c, f, s, a] = r;
-    if (e.status === 'fulfilled') eng = e.value;
-    if (q.status === 'fulfilled') queue = q.value;
-    if (p.status === 'fulfilled') presetList = p.value;
+    const from = feedVersion;
+    const r = await Promise.allSettled([presets(), board(), crons(), feed({ limit: 6 }), sessions({}), agents()]);
+    const [p, b, c, f, s, a] = r;
+    if (p.status === 'fulfilled') status.presets = presetList = p.value;
     if (b.status === 'fulfilled') {
       const t = today();
       taskProjects = b.value.projects;
@@ -75,7 +74,7 @@
     }
     if (c.status === 'fulfilled')
       next = c.value.filter((x) => x.enabled && x.next_run).sort((a, z) => a.next_run! - z.next_run!).slice(0, 5);
-    if (f.status === 'fulfilled') notes = f.value.items;
+    if (f.status === 'fulfilled' && from === feedVersion) notes = f.value.items;
     if (a.status === 'fulfilled')
       bots = [...a.value].sort((x, y) => Number(y.running) - Number(x.running) || (y.last?.started_at ?? 0) - (x.last?.started_at ?? 0)).slice(0, 6);
     if (s.status === 'fulfilled') recent = [...s.value].sort((a, z) => z.updated_at - a.updated_at).slice(0, 5);
@@ -92,8 +91,15 @@
 
   // Chemins « projet / topic » des sessions (lus une fois).
   projects().then((p) => (tree = p)).catch(() => {});
-  const stopPoll = poll(load, 5000);
-  const close = openEvents('/api/feed/events', { feed: (d) => d.item && (notes = [d.item, ...notes].slice(0, 6)) });
+  let feedVersion = 0;
+  const stopPoll = poll(load, 30000);
+  const close = onFeedChange(async () => {
+    const v = ++feedVersion;
+    try {
+      const result = await feed({limit:6});
+      if (v === feedVersion) notes = result.items;
+    } catch (e) { error = message(e); }
+  });
   onDestroy(() => {
     stopPoll();
     close();
@@ -128,7 +134,7 @@
   const agentDot = (b: Agent): DotKind => (!b.enabled ? 'off' : b.last?.status === 'failed' && !b.running ? 'err' : 'ok');
 </script>
 
-<Page title="Tableau de bord">
+<Page title="Accueil">
   {#snippet meta()}<span>{dateLine}</span>{/snippet}
   {#if error}<p class="err-line" role="alert">{error}</p>{/if}
 
@@ -141,19 +147,55 @@
       </section>
     {/each}
 
+    {#if loaded && !recent.length}
+      <Card title="Première session" icon={MessageSquare} span={2}>
+        <div class="steps">
+          <a href="#models/local">1. Vérifier le stockage</a>
+          <a href="#models/search">2. Télécharger un modèle</a>
+          <a href="#presets">3. Charger un preset</a>
+          <a href="#sessions">4. Ouvrir une session</a>
+        </div>
+      </Card>
+    {/if}
+    <Card title="Sessions récentes" icon={MessageSquare} more="Toutes" moreHref="#sessions">
+      {#if !loaded}
+        <Skeleton lines={3} />
+      {:else if recent.length}
+        <ul class="list">
+          {#each recent as s (s.id)}
+            {@const waiting = waitingSessions.has(s.id)}
+            <li>
+              <a class="row-link" href="#sessions/{s.id}">
+                <StatusDot kind={waiting ? 'warn' : s.running ? 'ok' : 'off'} label={waiting ? 'attend votre accord' : s.running ? 'en cours' : 'au repos'} />
+                <span class="grow">
+                  <span class="t ell">{s.title}</span>
+                  <span class="sub ell">{topicPath(s.topic_id)}{waiting ? ', attend votre accord' : s.running ? ', en cours' : ''}</span>
+                </span>
+                <span class="when">{ago(s.updated_at)}</span>
+              </a>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <EmptyState icon={MessageSquare} title="Aucune session" text="Une session est une conversation avec le modèle dans un topic, avec sa sandbox.">
+          {#snippet action()}<Button href="#sessions">Nouvelle session</Button>{/snippet}
+        </EmptyState>
+      {/if}
+    </Card>
+
     <!-- Moteur -->
-    <Card title="Moteur" icon={Cpu} span={2} more="Modèles" moreHref="#models">
+    <Card title="Moteur" icon={Cpu} span={2} more="Presets" moreHref="#presets">
       {#if !eng || !st}
         <Skeleton lines={4} />
       {:else}
         <div class="engine">
           {#if st.state === 'stopped' && loadedPreset === null}
-            <EmptyState icon={Cpu} title="Aucun modèle chargé" text="Choisissez un preset dans Modèles : il se charge sur les cartes et les sessions peuvent démarrer.">
-              {#snippet action()}<Button variant="primary" href="#models">Choisir un modèle</Button>{/snippet}
+            <EmptyState icon={Cpu} title="Aucun modèle chargé" text="Chargez un preset pour démarrer vos sessions.">
+              {#snippet action()}<Button variant="primary" href={presetList.length ? "#presets" : "#models/search"}>{presetList.length ? "Choisir un preset" : "Chercher un modèle"}</Button>{/snippet}
             </EmptyState>
           {:else}
           <div>
-            <div class="model">{loadedPreset !== null ? name(loadedPreset) : 'Aucun modèle'}</div>
+            <div class="model">{eng.loaded ? eng.loaded.name + ' · ' + eng.loaded.engine : loadedPreset !== null ? name(loadedPreset) : 'Aucun modèle'}</div>
             <div class="state s-{dot}"><StatusDot kind={dot} />{STATE[st.state] ?? st.state}{#if st.state === 'starting'}, {st.progress} %{/if}</div>
             {#if st.state === 'starting'}<div class="prog"><ProgressBar value={st.progress} label="Chargement du modèle" /></div>{/if}
             {#if st.state === 'failed'}<p class="cause">{st.cause}</p>{/if}
@@ -218,31 +260,7 @@
     </Card>
 
     <!-- Sessions récentes -->
-    <Card title="Sessions récentes" icon={MessageSquare} more="Toutes" moreHref="#sessions">
-      {#if !loaded}
-        <Skeleton lines={3} />
-      {:else if recent.length}
-        <ul class="list">
-          {#each recent as s (s.id)}
-            {@const waiting = waitingSessions.has(s.id)}
-            <li>
-              <a class="row-link" href="#sessions/{s.id}">
-                <StatusDot kind={waiting ? 'warn' : s.running ? 'ok' : 'off'} label={waiting ? 'attend votre accord' : s.running ? 'en cours' : 'au repos'} />
-                <span class="grow">
-                  <span class="t ell">{s.title}</span>
-                  <span class="sub ell">{topicPath(s.topic_id)}{waiting ? ', attend votre accord' : s.running ? ', en cours' : ''}</span>
-                </span>
-                <span class="when">{ago(s.updated_at)}</span>
-              </a>
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <EmptyState icon={MessageSquare} title="Aucune session" text="Une session est une conversation avec le modèle dans un topic, avec sa sandbox.">
-          {#snippet action()}<Button href="#sessions">Nouvelle session</Button>{/snippet}
-        </EmptyState>
-      {/if}
-    </Card>
+
 
     <!-- Tâches du jour -->
     <Card title="Tâches du jour" icon={SquareCheck} more="Tâches" moreHref="#tasks">
@@ -267,8 +285,8 @@
       {/if}
     </Card>
 
-    <!-- Prochains crons -->
-    <Card title="Prochains crons" icon={Clock} more="Crons" moreHref="#crons">
+    <!-- Prochaines exécutions -->
+    <Card title="Prochaines exécutions" icon={Clock} more="Planification" moreHref="#crons">
       {#if !loaded}
         <Skeleton lines={3} />
       {:else if next.length}
@@ -348,6 +366,7 @@
 </Page>
 
 <style>
+  .steps { display: flex; flex-wrap:wrap; gap:16px; }
   .dash { border-width: 0 0 1px; }
   .err-line { margin: 0; padding: var(--s2) var(--s5); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-sm); border-bottom: 1px solid var(--line); }
 

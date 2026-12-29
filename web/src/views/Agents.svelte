@@ -58,7 +58,10 @@
   const mins = (s: number) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min`);
   const duration = (r: { started_at: number; ended_at: number | null }) => (r.ended_at ? span(r.ended_at - r.started_at) : '');
   const kTok = (n: number) => (n >= 10000 ? `${Math.round(n / 1000)}k` : int(n));
-  const presetName = (id: number | null | undefined) => (id == null ? 'Par défaut' : (presetList.find((p) => p.id === id)?.name ?? `preset ${id}`));
+  const presetName = (id: number | null | undefined) => {
+    const p = presetList.find(p => id == null ? p.default : p.id === id);
+    return (id == null ? 'Par défaut · ' : '') + (p ? p.name + ' · ' + p.engine : 'indisponible');
+  };
 
   function triggerList(a: Agent): string[] {
     const t: string[] = [];
@@ -328,7 +331,7 @@
               {#each triggerList(a) as t}<div>{t}</div>{:else}<div>à la main ou par un autre agent</div>{/each}
               {#if a.enabled && a.next_run}<div class="faint">prochain : {stamp(a.next_run)}, {ahead(a.next_run).split(', ')[1] ?? ''}</div>{/if}
             </dd>
-            <dt>Modèle</dt><dd>{presetName(a.preset_id)}</dd>
+            <dt>Preset</dt><dd>{presetName(a.preset_id)}</dd>
             <dt>Approbation</dt><dd>{a.approval === 'prudent' ? 'prudent : demande votre accord, 1 h au plus' : 'auto : agit seul dans sa sandbox'}</dd>
             <dt>Délai max</dt><dd>{span(a.timeout_s)}</dd>
             <dt>Résultat</dt><dd>{a.notify ? 'poussé même réussi' : 'poussé seulement en cas d’échec'}</dd>
@@ -404,8 +407,8 @@
             </optgroup>
           {/each}
         </Select>
-        <Select label="Modèle" bind:value={() => (form!.preset_id == null ? '' : String(form!.preset_id)), (v) => (form!.preset_id = v === '' ? null : Number(v))}
-          options={[{ value: '', label: 'Par défaut' }, ...presetList.map((p) => ({ value: String(p.id), label: p.name }))]} />
+        <Select label="Preset" bind:value={() => (form!.preset_id == null ? '' : String(form!.preset_id)), (v) => (form!.preset_id = v === '' ? null : Number(v))}
+          options={[{ value: '', label: presetName(null) }, ...presetList.map((p) => ({ value: String(p.id), label: presetName(p.id), disabled: !!p.unavailable }))]} />
       </div>
       <Textarea label="Rôle" rows={6} bind:value={form.role} required
         placeholder="Chaque matin, lis les ventes de la veille dans ventes.csv, compare à la semaine passée et écris un résumé de 5 lignes." />

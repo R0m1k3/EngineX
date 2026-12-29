@@ -6,10 +6,13 @@
  */
 export function poll(fn: () => void, ms: number): () => void {
   const visible = () => document.visibilityState === 'visible';
-  const tick = () => {
-    if (visible()) fn();
+  let running = false;
+  const tick = async () => {
+    if (!visible() || running) return;
+    running = true;
+    try { await fn(); } finally { running = false; }
   };
-  fn();
+  tick();
   const timer = setInterval(tick, ms);
   document.addEventListener('visibilitychange', tick);
   return () => {

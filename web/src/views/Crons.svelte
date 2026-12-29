@@ -43,7 +43,10 @@
   const statusLabel: Record<string, string> = { running: 'en cours', ok: 'réussi', failed: 'échec', skipped: 'sauté' };
   const statusTone: Record<string, Tone> = { running: 'ok', ok: 'ok', failed: 'danger', skipped: 'neutral' };
   const duration = (r: { started_at: number; ended_at: number | null }) => (r.ended_at ? span(r.ended_at - r.started_at) : '');
-  const presetName = (id: number | null | undefined) => (id == null ? 'Par défaut' : (presetList.find((p) => p.id === id)?.name ?? `preset ${id}`));
+  const presetName = (id: number | null | undefined) => {
+    const p = presetList.find(p => id == null ? p.default : p.id === id);
+    return (id == null ? 'Par défaut · ' : '') + (p ? p.name + ' · ' + p.engine : 'indisponible');
+  };
   const dotOf = (c: Cron): DotKind => (!c.enabled ? 'off' : c.running ? 'ok' : c.last?.status === 'failed' ? 'err' : 'ok');
   const stateOf = (c: Cron) => (!c.enabled ? 'désactivé' : c.running ? 'en cours' : c.last?.status === 'failed' ? 'dernier départ en échec' : 'actif');
 
@@ -153,7 +156,7 @@
   const sel = $derived(history?.cron ?? null);
 </script>
 
-<Page title="Crons">
+<Page title="Planification">
   {#snippet meta()}{#if list?.length}<span class="num">{list.filter((c) => c.enabled).length} actif{list.filter((c) => c.enabled).length > 1 ? 's' : ''} sur {list.length}</span>{/if}{/snippet}
   {#snippet actions()}
     <Button variant="primary" icon={Plus} onclick={() => edit(null)} disabled={!tree.length}>Nouveau cron</Button>
@@ -214,7 +217,7 @@
             <dt>Quand</dt><dd>{scheduleText(c.schedule)} <code class="raw">{c.schedule}</code> <span class="faint">({c.tz})</span></dd>
             <dt>Prochaine</dt><dd>{c.enabled ? (c.next_run ? `${stamp(c.next_run)}, ${ahead(c.next_run).split(', ')[1] ?? ''}` : '—') : 'désactivé'}</dd>
             <dt>Topic</dt><dd>{c.topic ?? '?'}</dd>
-            {#if c.kind === 'prompt'}<dt>Modèle</dt><dd>{presetName(c.preset_id)}</dd>{/if}
+            {#if c.kind === 'prompt'}<dt>Preset</dt><dd>{presetName(c.preset_id)}</dd>{/if}
             <dt>Délai max</dt><dd>{span(c.timeout_s)}</dd>
             <dt>{c.kind === 'prompt' ? 'Consigne' : 'Commande'}</dt>
             <dd><pre class="body" class:mono={c.kind === 'shell'}>{c.body}</pre></dd>
@@ -292,8 +295,8 @@
         <Input label="Délai max" unit="s" type="number" min={10} max={7200} bind:value={form.timeout_s} />
       </div>
       {#if form.kind === 'prompt'}
-        <Select label="Modèle" hint="Un autre modèle que celui chargé est chargé pour ce cron, après vos tours." bind:value={() => (form!.preset_id == null ? '' : String(form!.preset_id)), (v) => (form!.preset_id = v === '' ? null : Number(v))}
-          options={[{ value: '', label: 'Par défaut' }, ...presetList.map((p) => ({ value: String(p.id), label: p.name }))]} />
+        <Select label="Preset" hint="Un autre modèle que celui chargé est chargé pour ce cron, après vos tours." bind:value={() => (form!.preset_id == null ? '' : String(form!.preset_id)), (v) => (form!.preset_id = v === '' ? null : Number(v))}
+          options={[{ value: '', label: presetName(null) }, ...presetList.map((p) => ({ value: String(p.id), label: presetName(p.id), disabled: !!p.unavailable }))]} />
       {/if}
       <Switch bind:checked={form.enabled} label="Activé" />
       {#if formError}<p class="ferr" role="alert">{formError}</p>{/if}

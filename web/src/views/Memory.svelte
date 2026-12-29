@@ -185,8 +185,8 @@
         </div>
       </div>
       <p class="explain">
-        {#if file === 'instructions'}Vos consignes : EX les lit sans pouvoir les modifier.
-        {:else}Tenue par EX pendant les sessions ; vous pouvez la corriger ici.{/if}
+        {#if file === 'instructions'}Ces consignes s’appliquent à « {label} ». EX peut les lire, vous seul pouvez les modifier.
+        {:else}EX enrichit cette mémoire pendant les sessions. Vous pouvez la corriger ici. Les tests de qualité n’y ont pas accès.{/if}
       </p>
 
       {#if error}

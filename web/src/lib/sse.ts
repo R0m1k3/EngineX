@@ -5,9 +5,19 @@
 // jour) : ce cas est repris ici, avec retour à l'écran de connexion si la
 // session est perdue.
 
+import { advance } from './history';
 import { sessionAlive } from './api';
 
 export type Handlers = Record<string, (data: any) => void>;
+
+const listeners = new Set<() => void>();
+export function onFeedChange(reload: () => void) {
+  listeners.add(reload);
+  return () => { listeners.delete(reload); };
+}
+export function feedChanged() {
+  for (const reload of listeners) reload();
+}
 
 const RETRY_MIN = 1000;
 const RETRY_MAX = 15000;
@@ -17,6 +27,7 @@ export function openEvents(url: string, handlers: Handlers, onState?: (open: boo
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let delay = RETRY_MIN;
+  const cursor = {stream: '', last: 0};
 
   const connect = () => {
     timer = null;
@@ -25,7 +36,18 @@ export function openEvents(url: string, handlers: Handlers, onState?: (open: boo
     for (const [name, fn] of Object.entries(handlers)) {
       cur.addEventListener(name, (ev) => {
         try {
-          fn(JSON.parse((ev as MessageEvent).data));
+          if (stopped || es !== cur) return;
+          const data = JSON.parse((ev as MessageEvent).data);
+          const action = advance(cursor, name, data);
+          if (action === 'ignore') return;
+          if (action === 'reconnect') {
+            es = null;
+            cur.close();
+            onState?.(false);
+            timer = setTimeout(connect, 100);
+            return;
+          }
+          fn(data);
         } catch (err) {
           console.error(`événement ${name} illisible`, err);
         }

@@ -39,6 +39,7 @@
 
   // Journal de llama-server, lu à la demande (200 dernières lignes).
   let logs = $state<string[] | null>(null);
+  let query = $state('');
   let logsBusy = $state(false);
   async function readLogs() {
     logsBusy = true;
@@ -67,7 +68,7 @@
 </script>
 
 <Page title="Système">
-  {#snippet meta()}{#if info}<span>EngineX {info.version}, démarré il y a {uptime(info.uptime_s)}</span>{/if}{/snippet}
+  {#snippet meta()}{#if info}<span>EngineX {info.version}, démarré il y a {uptime(info.uptime_s)}</span>{#if info.measured_at}<span>Relevé nvidia-smi et llama-server du {new Date(info.measured_at*1000).toLocaleString('fr-FR')}</span>{:else}<span>Premier relevé en cours…</span>{/if}{/if}{/snippet}
   {#snippet actions()}<Button icon={RefreshCw} onclick={reread} {busy}>Relire</Button>{/snippet}
 
   {#if error || disk?.alert}
@@ -153,7 +154,8 @@
           <Button size="sm" icon={RefreshCw} onclick={readLogs} busy={logsBusy}>{logs ? 'Relire' : 'Afficher'}</Button>
         {/snippet}
         {#if logs}
-          <pre class="log" aria-label="Journal de llama-server">{logs.join('\n') || 'Journal vide.'}</pre>
+          <input type="search" aria-label="Filtrer le journal" placeholder="Filtrer le journal" bind:value={query} />
+          <pre class="log" aria-label="Journal de llama-server">{logs.filter(line => line.toLowerCase().includes(query.toLowerCase())).join('\n') || 'Aucune ligne à afficher.'}</pre>
         {:else}
           <p class="muted">Les 200 dernières lignes écrites par llama-server, lues à la demande.</p>
         {/if}

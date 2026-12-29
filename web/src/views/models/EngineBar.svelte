@@ -13,21 +13,21 @@
   import Note from '../settings/Note.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
-    engine, engineLogs, presets, stopEngine, forceEngineJob, versions, message, jobError, JOB_KIND, JOB_STEP,
-    type EngineInfo, type Preset, type Job,
+    engineLogs, stopEngine, forceEngineJob, versions, message, jobError, JOB_KIND, JOB_STEP,
+    type Job,
   } from '../../lib/api';
 
-  let info = $state<EngineInfo | null>(null);
+  import { status, poll as refreshStatus } from '../shell/status.svelte';
+  const info = $derived(status.eng);
   let job = $state<Job | null>(null);
-  let list = $state<Preset[]>([]);
+  const list = $derived(status.presets);
   let error = $state('');
   let showLogs = $state(false);
   let lines = $state<string[]>([]);
 
   async function load() {
     try {
-      [info, job] = await Promise.all([engine(), versions().then((v) => v.job)]);
-      if (info && info.preset_id !== null && !list.some((p) => p.id === info?.preset_id)) list = await presets();
+      job = (await versions()).job;
       if (showLogs) lines = (await engineLogs(200)).lines;
       error = '';
     } catch (e) {
@@ -38,7 +38,7 @@
   async function stop() {
     try {
       await stopEngine();
-      await load();
+      await Promise.all([load(),refreshStatus()]);
     } catch (e) {
       error = message(e);
     }
@@ -74,10 +74,10 @@
     secours: 'moteur de secours',
   };
   let preset = $derived(list.find((p) => p.id === info?.preset_id) ?? null);
-  let presetName = $derived(preset?.name ?? null);
+  let presetName = $derived(info?.loaded?.name ?? preset?.name ?? null);
   // `--fit` a réduit le contexte faute de VRAM : EX reçoit ce contexte-là.
   let ctxCut = $derived(
-    info?.state.state === 'ready' && info.n_ctx != null && preset != null && info.n_ctx < preset.settings.ctx,
+    info?.state.state === 'ready' && !info.reload_needed && info.n_ctx != null && preset != null && info.n_ctx < preset.settings.ctx,
   );
   let gen = $derived(info?.last_gen ?? null);
   // Tout sur GPU, llama-server occupe ≈ 1 cœur (le fil qui attend les cartes).
@@ -139,7 +139,7 @@
           {showLogs ? 'Masquer les journaux' : 'Journaux'}
         </Button>
         {#if st === 'ready' || st === 'starting'}
-          <Button icon={Square} onclick={stop} disabled={!!job && !job.finished}>Arrêter</Button>
+          <Button icon={Square} onclick={stop} disabled={job?.kind === 'stop' && !job.finished}>Arrêter</Button>
         {/if}
       </div>
     </div>

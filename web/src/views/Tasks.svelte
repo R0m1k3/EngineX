@@ -22,7 +22,12 @@
 
   let data = $state<Board | null>(null);
   let error = $state('');
-  let filter = $state(''); // '' = tous, '-' = sans projet, sinon id
+  let filter = $state(sessionStorage.getItem('enginex.tasks.project') ?? '');
+  let stateFilter = $state(sessionStorage.getItem('enginex.tasks.status') ?? '');
+  $effect(() => {
+    sessionStorage.setItem('enginex.tasks.project',filter);
+    sessionStorage.setItem('enginex.tasks.status',stateFilter);
+  }); // '' = tous, '-' = sans projet, sinon id
   let newTitle = $state('');
   let newProject = $state('');
   let projectOpen = $state(false);
@@ -32,7 +37,8 @@
   let dragged = $state<string | null>(null);
   let over = $state<string | null>(null);
   /** Colonne montrée au téléphone. */
-  let phoneCol = $state<string>('todo');
+  let phoneCol = $state<string>(sessionStorage.getItem('enginex.tasks.column') || 'todo');
+  $effect(() => sessionStorage.setItem('enginex.tasks.column',phoneCol));
 
   const today = () => new Date().toISOString().slice(0, 10);
   const projectName = (id: string | null) => data?.projects.find((p) => p.id === id)?.name ?? '';
@@ -175,6 +181,7 @@
   {#snippet meta()}{#if data}<span class="num">{total} ouverte{total > 1 ? 's' : ''}</span>{/if}{/snippet}
   {#snippet actions()}
     <Select bind:value={filter} options={filterOptions} aria-label="Projet" />
+    <div class="status-filter"><Select bind:value={stateFilter} aria-label="État des tâches" options={[{value:'',label:'Tous les états'},...columns.map(c=>({value:c.id,label:c.label}))]} /></div>
     {#if filter && filter !== '-'}
       <Button variant="ghost" icon={Trash2} label="Supprimer ce projet" onclick={removeProject} />
     {/if}
@@ -193,7 +200,7 @@
       {#each columns as c}
         {@const list = inColumn(c.id)}
         <div
-          class="column"
+          class="column" class:filtered={!!stateFilter && stateFilter !== c.id}
           class:target={over === c.id}
           class:shown={phoneCol === c.id}
           role="list"
@@ -305,6 +312,8 @@
   .pad { padding: var(--s5); }
 
   .phone-tabs { display: none; }
+  @media(min-width:768px) { .column.filtered {display:none} .board:has(.filtered) {grid-template-columns:1fr} }
+  @media(max-width:767px) { .status-filter {display:none} }
   .board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--line); flex: 1; border-bottom: 1px solid var(--line); }
   .column { background: var(--panel); display: flex; flex-direction: column; min-height: 320px; min-width: 0; box-shadow: inset 0 0 0 2px transparent; }
   .column.target { box-shadow: inset 0 0 0 2px var(--accent); background: var(--accent-soft); }
