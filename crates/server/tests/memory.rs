@@ -953,3 +953,30 @@ async fn compaction_loop_interrupts_the_turn() {
     assert_eq!(fake.received("turn/interrupt").len(), 1);
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
+
+#[tokio::test]
+async fn productive_turn_survives_more_than_three_summaries() {
+    let mut script = first_segment();
+    let mut t = turn_steps("text", 2);
+    let mut steps = Vec::new();
+    for k in 0..5 {
+        for item in [
+            json!({"type":"commandExecution","id":format!("cmd{k}"),"command":format!("cat fichier{k}"),"exitCode":0}),
+            json!({"type":"contextCompaction","id":format!("summary{k}")}),
+        ] {
+            steps.push(json!({"send":{"method":"item/completed","params":{"threadId":"$thread","turnId":"$turn:2","item":item}}}));
+        }
+    }
+    t.splice(2..2, steps);
+    script.extend(t);
+    let (e, fake) = env_sessions_cfg(&script, "", |_| {}).await;
+    make_active_preset(&e).await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    for msg in ["un", "deux"] {
+        turn(&e, &sid, msg).await;
+        assert_eq!(ev.until("turn_stored", |_| true).await["turn"]["status"], "completed");
+    }
+    assert!(fake.received("turn/interrupt").is_empty());
+    assert!(fake.unexpected().is_empty());
+}

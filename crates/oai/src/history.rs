@@ -298,6 +298,21 @@ pub fn turn_notes<'a>(calls: impl IntoIterator<Item = (&'a str, &'a str)>) -> Ha
     notes
 }
 
+/// Sortie de terminal déjà utilisée. Garder les premières lignes et la fin
+/// (dont les erreurs) sans casser un caractère UTF-8. Le fil reste complet.
+pub fn shorten_output(text: &mut String) {
+    if text.len() <= 6000 {
+        return;
+    }
+    let head = text.floor_char_boundary(1500);
+    let tail = text.ceil_char_boundary(text.len() - 1500);
+    let note = format!(
+        "\n[EngineX] {} octets omis dans cette ancienne sortie. Si nécessaire, relisez uniquement la zone utile.\n",
+        tail - head
+    );
+    text.replace_range(head..tail, &note);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
