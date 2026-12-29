@@ -59,6 +59,8 @@ pub async fn start(
     ApiJson(b): ApiJson<MoveBody>,
 ) -> Result<Json<Value>, ApiError> {
     let m = models::model(&state, id).await?;
+    let reservation = state.0.downloads.reserve(&m.repo).await;
+    let m = models::model(&state, id).await?;
     let cfg = state.config();
     let to = stores::db_value(cfg, &b.store)?;
     if to == m.store {
@@ -102,6 +104,7 @@ pub async fn start(
     tokio::spawn(async move {
         let res = run(&s, &m, &src, &dst, to.as_deref(), &token).await;
         s.0.stores.end();
+        drop(reservation);
         let note = match res {
             Ok(()) => crate::feed::Note::new("download", "success", format!("Modèle déplacé : {}", m.file))
                 .body(format!("Vers {}", dst.display())),
@@ -132,7 +135,7 @@ pub async fn cancel(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
 
 fn part_of(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
-    s.push(".part");
+    s.push(".move.part");
     PathBuf::from(s)
 }
 
@@ -201,14 +204,15 @@ async fn run(
     for (_, dest, _) in &pairs {
         std::fs::rename(part_of(dest), dest)?;
     }
-    sqlx::query("UPDATE models SET store = ? WHERE id = ?")
+    let mut tx = state.db().begin().await?;
+    let result = sqlx::query("UPDATE models SET store=? WHERE id=? AND store IS ?")
         .bind(to)
         .bind(m.id)
-        .execute(&state.0.db)
+        .bind(&m.store)
+        .execute(&mut *tx)
         .await?;
-    models::remove_files(src, &m.repo, &names)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    anyhow::ensure!(result.rows_affected() == 1, "modèle modifié pendant la copie");
+    models::retire(state, m, tx).await?;
     Ok(())
 }
 
@@ -239,8 +243,25 @@ fn copy_all(
             done.fetch_add(n as u64, Ordering::Relaxed);
         }
         w.sync_all()?;
+        let hash = h.finalize();
+        for path in [Some(part_of(dest)), dest.try_exists()?.then(|| dest.clone())]
+            .into_iter()
+            .flatten()
+        {
+            let mut verify = Sha256::new();
+            let mut input = std::fs::File::open(&path)?;
+            loop {
+                anyhow::ensure!(!token.is_cancelled(), "annulé");
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                verify.update(&buf[..n]);
+            }
+            anyhow::ensure!(verify.finalize() == hash, "contenu différent pour {}", path.display());
+        }
         if let Some(want) = want {
-            let got: String = h.finalize().iter().map(|x| format!("{x:02x}")).collect();
+            let got: String = hash.iter().map(|x| format!("{x:02x}")).collect();
             if !got.eq_ignore_ascii_case(want) {
                 anyhow::bail!("sha256 différent pour {} (fichier source abîmé ?)", from.display());
             }

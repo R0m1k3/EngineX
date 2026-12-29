@@ -149,6 +149,7 @@ pub async fn serve_hf() -> String {
          "lfs": {"oid": sha_hex(&gguf), "size": gguf.len()}},
     ]);
     let vision_tree = json!([
+        {"type":"file","path":"vision-Q4_0.gguf","size":gguf.len(),"lfs":{"oid":sha_hex(&gguf),"size":gguf.len()}},
         {"type": "file", "path": "vision-Q8_0.gguf", "size": gguf.len(),
          "lfs": {"oid": sha_hex(&gguf), "size": gguf.len()}},
         {"type": "file", "path": "mmproj-test.gguf", "size": gguf.len(),

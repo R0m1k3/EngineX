@@ -353,10 +353,10 @@ pub(crate) async fn start(
     let dir = session_dir(state, session_id);
     // `/workspace` = dossier de la session (dossier propre, copie séparée)
     // ou, pour les anciennes sessions et les topics git, celui du topic.
-    let work = match crate::sessions::row(state, session_id).await {
-        Ok(r) => crate::snapshots::folder(state, &r).await?.work,
-        Err(_) => topic.dir.clone(),
-    };
+    let row = crate::sessions::row(state, session_id).await?;
+    anyhow::ensure!(row.topic_id == topic.id, "dossier de session incohérent");
+    let work = crate::snapshots::folder(state, &row).await?.work;
+    let policy = crate::bench::policy(state, session_id).await?;
     let mounts = Mounts {
         work,
         codex_home: dir.join("codex"),
@@ -395,7 +395,7 @@ pub(crate) async fn start(
         }
     }
     let ctx = crate::engine_api::effective_ctx(state, active.id, active.settings.ctx);
-    let bench = crate::bench::is_bench_session(state, session_id).await;
+    let bench = policy.is_some();
     let mut toml = crate::codex_config::render(
         &active.name,
         ctx,
@@ -410,13 +410,10 @@ pub(crate) async fn start(
     }
     write_private(&mounts.codex_home.join("config.toml"), toml.as_bytes())?;
     //    Skills actives, copiées sans suivre de lien.
-    if let Err(e) = crate::skills::install_into(
-        state,
-        &mounts.codex_home,
-        crate::bench::skills_on(state, session_id).await,
-    )
-    .await
-    {
+    if let Err(e) = crate::skills::install_into(state, &mounts.codex_home, policy.unwrap_or(true)).await {
+        if bench {
+            anyhow::bail!("isolation des compétences impossible : {e}")
+        }
         tracing::warn!("session {session_id} : skills non installées : {e}");
     }
     // 5. environnement, puis conteneur.

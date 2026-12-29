@@ -735,6 +735,11 @@ impl Hub {
     /// Lance le tour ouvert par `begin` : connexion (sandbox démarrée si
     /// besoin), message stocké, `turn/start`.
     pub async fn run_turn(self: Arc<Self>, state: AppState, text: String, images: Vec<String>) {
+        let Ok(bench) = crate::bench::is_bench_session(&state, &self.id).await else {
+            self.fail_turn(&state, "Impossible de vérifier si cette session appartient au Tester.")
+                .await;
+            return;
+        };
         // File commune : le modèle de la session chargé, et notre tour.
         if let Err(e) = self.take_lease(&state).await {
             self.fail_turn(&state, &e).await;
@@ -784,7 +789,7 @@ impl Hub {
         let mut refresh = None;
         // Session Tester : jamais de mémoire, même quand elle change.
         if let Some(r) = &row
-            && !crate::bench::is_bench_session(&state, &self.id).await
+            && !bench
             && let Ok(t) = workspace::topic(&state, r.topic_id).await
         {
             let (bloc, sha) = crate::memory::session_block(&state, &t.project_slug, &t.slug).await;
@@ -1189,14 +1194,12 @@ impl Hub {
             return Err(fail(e.to_string()).await);
         }
         let policy = types::approval_policy(&session.approval);
-        let (instructions, memory_sha) = if crate::bench::is_bench_session(state, &self.id).await {
-            (
-                crate::memory::bench_instructions(state, crate::bench::skills_on(state, &self.id).await).await,
-                String::new(),
-            )
-        } else {
-            crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
-        };
+        let (instructions, memory_sha) =
+            if let Some(skills) = crate::bench::policy(state, &self.id).await.map_err(|e| e.to_string())? {
+                (crate::memory::bench_instructions(state, skills).await, String::new())
+            } else {
+                crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
+            };
         let mut lost_context = false;
         let thread_id = match &session.thread_id {
             Some(tid) => match client

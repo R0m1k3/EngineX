@@ -322,6 +322,17 @@ pub async fn create_session(
     approval: &str,
     copy: bool,
 ) -> Result<(String, Option<String>, Option<String>), ApiError> {
+    create_bound_session(state, topic, preset_id, approval, copy, None).await
+}
+
+pub(crate) async fn create_bound_session(
+    state: &AppState,
+    topic: &crate::workspace::TopicInfo,
+    preset_id: Option<i64>,
+    approval: &str,
+    copy: bool,
+    test: Option<(i64, i64)>,
+) -> Result<(String, Option<String>, Option<String>), ApiError> {
     if !valid_approval(approval) {
         return Err(ApiError::BadRequest);
     }
@@ -342,6 +353,7 @@ pub async fn create_session(
         None
     };
     let t = now();
+    let mut tx = state.db().begin().await?;
     sqlx::query(
         "INSERT INTO chat_sessions (id, topic_id, title, approval, created_at, updated_at, copy_branch, preset_id, work_dir) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -355,8 +367,16 @@ pub async fn create_session(
     .bind(&branch)
     .bind(preset_id)
     .bind(&work_dir)
-    .execute(state.db())
+    .execute(&mut *tx)
     .await?;
+    if let Some((run, case)) = test {
+        let n=sqlx::query("UPDATE bench_cases SET session_id=?,status='running',started_at=? WHERE id=? AND run_id=? AND status='pending' AND session_id IS NULL AND EXISTS (SELECT 1 FROM bench_runs WHERE id=? AND status='running')")
+            .bind(&id).bind(t).bind(case).bind(run).bind(run).execute(&mut *tx).await?.rows_affected();
+        if n != 1 || work_dir.is_none() {
+            return Err(ApiError::Invalid("Rattachement au test impossible.".into()));
+        }
+    }
+    tx.commit().await?;
     Ok((id, branch, work_dir))
 }
 

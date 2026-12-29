@@ -38,27 +38,14 @@ const MAX_TURN_S: u64 = 2400;
 static START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// La session appartient-elle à un test ? (sandbox sans secrets, sans mémoire)
-pub async fn is_bench_session(state: &AppState, session_id: &str) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM bench_cases WHERE session_id = ?)")
-        .bind(session_id)
-        .fetch_one(state.db())
-        .await
-        .unwrap_or(0)
-        != 0
+pub async fn is_bench_session(state: &AppState, session_id: &str) -> Result<bool, sqlx::Error> {
+    Ok(policy(state, session_id).await?.is_some())
 }
 
-/// Les compétences sont-elles données à cette session ? Toujours hors Tester ;
-/// dans le Tester, selon la case de la série.
-pub async fn skills_on(state: &AppState, session_id: &str) -> bool {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT r.skills FROM bench_runs r JOIN bench_cases c ON c.run_id = r.id WHERE c.session_id = ?",
-    )
-    .bind(session_id)
-    .fetch_optional(state.db())
-    .await
-    .ok()
-    .flatten()
-    .is_none_or(|v| v != 0)
+/// None = session ordinaire. Une erreur empêche la création de la sandbox.
+pub async fn policy(state: &AppState, sid: &str) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT r.skills FROM chat_sessions s LEFT JOIN bench_cases c ON c.session_id=s.id LEFT JOIN bench_runs r ON r.id=c.run_id WHERE s.id=?")
+        .bind(sid).fetch_one(state.db()).await
 }
 
 // ---- Routes ----
@@ -111,13 +98,14 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
             "navigateur de l'audit indisponible, rien n'est lancé : {e}"
         )));
     }
+    let mut tx = state.db().begin().await?;
     let run_id: i64 = sqlx::query_scalar(
         "INSERT INTO bench_runs (preset_id, status, started_at, skills) VALUES (?, 'running', ?, ?) RETURNING id",
     )
     .bind(preset)
     .bind(now())
     .bind(b.skills)
-    .fetch_one(state.db())
+    .fetch_one(&mut *tx)
     .await?;
     let mut ids = Vec::new();
     for c in &keys {
@@ -127,10 +115,11 @@ pub async fn start(State(state): State<AppState>, ApiJson(b): ApiJson<StartBody>
         .bind(run_id)
         .bind(c.key)
         .bind(c.points_max())
-        .fetch_one(state.db())
+        .fetch_one(&mut *tx)
         .await?;
         ids.push((id, *c));
     }
+    tx.commit().await?;
     let st = state.clone();
     tokio::spawn(async move { run_task(st, run_id, preset, ids).await });
     Ok(Json(json!({"id": run_id})))
@@ -525,7 +514,16 @@ async fn run_case(
     case: &'static Case,
     topic: &workspace::TopicInfo,
 ) {
-    let (sid, _, work_dir) = match sessions::create_session(state, topic, Some(preset), "auto", false).await {
+    let (sid, _, work_dir) = match sessions::create_bound_session(
+        state,
+        topic,
+        Some(preset),
+        "auto",
+        false,
+        Some((run_id, case_id)),
+    )
+    .await
+    {
         Ok(x) => x,
         Err(e) => {
             fail_case(state, case_id, &format!("session : {e}")).await;
@@ -548,14 +546,7 @@ async fn run_case(
         .bind(&sid)
         .execute(state.db())
         .await;
-    // La ligne du test est écrite avant toute sandbox : elle démarre sans secrets.
     let started = now();
-    let _ = sqlx::query("UPDATE bench_cases SET session_id = ?, status = 'running', started_at = ? WHERE id = ?")
-        .bind(&sid)
-        .bind(started)
-        .bind(case_id)
-        .execute(state.db())
-        .await;
     if run_status(state, run_id).await != "running" {
         fail_case(state, case_id, "arrêté").await;
         return;

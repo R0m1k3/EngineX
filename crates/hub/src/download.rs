@@ -85,6 +85,14 @@ async fn rehash(part: &Path, h: &mut Sha256) -> std::io::Result<u64> {
     }
 }
 
+pub async fn matches_file(path: &Path, spec: &FileSpec, token: &CancellationToken) -> Result<bool, DownloadError> {
+    let mut hash = Sha256::new();
+    tokio::select! {
+        _=token.cancelled()=>Err(DownloadError::Cancelled),
+        result=rehash(path,&mut hash)=>Ok(result?==spec.size && hex(&hash.finalize()).eq_ignore_ascii_case(&spec.sha256))
+    }
+}
+
 enum Attempt {
     Done,
     Retry(String),

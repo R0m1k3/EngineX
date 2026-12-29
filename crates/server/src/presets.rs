@@ -84,12 +84,15 @@ pub async fn load_for_queue(state: &AppState, id: i64) -> Result<(), String> {
         return Err("moteur arrêté : activer un preset dans Modèles".into());
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-    while engine_api::begin_job(state, "activate", &id.to_string()).is_err() {
+    let _reservation = loop {
+        if let Ok(g) = engine_api::begin_job(state, "activate", &id.to_string()) {
+            break g;
+        }
         if std::time::Instant::now() >= deadline {
             return Err("le moteur est occupé (téléchargement, mise à jour…)".into());
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
+    };
     tracing::info!("file : chargement du preset « {} »", p.name);
     let r = load(state, id, &p.name).await;
     engine_api::end_job(state, r.clone());
@@ -432,7 +435,7 @@ pub async fn delete(
         }
         return Ok(Json(json!({ "ok": true, "model_kept": model_kept })));
     }
-    engine_api::begin_job(&state, "delete", &id.to_string())?;
+    let reservation = engine_api::begin_job(&state, "delete", &id.to_string())?;
     let s = state.clone();
     tokio::spawn(async move {
         let _gate = engine_api::take_gate(&s).await;
@@ -456,6 +459,7 @@ pub async fn delete(
             }
         });
         engine_api::end_job(&s, r);
+        std::mem::drop(reservation);
     });
     Ok(Json(json!({ "started": true, "model_kept": model_kept })))
 }
@@ -480,7 +484,7 @@ pub async fn activate(
     if report.verdict == Verdict::NoFit && !b.confirm_nofit {
         return Err(ApiError::NofitConfirmRequired);
     }
-    engine_api::begin_job(&state, "activate", &id.to_string())?;
+    let reservation = engine_api::begin_job(&state, "activate", &id.to_string())?;
     // Choix de Michael : preset par défaut des sessions.
     if !b.temporary {
         set_setting(&state, "preset.default", Some(&id.to_string())).await?;
@@ -489,6 +493,7 @@ pub async fn activate(
     tokio::spawn(async move {
         let r = load(&s, id, &p.name).await;
         engine_api::end_job(&s, r);
+        std::mem::drop(reservation);
     });
     Ok(Json(json!({ "started": true, "fit": report })))
 }

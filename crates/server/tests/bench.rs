@@ -161,9 +161,9 @@ async fn a_test_runs_and_is_checked_with_points() {
     let s = e.get(&format!("/api/sessions/{sid}")).await.body;
     assert_eq!(s["turns"].as_array().unwrap().len(), 1, "{s}");
     assert_eq!(s["turns"][0]["origin"], "bench", "{s}");
-    assert!(enginex_server::bench::is_bench_session(&e.state, sid).await);
+    assert!(enginex_server::bench::is_bench_session(&e.state, sid).await.unwrap());
     let other = new_session(&e, "auto").await;
-    assert!(!enginex_server::bench::is_bench_session(&e.state, &other).await);
+    assert!(!enginex_server::bench::is_bench_session(&e.state, &other).await.unwrap());
     let text = fake.received("turn/start")[0]["params"]["input"][0]["text"]
         .as_str()
         .unwrap()
@@ -434,4 +434,27 @@ async fn real_chromium_audits_the_visual_references() {
         assert_eq!(c["audit"]["shots"], json!(["desktop", "phone"]), "{key} : {c}");
         eprintln!("{key} : {} / 20", c["points"]);
     }
+}
+
+#[tokio::test]
+async fn refused_binding_never_opens_a_sandbox() {
+    let (e, fake) = env_sessions(&[]).await;
+    make_active_preset(&e).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_binding BEFORE UPDATE OF session_id ON bench_cases BEGIN SELECT RAISE(IGNORE); END",
+    )
+    .execute(e.state.db())
+    .await
+    .unwrap();
+    let r = e.send("POST", "/api/bench/runs", json!({"cases":["bugfix"]})).await;
+    let run = run_done(&e, r.body["id"].as_i64().unwrap()).await;
+    assert_eq!(run["cases"][0]["status"], "failed");
+    assert!(fake.log().is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chat_sessions")
+            .fetch_one(e.state.db())
+            .await
+            .unwrap(),
+        0
+    );
 }

@@ -228,6 +228,8 @@ pub async fn fit_route(State(state): State<AppState>, Query(q): Query<FitQuery>)
 #[derive(Default)]
 pub struct DownloadQueue {
     notify: Notify,
+    // Une réservation couvre toutes les quantifications et tous les supports du dépôt.
+    repos: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Téléchargement en cours : id, jeton d'annulation, octets reçus.
     current: Mutex<Option<(i64, CancellationToken, u64)>>,
     /// Octets reçus des dernières secondes (vitesse).
@@ -235,6 +237,20 @@ pub struct DownloadQueue {
 }
 
 impl DownloadQueue {
+    pub(crate) async fn reserve(&self, repo: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut repos = self.repos.lock().expect("dépôts");
+            repos.retain(|_, w| w.strong_count() > 0);
+            let slot = repos.entry(repo.to_owned()).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                *slot = std::sync::Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
     /// Un téléchargement de modèle est en cours.
     pub fn busy(&self) -> bool {
         self.current.lock().expect("file").is_some()
@@ -331,6 +347,7 @@ pub async fn create_download(
     if files.is_empty() || files.iter().any(|f| !valid_file(&f.name)) {
         return Err(ApiError::BadRequest);
     }
+    let _repo = state.0.downloads.reserve(&b.repo).await;
     let main = files[0].name.clone();
     let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM models WHERE repo = ? AND file = ?")
         .bind(&b.repo)
@@ -528,6 +545,12 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
         }
     })
     .await?;
+    for repo in sqlx::query_scalar::<_, String>("SELECT DISTINCT repo FROM model_cleanup")
+        .fetch_all(state.db())
+        .await?
+    {
+        cleanup(state, &repo).await?;
+    }
     let r = state.clone();
     tokio::spawn(async move { refresh_meta(&r).await });
     let s = state.clone();
@@ -624,6 +647,7 @@ async fn run_download(state: &AppState, row: DownloadRow) {
     *state.0.downloads.current.lock().expect("file") = Some((id, token.clone(), 0));
     state.0.downloads.samples.lock().expect("file").clear();
     let _ = set_download_state(state, id, "running", None).await;
+    let _repo = state.0.downloads.reserve(&row.repo).await;
     let res = download_files(state, &row, &token).await;
     let got = state
         .0
@@ -686,7 +710,10 @@ async fn download_files(state: &AppState, row: &DownloadRow, token: &Cancellatio
     for f in &files {
         let dest =
             model_path(dir, &row.repo, &f.name).map_err(|_| DownloadError::Io("nom de fichier refusé".into()))?;
-        if tokio::fs::metadata(&dest).await.is_ok_and(|m| m.len() == f.size) {
+        if tokio::fs::try_exists(&dest).await? {
+            if !download::matches_file(&dest, f, token).await? {
+                return Err(DownloadError::Sha256Mismatch);
+            }
             done += f.size;
             continue;
         }
@@ -854,12 +881,70 @@ pub async fn remove_model(state: &AppState, m: &ModelRow) -> Result<(), ApiError
     if state.0.stores.moving(m.id) {
         return Err(ApiError::ModelInUse);
     }
-    let dir = m.root(state)?;
-    remove_files(&dir, &m.repo, &m.files()?).await?;
-    sqlx::query("DELETE FROM models WHERE id = ?")
+    let _repo = state.0.downloads.reserve(&m.repo).await;
+    let current = model(state, m.id).await?;
+    if current.repo != m.repo || current.file != m.file || crate::model_move::in_use(state, m.id).await? {
+        return Err(ApiError::ModelInUse);
+    }
+    current.root(state)?;
+    let mut tx = state.db().begin().await?;
+    sqlx::query("DELETE FROM settings WHERE key='preset.default' AND value IN (SELECT CAST(id AS TEXT) FROM presets WHERE model_id=?)").bind(m.id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM models WHERE id=?")
         .bind(m.id)
-        .execute(&state.0.db)
+        .execute(&mut *tx)
         .await?;
+    retire(state, &current, tx).await
+}
+
+pub(crate) async fn retire(
+    state: &AppState,
+    m: &ModelRow,
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<(), ApiError> {
+    for file in m.files()? {
+        sqlx::query("INSERT INTO model_cleanup(repo,store,file) VALUES(?,?,?)")
+            .bind(&m.repo)
+            .bind(&m.store)
+            .bind(file)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    cleanup(state, &m.repo).await
+}
+
+// Sous réservation du dépôt, ou au démarrage avant les téléchargements.
+async fn cleanup(state: &AppState, repo: &str) -> Result<(), ApiError> {
+    let rows: Vec<(i64, Option<String>, String)> =
+        sqlx::query_as("SELECT id,store,file FROM model_cleanup WHERE repo=?")
+            .bind(repo)
+            .fetch_all(state.db())
+            .await?;
+    for (id, store, file) in rows {
+        let Ok(dir) = stores::root(state.config(), store.as_deref()) else {
+            continue;
+        };
+        let owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM models WHERE repo=?1 AND store IS ?2 AND (file=?3 OR mmproj=?3 OR EXISTS(SELECT 1 FROM json_each(shards) WHERE value=?3)))").bind(repo).bind(&store).bind(&file).fetch_one(state.db()).await?;
+        if !owned {
+            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM downloads WHERE repo=? AND store IS ? AND state IN ('queued','paused','running') AND EXISTS(SELECT 1 FROM json_each(files) WHERE json_extract(value,'$.name')=?))").bind(repo).bind(&store).bind(&file).fetch_one(state.db()).await?;
+            if pending {
+                continue;
+            }
+            if let Err(e) = remove_files(&dir, repo, &[file]).await {
+                tracing::warn!("nettoyage différé {id} : {e}");
+                sqlx::query("UPDATE model_cleanup SET last_error=? WHERE id=?")
+                    .bind(e.to_string())
+                    .bind(id)
+                    .execute(state.db())
+                    .await?;
+                continue;
+            }
+        }
+        sqlx::query("DELETE FROM model_cleanup WHERE id=?")
+            .bind(id)
+            .execute(state.db())
+            .await?;
+    }
     Ok(())
 }
 
@@ -867,7 +952,11 @@ pub async fn remove_model(state: &AppState, m: &ModelRow) -> Result<(), ApiError
 pub(crate) async fn remove_files(dir: &Path, repo: &str, names: &[String]) -> Result<(), ApiError> {
     for n in names {
         let p = model_path(dir, repo, n)?;
-        let _ = tokio::fs::remove_file(&p).await;
+        if let Err(e) = tokio::fs::remove_file(&p).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(ApiError::Internal(e.into()));
+        }
         let mut d = p.parent().map(Path::to_path_buf);
         while let Some(x) = d {
             if x == *dir || tokio::fs::remove_dir(&x).await.is_err() {

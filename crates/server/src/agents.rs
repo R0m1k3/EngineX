@@ -106,10 +106,10 @@ async fn by_name(state: &AppState, name: &str) -> Result<Option<AgentRow>, sqlx:
 }
 
 /// `(id, nom, projet)` de l'agent `name` (son topic donne le projet).
-pub async fn project_of(state: &AppState, name: &str) -> Option<(i64, String, i64)> {
+pub async fn project_of(state: &AppState, name: &str) -> Option<(i64, String, i64, i64)> {
     let a = by_name(state, name).await.ok()??;
     let t = workspace::topic(state, a.topic_id).await.ok()?;
-    Some((a.id, a.name, t.project_id))
+    Some((a.id, a.name, t.project_id, a.topic_id))
 }
 
 /// Notifications du fil qui lancent l'agent.
@@ -607,11 +607,21 @@ pub async fn on_webhook(state: &AppState, id: i64, hook: &str, title: &str, body
 
 /// Départ demandé par une session (outil MCP `agent_send`). La profondeur
 /// suit la chaîne si la session appelante est elle-même un départ d'agent.
-pub async fn send_from_session(state: &AppState, sid: &str, name: &str, message: &str) -> Result<String, String> {
+pub async fn send_from_session(
+    state: &AppState,
+    sid: &str,
+    name: &str,
+    message: &str,
+    expected: (i64, i64, i64),
+) -> Result<String, String> {
     let a = by_name(state, name)
         .await
         .map_err(|e| format!("base : {e}"))?
         .ok_or_else(|| format!("agent inconnu : {name} (voir agent_list)"))?;
+    let dest = workspace::topic(state, a.topic_id).await.map_err(|e| e.to_string())?;
+    if (a.id, dest.project_id, a.topic_id) != expected {
+        return Err("La destination a changé. Redemandez l’accord.".into());
+    }
     let me: Option<(i64, i64)> =
         sqlx::query_as("SELECT agent_id, depth FROM agent_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1")
             .bind(sid)

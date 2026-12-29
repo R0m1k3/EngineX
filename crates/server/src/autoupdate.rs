@@ -171,11 +171,11 @@ async fn check(state: &AppState) {
     {
         return;
     }
-    if engine_api::begin_job(state, "auto_update", &rel.tag).is_err() {
+    let Ok(_reservation) = engine_api::begin_job(state, "auto_update", &rel.tag) else {
         // Une autre tâche tourne : nouvel essai au prochain tick.
         *state.0.auto.next_check.lock().expect("auto") = None;
         return;
-    }
+    };
     tracing::info!("mise à jour automatique : {} trouvée, téléchargement", rel.tag);
     match engine_api::download_version(state, &rel).await {
         Ok(()) => {
@@ -225,9 +225,9 @@ async fn activate_pending(state: &AppState) {
         }
     }
     let previous_job = state.0.engine_job.lock().expect("job").clone();
-    if engine_api::begin_job(state, "auto_update", &p.tag).is_err() {
+    let Ok(_reservation) = engine_api::begin_job(state, "auto_update", &p.tag) else {
         return;
-    }
+    };
     let Ok(gate) = state.serve_gate().clone().try_write_owned() else {
         // Une requête est en cours : la tâche se referme sans résultat.
         *state.0.engine_job.lock().expect("job") = previous_job;

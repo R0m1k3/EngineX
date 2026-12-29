@@ -72,7 +72,9 @@ async fn caller(state: &AppState, peer: std::net::SocketAddr, headers: &HeaderMa
         topic: t.slug,
         project_id: t.project_id,
         topic_id: t.id,
-        bench: crate::bench::is_bench_session(state, sid).await,
+        bench: crate::bench::is_bench_session(state, sid)
+            .await
+            .map_err(|_| forbidden("contexte de session indisponible"))?,
     })
 }
 
@@ -768,13 +770,14 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
             }
             let name = args["name"].as_str().unwrap_or("");
             // Un agent d'un autre projet tourne avec les secrets de ce projet.
-            if let Some((aid, aname, pid)) = crate::agents::project_of(state, name).await
-                && pid != who.project_id
-            {
+            let (aid, aname, pid, topic) = crate::agents::project_of(state, name)
+                .await
+                .ok_or_else(|| format!("agent inconnu ou indisponible : {name}"))?;
+            if pid != who.project_id {
                 consent(
                     state,
                     &hub,
-                    &format!("agent:{aid}"),
+                    &format!("agent:{aid}:{pid}:{topic}"),
                     json!({
                         "reason": format!("EX veut confier un travail à l'agent « {aname} », qui appartient à un autre projet"),
                         "command": truncate(&state.masker().mask(message), 600),
@@ -783,7 +786,7 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
                 )
                 .await?;
             }
-            crate::agents::send_from_session(state, &who.session_id, name, message).await
+            crate::agents::send_from_session(state, &who.session_id, name, message, (aid, pid, topic)).await
         }
         "skill_save" => skill_save(state, who, &hub, args).await,
         _ => Err(format!("outil inconnu : {name}")),

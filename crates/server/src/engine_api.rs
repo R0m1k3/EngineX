@@ -40,6 +40,8 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(image|server-cuda-
 /// Installation ou bascule de moteur (la dernière reste visible une fois finie).
 #[derive(Clone, Debug, Serialize)]
 pub struct JobState {
+    #[serde(skip)]
+    owner: std::sync::Arc<()>,
     pub kind: &'static str,
     pub tag: String,
     /// `kind` : `install`, `use`, `rollback`, `auto_update`, `activate`,
@@ -59,14 +61,30 @@ pub(crate) fn set_job(state: &AppState, f: impl FnOnce(&mut JobState)) {
     }
 }
 
+pub(crate) struct Reservation(AppState, std::sync::Arc<()>);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(j) = self.0.0.engine_job.lock().expect("job").as_mut()
+            && !j.finished
+            && std::sync::Arc::ptr_eq(&j.owner, &self.1)
+        {
+            j.finished = true;
+            j.step = "failed";
+            j.error = Some("Opération interrompue.".into());
+        }
+    }
+}
+
 /// Réserve le créneau de tâche (409 si une tâche tourne déjà). Toujours
 /// avant la porte de service, jamais l'inverse.
-pub(crate) fn begin_job(state: &AppState, kind: &'static str, tag: &str) -> Result<(), ApiError> {
+pub(crate) fn begin_job(state: &AppState, kind: &'static str, tag: &str) -> Result<Reservation, ApiError> {
     let mut g = state.0.engine_job.lock().expect("job");
     if g.as_ref().is_some_and(|j| !j.finished) {
         return Err(ApiError::JobRunning);
     }
+    let owner = std::sync::Arc::new(());
     *g = Some(JobState {
+        owner: owner.clone(),
         kind,
         tag: tag.to_string(),
         step: "test",
@@ -76,7 +94,7 @@ pub(crate) fn begin_job(state: &AppState, kind: &'static str, tag: &str) -> Resu
         error: None,
         message: None,
     });
-    Ok(())
+    Ok(Reservation(state.clone(), owner))
 }
 
 pub(crate) fn end_job(state: &AppState, res: Result<String, String>) {
@@ -496,7 +514,7 @@ pub async fn force(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
 
 /// Arrêt du moteur : tâche en fond qui attend la fin des requêtes en cours.
 pub async fn stop(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    begin_job(&state, "stop", "")?;
+    let reservation = begin_job(&state, "stop", "")?;
     let s = state.clone();
     tokio::spawn(async move {
         let _gate = take_gate(&s).await;
@@ -506,6 +524,7 @@ pub async fn stop(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             .map(|_| "moteur arrêté".to_string())
             .map_err(|e| e.to_string());
         end_job(&s, r);
+        drop(reservation);
     });
     Ok(Json(json!({ "started": true })))
 }
@@ -596,7 +615,7 @@ pub async fn install(State(state): State<AppState>, ApiJson(b): ApiJson<InstallB
         // Seule la dernière version publiée s'installe.
         return Err(ApiError::BadRequest);
     }
-    begin_job(&state, "install", &rel.tag)?;
+    let reservation = begin_job(&state, "install", &rel.tag)?;
     let s = state.clone();
     tokio::spawn(async move {
         // Installer à la main une version écartée la remet en jeu.
@@ -611,6 +630,7 @@ pub async fn install(State(state): State<AppState>, ApiJson(b): ApiJson<InstallB
             Err(e) => Err(e),
         };
         end_job(&s, r);
+        drop(reservation);
     });
     Ok(Json(json!({ "started": true })))
 }
@@ -665,18 +685,19 @@ pub async fn use_version(
     if !bin_of(&state, &tag).is_file() {
         return Err(ApiError::NotFound);
     }
-    begin_job(&state, "use", &tag)?;
-    spawn_switch(state, tag);
+    let reservation = begin_job(&state, "use", &tag)?;
+    spawn_switch(state, tag, reservation);
     Ok(Json(json!({ "started": true })))
 }
 
-fn spawn_switch(state: AppState, tag: String) {
+fn spawn_switch(state: AppState, tag: String, reservation: Reservation) {
     tokio::spawn(async move {
         let gate = take_gate(&state).await;
         let r = switch_to(&state, &tag, SwitchOrigin::Manual, gate)
             .await
             .map_err(|e| e.message);
         end_job(&state, r);
+        drop(reservation);
     });
 }
 
@@ -688,8 +709,8 @@ pub async fn rollback(State(state): State<AppState>) -> Result<Json<Value>, ApiE
     if !bin_of(&state, &prev).is_file() {
         return Err(ApiError::NotFound);
     }
-    begin_job(&state, "rollback", &prev)?;
-    spawn_switch(state, prev);
+    let reservation = begin_job(&state, "rollback", &prev)?;
+    spawn_switch(state, prev, reservation);
     Ok(Json(json!({ "started": true })))
 }
 
