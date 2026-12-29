@@ -278,10 +278,11 @@ export interface Sources {
   error: string | null;
 }
 
-export type Driver = 'llama.cpp' | 'maxwell' | 'strata' | 'ik_llama.cpp';
-export const driverName = (id: Driver) => id === 'strata' ? 'Strata' : id === 'maxwell' ? 'Maxwell' : id;
+export type Driver = 'llama.cpp' | 'maxwell' | 'strata' | 'ik_llama.cpp' | 'qengine';
+export const driverName = (id: Driver) => id === 'qengine' ? 'QEngine' : id === 'strata' ? 'Strata' : id === 'maxwell' ? 'Maxwell' : id;
 type Cache = 'auto' | 'f16' | 'q8_0' | 'q4_0';
 export interface DriverOptions {
+  qengine: { primary: number; secondary: number | null; ctx: number; original: boolean; kv4: boolean };
   strata: { primary: number; peer: number | null; peer_pool: boolean; primary_mib: number | null; peer_mib: number | null;
     ram_mib: number | null; cache: Cache; auto_fit: boolean };
   'ik_llama.cpp': { primary: number; secondary: number | null; split_percent: number | null; margin_mib: number | null;
@@ -295,6 +296,7 @@ export interface Preset {
   revision: number;
   drivers: {name: Driver; reason: string | null}[];
   unavailable: string | null;
+  qengine_supported: boolean;
   driver_options: DriverOptions;
   loaded_engine?: Driver;
   loaded_revision?: number;

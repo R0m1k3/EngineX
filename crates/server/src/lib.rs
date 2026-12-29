@@ -36,6 +36,7 @@ pub mod model_move;
 pub mod models;
 pub mod presets;
 pub mod preview;
+mod qengine;
 pub mod queue;
 pub mod recall;
 pub mod sandboxes;
@@ -123,6 +124,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/stores/move/cancel", post(model_move::cancel))
         .route("/api/presets", get(presets::list).post(presets::copy))
         .route("/api/presets/{id}", put(presets::update).delete(presets::delete))
+        .route("/api/presets/{id}/qengine/{revision}", get(qengine::download))
         .route("/api/presets/{id}/load", post(presets::load_saved))
         .route("/api/presets/{id}/default", post(presets::set_default))
         .route("/api/presets/{id}/activate", post(presets::activate))

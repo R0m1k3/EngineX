@@ -187,7 +187,7 @@
           {#each filtered as t (t.id)}
             <button type="button" class:sel={p.id === t.id} aria-current={p.id === t.id ? 'true' : undefined} onclick={() => pick(t.id)}>
               <strong>{t.name}{#if drafts[t.id]} · modifié{/if}</strong>
-              <span>{driverName(t.engine)} · {t.settings.ctx.toLocaleString('fr-FR')}</span>
+              <span>{driverName(t.engine)} · {(t.engine === 'qengine' ? t.driver_options.qengine.ctx : t.settings.ctx).toLocaleString('fr-FR')}</span>
               {#if t.loaded_engine || t.default || t.sources.error}
                 <span class="tags">
                   {#if t.loaded_engine}<StatusDot kind="ok" />{t.reload_needed ? 'À recharger' : 'En service'}{/if}

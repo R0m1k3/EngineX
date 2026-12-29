@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CircuitBoard from '@lucide/svelte/icons/circuit-board';
   import Cpu from '@lucide/svelte/icons/cpu';
   import Layers from '@lucide/svelte/icons/layers';
   import Boxes from '@lucide/svelte/icons/boxes';
@@ -7,9 +8,16 @@
   import { Icon, Input, Select, Switch } from '../../lib/ui';
   import Note from '../settings/Note.svelte';
 
-  let { preset, driver = $bindable(), options = $bindable() }: {
-    preset: Preset; driver: Driver; options: DriverOptions;
+  let { preset, arch, dirty, driver = $bindable(), options = $bindable() }: {
+    preset: Preset; arch?: string; dirty: boolean; driver: Driver; options: DriverOptions;
   } = $props();
+  const qe = $derived(options.qengine);
+  let explain = $state(false);
+  const protectedPreset = $derived(preset.active || preset.default || !!preset.loaded_engine);
+  function choose(name: Driver) {
+    explain = name === 'qengine' && (!preset.qengine_supported || !!protectedPreset);
+    if (!explain) driver = name;
+  }
   const reason = $derived(preset.drivers.find(d => d.name === driver)?.reason);
   const strata = $derived(options.strata);
   const ik = $derived(options['ik_llama.cpp']);
@@ -20,19 +28,39 @@
 <h3>Moteur de ce preset</h3>
 <div class="drivers">
   {#each preset.drivers.filter(d => d.name !== 'maxwell' || !d.reason || driver === 'maxwell') as d (d.name)}
-    <button type="button" aria-pressed={driver === d.name} onclick={() => driver = d.name}>
-      <Icon icon={d.name === 'strata' ? Layers : d.name === 'ik_llama.cpp' ? Boxes : Cpu} size={20} />
-      <span>{driverName(d.name)}<small>{d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
+    <button type="button" aria-pressed={driver === d.name} onclick={() => choose(d.name)}>
+      <Icon icon={d.name === 'qengine' ? CircuitBoard : d.name === 'strata' ? Layers : d.name === 'ik_llama.cpp' ? Boxes : Cpu} size={20} />
+      <span>{driverName(d.name)}<small>{d.name === 'qengine' ? (preset.qengine_supported ? 'Banc GPU' : 'Incompatible') : d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
       {#if driver === d.name}<CircleCheck size={16} />{/if}
     </button>
   {/each}
 </div>
-{#if reason}
-  <Note tone="warn">{reason} Vous pouvez enregistrer ses réglages.</Note>
+{#if explain}
+  <Note tone="warn">{preset.qengine_supported ? 'Dupliquez ce preset pour tester QEngine sans modifier le moteur en service ou le preset par défaut.' : preset.drivers.find(d => d.name === 'qengine')?.reason}</Note>
+{:else if reason}
+  <Note tone="warn">{reason}{driver === 'qengine' ? '' : ' Vous pouvez enregistrer ses réglages.'}</Note>
 {:else}
   <p>Chaque moteur conserve ses réglages. Le modèle reste sur le même disque.</p>
 {/if}
-{#if driver === 'strata'}
+{#if driver === 'qengine'}
+  <div class="fields">
+    <Input label="Carte principale" type="number" min="0" max="255" bind:value={qe.primary} />
+    <Input label="Seconde carte" type="number" min="0" max="255" placeholder="Aucune" value={qe.secondary ?? ''}
+      oninput={e => qe.secondary = num(e.currentTarget.value)} />
+    <Select label="Contexte du banc" bind:value={qe.ctx} options={[32768, 65536, 131072].map(value => ({value, label: value.toLocaleString('fr-FR') + ' jetons'}))} />
+    {#if arch === 'nemochonk'}
+      <Switch bind:checked={qe.original}>Projections en BF16</Switch>
+    {:else}
+      <Switch bind:checked={qe.kv4}>Cache KV sur 4 bits</Switch>
+    {/if}
+  </div>
+  <p>Le test s’exécute hors d’EngineX avec Docker et un pilote compatible CUDA 13.1. Il vérifie le texte et les appels d’outils sur une instance isolée.</p>
+  {#if dirty}
+    <p>Enregistrez le preset pour télécharger le script du banc.</p>
+  {:else}
+    <p><a href={`/api/presets/${preset.id}/qengine/${preset.revision}`} download>Télécharger le script du banc QEngine</a></p>
+  {/if}
+{:else if driver === 'strata'}
   <div class="fields">
     <Input label="Carte principale" type="number" min="0" max="255" bind:value={strata.primary} />
     <Input label="Seconde carte" type="number" min="0" max="255" placeholder="Aucune" value={strata.peer ?? ''}
@@ -69,7 +97,7 @@
   .drivers, .fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); gap: 10px; margin-bottom: 10px; }
   .fields { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; margin-top: 16px; }
   button { display: flex; justify-content: flex-start; align-items: center; gap: 8px; padding: 10px; text-align: left; background: transparent; color: var(--text); border: 1px solid var(--line-strong); border-radius: 7px; min-height: 64px; }
-  span { flex: 1; font-weight: 600; }
+  span { overflow-wrap: anywhere; min-width: 0; flex: 1; font-weight: 600; }
   button:hover, button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb,var(--accent) 10%, transparent); }
   @media(max-width: 767px) {
     .drivers, .fields { grid-template-columns: 1fr; }

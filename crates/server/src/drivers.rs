@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
+    pub qengine: crate::qengine::Options,
     pub strata: Strata,
     #[serde(rename = "ik_llama.cpp")]
     pub ik: Ik,
@@ -47,6 +48,7 @@ enum Cache {
 
 impl Options {
     pub fn validate(&self) -> Result<(), ApiError> {
+        self.qengine.validate()?;
         let s = &self.strata;
         let i = &self.ik;
         if s.peer == Some(s.primary)
@@ -68,13 +70,14 @@ impl Options {
     }
 }
 
-pub const ENGINES: [&str; 4] = ["llama.cpp", "maxwell", "strata", "ik_llama.cpp"];
+pub const ENGINES: [&str; 5] = ["llama.cpp", "maxwell", "strata", "ik_llama.cpp", "qengine"];
 
 pub fn reason(engine: &str, arch: &str) -> Option<&'static str> {
     match engine {
         "maxwell" if arch != MAXWELL_ARCH => Some("Maxwell exige un modèle maxwell-moe."),
         "llama.cpp" if arch == MAXWELL_ARCH => Some("Ce modèle exige la variante Maxwell."),
         "maxwell" | "llama.cpp" => None,
+        "qengine" => Some(crate::qengine::reason(arch)),
         "strata" => Some("Strata reste à valider sur le banc isolé avant son utilisation en session."),
         "ik_llama.cpp" => Some("ik_llama.cpp reste à valider sur le banc isolé avant son utilisation en session."),
         _ => Some("Moteur inconnu."),

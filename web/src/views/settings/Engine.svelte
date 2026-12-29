@@ -79,7 +79,7 @@
   <AppUpdate />
   <Section title="Moteurs disponibles" text="Vous choisissez le moteur et ses réglages dans chaque preset.">
     <p class="line">llama.cpp · {info.build ?? 'Version inconnue'}. Maxwell est réservé aux modèles maxwell-moe.</p>
-    <p class="hint">Strata et ik_llama.cpp sont à valider sur le banc GPU. Vous pouvez préparer leurs réglages dans <a href="#presets">Presets</a>.</p>
+    <p class="hint">QEngine, Strata et ik_llama.cpp sont en attente de validation GPU. Vous pouvez préparer leurs réglages dans <a href="#presets">Presets</a>.</p>
   </Section>
 
   <Section title="Mise à jour automatique" text="Une nouvelle version n’est installée qu’au repos : 10 min sans requête.">

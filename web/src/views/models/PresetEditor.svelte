@@ -203,10 +203,11 @@
   {#if preset.revision !== base.revision}
     <Note tone="warn">Le preset a changé dans une autre fenêtre. Vos modifications restent ici. Annulez-les pour relire la version enregistrée.</Note>
   {/if}
-  <Tabs label="Réglages du preset" bind:active={tab} items={[{id:'motor',label:'Moteur'},{id:'responses',label:'Réponses'}, {id:'advanced',label:'Avancé'}]}/>
+  <Tabs label="Réglages du preset" bind:active={tab} items={driver === 'qengine' ? [{id:'motor',label:'Moteur'}] : [{id:'motor',label:'Moteur'},{id:'responses',label:'Réponses'}, {id:'advanced',label:'Avancé'}]}/>
   {#if tab === 'motor'}
-    <DriverOptions {preset} bind:driver bind:options />
-  <Section title="Contexte" text="Le contexte s’applique à tous les moteurs de ce preset.">
+    <DriverOptions {preset} arch={model?.meta.arch} {dirty} bind:driver bind:options />
+    {#if driver !== 'qengine'}
+  <Section title="Contexte" text="QEngine utilise son propre contexte de test.">
     <div class="g4">
       <Input label="Contexte" unit="jetons" type="number" min="512" max={model?.meta.context_length ?? 1048576} step="1024"
         bind:value={s.ctx} hint={model?.meta.context_length ? `${int(model.meta.context_length)} au maximum` : undefined} />
@@ -220,6 +221,7 @@
       {#if model?.mmproj}<Switch bind:checked={s.mmproj}>Vision (mmproj chargé)</Switch>{/if}
     </div>{/if}
   </Section>
+    {/if}
 
     {#if native}
   <Section title="Place en mémoire" text="Estimation pour les réglages en cours. --fit répartit les couches sur les cartes.">

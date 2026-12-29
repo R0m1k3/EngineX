@@ -26,8 +26,9 @@ use crate::{
 const BASE_DEPTH: usize = 2;
 const NAME_MAX: usize = 120;
 
-const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,p.driver_options,
-    coalesce(json_extract(m.meta,'$.arch'),'') arch,coalesce(p.engine,case json_extract(m.meta,'$.arch') when 'maxwell-moe' then 'maxwell' else 'llama.cpp' end) engine
+const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,
+    json_set(p.driver_options,'$.qengine',json(p.qengine_options)) driver_options,
+    coalesce(json_extract(m.meta,'$.arch'),'') arch,coalesce(p.external_engine,p.engine,case json_extract(m.meta,'$.arch') when 'maxwell-moe' then 'maxwell' else 'llama.cpp' end) engine
     FROM presets p JOIN models m ON m.id=p.model_id";
 
 #[derive(Clone, sqlx::FromRow)]
@@ -258,6 +259,7 @@ pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiEr
         "active": Some(p.id) == active,"engine":p.engine,"revision":p.revision,
         "driver_options":serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?,
         "unavailable":crate::drivers::reason(&p.engine,&p.arch),
+        "qengine_supported":crate::qengine::supported(&p.arch),
         "drivers":crate::drivers::ENGINES.map(|name|json!({"name":name,"reason":crate::drivers::reason(name,&p.arch)})),
     }))
 }
@@ -316,7 +318,7 @@ pub async fn copy(State(state): State<AppState>, ApiJson(b): ApiJson<CopyBody>) 
     if b.from.is_none() || b.model_id.is_some() {
         return Err(ApiError::BadRequest);
     }
-    let id:i64=sqlx::query_scalar("INSERT INTO presets(name,model_id,settings,sources,created_at,updated_at,engine,driver_options) SELECT ?,model_id,settings,sources,?,?,engine,driver_options FROM presets WHERE id=? RETURNING id")
+    let id:i64=sqlx::query_scalar("INSERT INTO presets(name,model_id,settings,sources,created_at,updated_at,engine,driver_options,external_engine,qengine_options) SELECT ?,model_id,settings,sources,?,?,engine,driver_options,external_engine,qengine_options FROM presets WHERE id=? RETURNING id")
         .bind(name).bind(now()).bind(now()).bind(b.from).fetch_optional(state.db()).await?.ok_or(ApiError::NotFound)?;
     Ok(Json(json!({ "id": id })))
 }
@@ -404,13 +406,36 @@ pub async fn update(
         opts.validate()?;
         next.driver_options = serde_json::to_string(&opts)?;
     }
+    let external = next.engine == "qengine";
+    if external {
+        if !crate::qengine::supported(&next.arch) {
+            return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
+        }
+        let loading = state
+            .0
+            .engine_job
+            .lock()
+            .expect("job")
+            .as_ref()
+            .is_some_and(|job| !job.finished && job.kind == "activate" && job.tag == id.to_string());
+        if loading
+            || active_id(&state).await? == Some(id)
+            || default_id(&state).await? == Some(id)
+            || running(&state).is_some_and(|p| p.id == id)
+        {
+            return Err(ApiError::Invalid(
+                "Dupliquez le preset en service ou par défaut pour préparer le banc QEngine.".into(),
+            ));
+        }
+    }
     next.name = name;
     next.settings = serde_json::to_string(&b.settings)?;
     next.revision += 1;
     let loaded = running(&state).filter(|p| p.id == id);
     let reload_needed = loaded.as_ref().map(|p| p.reload(&next)).transpose()?.unwrap_or(false);
-    let n=sqlx::query("UPDATE presets SET name=?,settings=?,engine=?,driver_options=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')")
-        .bind(&next.name).bind(&next.settings).bind(&next.engine).bind(&next.driver_options).bind(now()).bind(id).bind(old.revision)
+    let n=sqlx::query("UPDATE presets SET name=?,settings=?,engine=?,external_engine=?,driver_options=json_remove(?,'$.qengine'),qengine_options=json_extract(?,'$.qengine'),revision=revision+1,updated_at=? WHERE id=? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')")
+        .bind(&next.name).bind(&next.settings).bind((!external).then_some(&next.engine)).bind(external.then_some(&next.engine))
+        .bind(&next.driver_options).bind(&next.driver_options).bind(now()).bind(id).bind(old.revision)
         .execute(state.db()).await?.rows_affected();
     if n == 0 {
         return Err(if preset(&state, id).await?.revision == old.revision {
@@ -569,6 +594,7 @@ pub(crate) fn running(state: &AppState) -> Option<PresetRow> {
 }
 
 pub async fn set_default(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {
+    let _admit = state.0.admissions.lock().await;
     preset(&state, id).await?.usable()?;
     set_setting(&state, "preset.default", Some(&id.to_string())).await?;
     Ok(Json(json!({"default":id})))
@@ -596,6 +622,10 @@ pub async fn activate(
     let report = models::local_fit(&state, &m, &s).await?;
     if report.verdict == Verdict::NoFit && !b.confirm_nofit {
         return Err(ApiError::NofitConfirmRequired);
+    }
+    let _admit = state.0.admissions.lock().await;
+    if preset(&state, id).await?.revision != p.revision {
+        return Err(ApiError::ChangedSince);
     }
     let reservation = engine_api::begin_job(&state, "activate", &id.to_string())?;
     // Compatibilité de /activate. /load et /default sont indépendants.

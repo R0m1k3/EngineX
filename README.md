@@ -81,6 +81,25 @@ jusqu'au redémarrage. Avec deux GPU en découpe par couches, `CUDA_SCALE_LAUNCH
 le débit de la dernière réponse et la part du brouillon acceptée, et prévient quand `--fit` a réduit le contexte :
 Codex reçoit alors le contexte réellement chargé, pas celui du preset.
 
+### Banc QEngine
+
+Dans **Presets**, dupliquez un preset NemoChonk ou Qwen4-35B-A3B, choisissez **QEngine**, réglez les cartes et le contexte, puis enregistrez. Le lien du banc fournit un script Python autonome pour cette révision. Les sessions, le Tester et le chargement direct restent désactivés pour ce moteur tant que son fonctionnement sur GPU et avec Codex n’a pas été vérifié.
+
+Le GGUF existant reste sur son disque. Préparez séparément les poids natifs dans un répertoire dédié, sans liens symboliques. Suivez les instructions du projet pour [Mistral 5 Nano, alias NemoChonk](https://github.com/bpx03/QEngine/blob/main/docs/models/mistral-5-nano.md) ou [Qwen4, variante A-KF](https://github.com/bpx03/QEngine/blob/main/docs/models/qwen4-35b-a3b.md). Vérifiez les fichiers auprès du fournisseur. Le script contrôle leur présence, sans vérifier leur empreinte.
+
+Réservez une machine Linux équipée de Docker, du NVIDIA Container Toolkit, de Python 3 et d’un pilote compatible CUDA 13.1. Empêchez tout démarrage concurrent du moteur habituel. Le test partage la mémoire IPC de l’hôte et utilise de la RAM verrouillée, qui peut dépasser la limite mémoire Docker. La marge de RAM du script est une précaution. Les résultats publiés sur deux RTX 3090 ne prédisent pas ceux d’une paire 16 + 12 Go.
+
+```bash
+docker pull ghcr.io/bpx03/qengine:latest
+python3 enginex-qengine.py /chemin/vers/les-poids
+# Seulement sur la machine isolée et libre, après contrôle des ressources
+python3 enginex-qengine.py /chemin/vers/les-poids --essai-isole
+```
+
+Le premier appel Python vérifie les prérequis locaux. Le second lance un conteneur sans réseau, sans port publié et avec les poids en lecture seule. Il contrôle le modèle annoncé, le contexte, le texte en flux et un aller-retour d’outil simulé. Il vérifie ensuite l’arrêt et la libération de la VRAM. En cas d’interruption brutale, contrôlez le conteneur `enginex-banc-qengine` et les cartes avant de reprendre. Le serveur EngineX n’obtient aucun accès Docker supplémentaire.
+
+### Moteur des sessions
+
 **Activer** lance llama-server (un seul à la fois, sur `127.0.0.1:8081` dans le conteneur). Le bandeau du haut donne
 l'état, la progression du chargement, la VRAM par carte et les logs.
 
