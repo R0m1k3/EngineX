@@ -1,0 +1,128 @@
+{
+  "ik_llama.cpp": [
+    {
+      "repo": "ikawrakow/ik-llama-cpp",
+      "kind": "iklib",
+      "size": 874543683,
+      "sha": "04cf7a94fd58e7cfc509e411540a28844521f3dbd76c5ee6eda298ddc21f9467"
+    },
+    {
+      "repo": "ikawrakow/ik-llama-cpp",
+      "kind": "ikbin",
+      "size": 66782746,
+      "sha": "b6e8680de261b9d31a879159e252b0323cbc8b5cbbd07db640629a68ce653eea"
+    },
+    {
+      "repo": "ikawrakow/ik-llama-cpp",
+      "kind": "cuda",
+      "size": 148277847,
+      "sha": "2461f341662cdfe9c286bfdc0c697d1ef3e31b196ef3d95990494c27902e537a"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "blas",
+      "size": 401649712,
+      "sha": "2826ae5a2c45c88ab394b39fcf7b39a0c41c19113021272e74e578f452fed7cd"
+    }
+  ],
+  "strata": [
+    {
+      "repo": "niko1221/strata",
+      "kind": "terminal",
+      "size": 102543701,
+      "sha": "9e293f207761b5bb263c45538b3924295c71dbb3a70b0801dc75241e544dbbec"
+    },
+    {
+      "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.45/strata-nemochonk-0.1.97-linux-x86_64-cuda-cuda13.tar.gz",
+      "kind": "ncx",
+      "size": 597360629,
+      "sha": "94b15d05d6edc456c8066e2eaf91e941ebfd18efd579cfd07f9d268bbd9dc52c"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/tekken.json",
+      "kind": "tokenizer",
+      "size": 33528416,
+      "sha": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    }
+  ],
+  "qengine": [
+    {
+      "repo": "niko1221/strata",
+      "kind": "terminal",
+      "size": 102543701,
+      "sha": "9e293f207761b5bb263c45538b3924295c71dbb3a70b0801dc75241e544dbbec"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "packages",
+      "size": 102621768,
+      "sha": "0cd230a908d0db2f14b3044dbbf3dc3ec7ee3ced8ae564e22d1502722c78c512"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "server",
+      "size": 477566,
+      "sha": "83bbc474db7a71208e61ee0c80edb1d9ea036e49ed9ff963184eb2249a856c7e"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "mistral",
+      "size": 434805492,
+      "sha": "e9130e84e0533ef65d43dba9c08cac24651a7b196479124e7fca7f09e32b776d"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "blas",
+      "size": 401649712,
+      "sha": "2826ae5a2c45c88ab394b39fcf7b39a0c41c19113021272e74e578f452fed7cd"
+    },
+    {
+      "repo": "ikawrakow/ik-llama-cpp",
+      "kind": "cuda",
+      "size": 148277847,
+      "sha": "2461f341662cdfe9c286bfdc0c697d1ef3e31b196ef3d95990494c27902e537a"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/consolidated-00001-of-00004.safetensors",
+      "kind": "weights",
+      "size": 19998636842,
+      "sha": "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/consolidated-00002-of-00004.safetensors",
+      "kind": "weights",
+      "size": 19978548978,
+      "sha": "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/consolidated-00003-of-00004.safetensors",
+      "kind": "weights",
+      "size": 19998712196,
+      "sha": "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/consolidated-00004-of-00004.safetensors",
+      "kind": "weights",
+      "size": 3314684526,
+      "sha": "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/consolidated.safetensors.index.json",
+      "kind": "weights",
+      "size": 5169469,
+      "sha": "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/params.json",
+      "kind": "weights",
+      "size": 3908,
+      "sha": "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"
+    },
+    {
+      "url": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/001e8a39c5a0559a4da5683056bcc5547f0a2a18/tekken.json",
+      "kind": "weights",
+      "size": 33528416,
+      "sha": "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    }
+  ]
+}

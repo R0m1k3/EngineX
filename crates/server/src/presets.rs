@@ -26,7 +26,7 @@ use crate::{
 const BASE_DEPTH: usize = 2;
 const NAME_MAX: usize = 120;
 
-const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,p.bench_harness,
+pub(crate) const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,p.bench_harness,
     json_set(p.driver_options,'$.qengine',json(p.qengine_options)) driver_options,
     coalesce(json_extract(m.meta,'$.arch'),'') arch,coalesce(p.external_engine,p.engine,case json_extract(m.meta,'$.arch') when 'maxwell-moe' then 'maxwell' else 'llama.cpp' end) engine
     FROM presets p JOIN models m ON m.id=p.model_id";
@@ -274,6 +274,17 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let mut out = Vec::new();
     for p in &rows {
         let mut v = to_json(p, active)?;
+        if crate::native::trial_ready(&state, p) {
+            v["trial_ready"] = json!(true);
+            v["unavailable"] = if crate::native::qualified(&state, p).await? {
+                Value::Null
+            } else {
+                json!("Lancez un essai du preset pour vérifier le texte et les outils.")
+            };
+            if let Some(index) = crate::drivers::ENGINES.iter().position(|&n| n == p.engine) {
+                v["drivers"][index]["reason"] = v["unavailable"].clone();
+            }
+        }
         if let Some(l) = loaded.as_ref().filter(|l| l.id == p.id) {
             v["loaded_harness"] = json!(l.bench_harness);
             v["loaded_revision"] = json!(l.revision);
@@ -599,7 +610,7 @@ pub(crate) fn running(state: &AppState) -> Option<PresetRow> {
 
 pub async fn set_default(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) -> Result<Json<Value>, ApiError> {
     let _admit = state.0.admissions.lock().await;
-    preset(&state, id).await?.usable()?;
+    crate::native::allowed(&state, &preset(&state, id).await?).await?;
     set_setting(&state, "preset.default", Some(&id.to_string())).await?;
     Ok(Json(json!({"default":id})))
 }
@@ -620,11 +631,15 @@ pub async fn activate(
 ) -> Result<Json<Value>, ApiError> {
     let epoch = *state.0.stop_epoch.borrow();
     let p = preset(&state, id).await?;
-    p.usable()?;
+    crate::native::allowed(&state, &p).await?;
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     let m: ModelRow = models::model(&state, p.model_id).await?;
-    let report = models::local_fit(&state, &m, &s).await?;
-    if report.verdict == Verdict::NoFit && !b.confirm_nofit {
+    let report = if crate::native::trial_ready(&state, &p) {
+        None
+    } else {
+        Some(models::local_fit(&state, &m, &s).await?)
+    };
+    if !b.confirm_nofit && report.as_ref().is_some_and(|r| r.verdict == Verdict::NoFit) {
         return Err(ApiError::NofitConfirmRequired);
     }
     let _admit = state.0.admissions.lock().await;

@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
-    primary: u8,
-    secondary: Option<u8>,
-    ctx: u32,
-    original: bool,
-    kv4: bool,
+    pub(crate) primary: u8,
+    pub(crate) secondary: Option<u8>,
+    pub(crate) ctx: u32,
+    pub(crate) original: bool,
+    pub(crate) kv4: bool,
 }
 
 impl Default for Options {

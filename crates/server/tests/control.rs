@@ -171,3 +171,61 @@ async fn installing_without_activation_keeps_active_binary_and_default() {
     assert_eq!(r.body["ok"], true, "{}", r.text);
     assert_eq!(e.send("POST", url, json!({"activate":false})).await.status, 400);
 }
+
+#[tokio::test]
+async fn native_install_rejects_untrusted_inputs_and_unconfirmed_weights() {
+    let e = env().await;
+    for (name, body) in [
+        ("qengine", json!({})),
+        ("strata", json!({"weights":true})),
+        ("llama.cpp", json!({})),
+        ("ik_llama.cpp", json!({"path":"/tmp/test"})),
+        ("qengine", json!({"weights":true,"url":"https://example.test"})),
+    ] {
+        assert_eq!(
+            e.send("POST", &format!("/api/engines/{name}/install"), body)
+                .await
+                .status,
+            400
+        );
+    }
+    assert!(e.get("/api/engine/versions").await.body["job"].is_null());
+}
+
+#[tokio::test]
+async fn native_session_needs_both_checks_for_this_exact_revision() {
+    let e = env().await;
+    let id = candidate(&e).await;
+    sqlx::query("UPDATE models SET meta=json_set(meta,'$.arch','nemochonk')")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let dir = e.state.config().engines_dir().join("native/strata-0.2.46-ncx-0.1.97");
+    for file in ["complete", "terminal/python/bin/python3.12", "ncx/strata-nemochonk"] {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+    let path = format!("/api/presets/{id}/try");
+    assert_eq!(e.send("POST", &path, json!({})).await.status, 200);
+    e.until("/api/engine/trials", |v| v[0]["status"] == "failed").await;
+    let target = format!("/api/presets/{id}/default");
+    let check = || e.send("POST", &target, json!({}));
+    assert_eq!(check().await.status, 400);
+    sqlx::query("UPDATE engine_trials SET status='done',result=json_object('text_ok',1,'tools_ok',0)")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    assert_eq!(check().await.status, 400);
+    sqlx::query("UPDATE engine_trials SET result=json_set(result,'$.tools_ok',1)")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    assert_eq!(check().await.status, 200);
+    sqlx::query("UPDATE presets SET revision=revision+1 WHERE id=?")
+        .bind(id)
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    assert_eq!(check().await.status, 400);
+}

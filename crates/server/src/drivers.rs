@@ -14,31 +14,31 @@ pub struct Options {
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Strata {
-    primary: u8,
-    peer: Option<u8>,
-    peer_pool: bool,
-    primary_mib: Option<u32>,
-    peer_mib: Option<u32>,
-    ram_mib: Option<u32>,
-    cache: Cache,
-    auto_fit: bool,
+    pub(crate) primary: u8,
+    pub(crate) peer: Option<u8>,
+    pub(crate) peer_pool: bool,
+    pub(crate) primary_mib: Option<u32>,
+    pub(crate) peer_mib: Option<u32>,
+    pub(crate) ram_mib: Option<u32>,
+    pub(crate) cache: Cache,
+    pub(crate) auto_fit: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Ik {
-    primary: u8,
-    secondary: Option<u8>,
-    split_percent: Option<u8>,
-    margin_mib: Option<u32>,
-    batch: Option<u32>,
-    ubatch: Option<u32>,
-    cache: Cache,
+    pub(crate) primary: u8,
+    pub(crate) secondary: Option<u8>,
+    pub(crate) split_percent: Option<u8>,
+    pub(crate) margin_mib: Option<u32>,
+    pub(crate) batch: Option<u32>,
+    pub(crate) ubatch: Option<u32>,
+    pub(crate) cache: Cache,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
-enum Cache {
+pub(crate) enum Cache {
     #[default]
     Auto,
     F16,
@@ -77,6 +77,9 @@ pub fn reason(engine: &str, arch: &str) -> Option<&'static str> {
         "maxwell" if arch != MAXWELL_ARCH => Some("Maxwell exige un modèle maxwell-moe."),
         "llama.cpp" if arch == MAXWELL_ARCH => Some("Ce modèle exige la variante Maxwell."),
         "maxwell" | "llama.cpp" => None,
+        name if crate::native::compatible(name, arch) => {
+            Some("Installez le moteur dans Paramètres puis lancez un essai de ce preset.")
+        }
         "qengine" => Some(crate::qengine::reason(arch)),
         "strata" => Some("Strata reste à valider sur le banc isolé avant son utilisation en session."),
         "ik_llama.cpp" => Some("ik_llama.cpp reste à valider sur le banc isolé avant son utilisation en session."),
@@ -95,6 +98,7 @@ impl PresetRow {
         Ok(self.id != other.id
             || self.model_id != other.model_id
             || self.engine != other.engine
+            || (crate::native::version(&self.engine).is_some() && self.driver_options != other.driver_options)
             || enginex_engine::args::needs_reload(
                 &serde_json::from_str(&self.settings)?,
                 &serde_json::from_str(&other.settings)?,

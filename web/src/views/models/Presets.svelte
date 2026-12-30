@@ -155,7 +155,7 @@
     }
   }
   async function trial(p: Preset) {
-    if (!await confirmDialog(`EngineX réserve les cartes et teste « ${p.name} ». À la fin, il rétablit le moteur précédent, sauf si vous l’arrêtez.`, {title:'Mesurer la vitesse',confirm:'Essayer'})) return;
+    if (!await confirmDialog(`EngineX réserve les cartes et teste « ${p.name} ». À la fin, il rétablit le moteur précédent, sauf si vous l’arrêtez.`, {title:p.trial_ready ? 'Vérifier le texte et les outils' : 'Mesurer la vitesse',confirm:'Essayer'})) return;
     await run(async () => { await tryPreset(p.id); location.hash = 'bench/speed'; });
   }
   onDestroy(poll(load, 10000));
@@ -218,7 +218,7 @@
               {:else}<Button variant="ghost" icon={Star} {disabled} onclick={() => run(() => defaultPreset(p.id),'Les sessions sans choix explicite suivront ce preset.')}>Définir par défaut</Button>{/if}
               <a href="#bench/speed">Comparer</a>
             </div>
-            <Button icon={Play} {disabled} onclick={() => trial(p)}>Essayer</Button>
+            <Button icon={Play} disabled={blocked || locked || (!!p.unavailable && !p.trial_ready) || !!status.eng?.trial} onclick={() => trial(p)}>Essayer</Button>
             <Button icon={Power} {disabled} variant="primary" onclick={() => activate(p)}>{p.loaded_engine ? 'Recharger' : 'Charger'}</Button>
           {/snippet}
         </PresetEditor>

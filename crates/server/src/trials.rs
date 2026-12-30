@@ -29,15 +29,26 @@ pub(crate) async fn configuration(state: &AppState, p: &PresetRow) -> Result<Val
             .bind(p.model_id)
             .fetch_one(state.db())
             .await?;
-    let tag = if p.engine == "maxwell" {
+    let tag = if let Some(v) = crate::native::version(&p.engine) {
+        v.to_string()
+    } else if p.engine == "maxwell" {
         "maxwell".to_string()
     } else {
         engine_api::active_tag(state).await?
     };
-    let build: Option<String> = sqlx::query_scalar("SELECT build FROM engine_versions WHERE tag=?")
-        .bind(&tag)
-        .fetch_optional(state.db())
-        .await?;
+    let build: Option<String> = match p.engine.as_str() {
+        "maxwell" => enginex_engine::update::describe(&state.config().maxwell_bin)
+            .await
+            .ok()
+            .map(|r| r.build),
+        "llama.cpp" => {
+            sqlx::query_scalar("SELECT build FROM engine_versions WHERE tag=?")
+                .bind(&tag)
+                .fetch_optional(state.db())
+                .await?
+        }
+        _ => Some(tag.clone()),
+    };
     Ok(
         json!({"name":p.name,"id":p.id,"engine":p.engine,"revision":p.revision,"repo":repo,"file":file,"sha256":serde_json::from_str::<Value>(&sha)?,"store":store,"settings":serde_json::from_str::<Value>(&p.settings)?,"driver_options":serde_json::from_str::<Value>(&p.driver_options)?,"tag":tag,"build":build}),
     )
@@ -49,7 +60,10 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
     let epoch = *stop.borrow();
     let _admit = state.0.admissions.lock().await;
     let p = presets::preset(&state, id).await?;
-    p.usable()?;
+    let native = crate::native::trial_ready(&state, &p);
+    if !native {
+        p.usable()?;
+    }
     if state.0.trial.swap(true, Ordering::SeqCst) {
         return Err(ApiError::Busy);
     }
@@ -84,7 +98,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
             if epoch != *state.0.stop_epoch.borrow() {
                 return Err("Arrêt demandé".to_owned());
             }
-            engine_api::launch_row(&state, p)
+            engine_api::launch_candidate(&state, p)
                 .await
                 .map_err(engine_api::launch_error)?;
             prepared = true;
@@ -104,12 +118,17 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 .await
                 .map_err(|e| e.message)?
                 .ok_or("Moteur indisponible")?;
-            let (_, mut result) = crate::speedtest::sample(&state, active, 2048, 128)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut result = if native {
+                crate::native::exercise(&state, &active.name).await?
+            } else {
+                let (_, mut result) = crate::speedtest::sample(&state, active, 2048, 128)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                result["tools_ok"] = json!(probe.as_ref().and_then(|p| p.tools_ok));
+                result
+            };
             result["load_ms"] = json!(load_ms);
             result["gpus"] = json!(gpus);
-            result["tools_ok"] = json!(probe.as_ref().map(|p| p.tools_ok));
             result["n_ctx"] = json!(probe.as_ref().and_then(|p| p.n_ctx));
             result["fallback"] = json!(state.supervisor().fell_back());
             Ok::<_, String>(result)

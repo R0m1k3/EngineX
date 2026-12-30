@@ -1,0 +1,293 @@
+//! Moteurs complémentaires. Le catalogue est compilé avec EngineX. Aucun chemin,
+//! programme, argument libre ou emplacement de téléchargement fourni par HTTP.
+use crate::{
+    engine_api,
+    error::{ApiError, ApiJson},
+    state::AppState,
+    stores,
+};
+use axum::{
+    Json,
+    extract::{Path as Param, State},
+};
+use enginex_hub::{download, hf::FileSpec};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Component, Path, PathBuf},
+    sync::LazyLock,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Deserialize)]
+struct Artifact {
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    url: String,
+    kind: String,
+    size: u64,
+    sha: String,
+}
+static CATALOG: LazyLock<HashMap<String, Vec<Artifact>>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("motors.json")).expect("catalogue des moteurs"));
+pub fn version(name: &str) -> Option<&'static str> {
+    match name {
+        "ik_llama.cpp" => Some("ik-04cf7a94"),
+        "strata" => Some("strata-0.2.46-ncx-0.1.97"),
+        "qengine" => Some("qengine-mistral5-1"),
+        _ => None,
+    }
+}
+pub fn root(s: &AppState, name: &str) -> PathBuf {
+    s.config()
+        .engines_dir()
+        .join("native")
+        .join(version(name).expect("moteur natif"))
+}
+fn weights(s: &AppState) -> PathBuf {
+    s.config().models_dir.join(".enginex-mistral5-001e8a39")
+}
+pub fn present(s: &AppState, name: &str) -> bool {
+    if version(name).is_none() {
+        return false;
+    }
+    let dir = root(s, name);
+    dir.join("complete").is_file()
+        && program(&dir, name).is_file()
+        && match name {
+            "strata" => dir.join("ncx/strata-nemochonk").is_file(),
+            "qengine" => dir.join("build_mistral5/libqmistral5.so").is_file() && weights(s).join("complete").is_file(),
+            _ => true,
+        }
+}
+fn program(dir: &Path, name: &str) -> PathBuf {
+    dir.join(if name == "ik_llama.cpp" {
+        "llama-server"
+    } else {
+        "terminal/python/bin/python3.12"
+    })
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    #[serde(default)]
+    weights: bool,
+}
+pub async fn install(
+    State(s): State<AppState>,
+    Param(name): Param<String>,
+    ApiJson(body): ApiJson<Request>,
+) -> Result<Json<Value>, ApiError> {
+    let files = CATALOG.get(&name).ok_or(ApiError::BadRequest)?;
+    if (name == "qengine") != body.weights {
+        return Err(ApiError::Invalid(
+            "QEngine demande la confirmation du téléchargement de ses poids natifs (63,3 Go).".into(),
+        ));
+    }
+    if present(&s, &name) {
+        return Ok(Json(json!({"installed":true})));
+    }
+    let job = engine_api::begin_job(&s, "install_native", &name)?;
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    engine_api::set_job(&s, |j| {
+        j.total_bytes = size;
+        j.step = "download";
+    });
+    tokio::spawn(async move {
+        let _job = job;
+        let res = prepare(&s, &name, files)
+            .await
+            .map(|()| format!("{name} installé"))
+            .map_err(|e| format!("{e:#}"));
+        engine_api::end_job(&s, res);
+    });
+    Ok(Json(json!({"started":true,"bytes":size})))
+}
+fn destination(kind: &str, path: &Path) -> Option<PathBuf> {
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let text = path.to_str()?;
+    let flat = path.file_name()?.to_str()?;
+    let out = match kind {
+        "ikbin" if text == "app/llama-server" => flat.into(),
+        "iklib" if text.starts_with("app/lib/") && matches!(flat, "libggml.so" | "libllama.so" | "libmtmd.so") => {
+            flat.into()
+        }
+        "cuda" if flat == "libcudart.so.13.1.80" => "libcudart.so.13".into(),
+        "blas" if flat == "libcublas.so.13.2.2.2" => "libcublas.so.13".into(),
+        "blas" if flat == "libcublasLt.so.13.2.2.2" => "libcublasLt.so.13".into(),
+        "terminal" => Path::new("terminal").join(path.strip_prefix("opt/strata/terminal").ok()?),
+        "ncx" => Path::new("ncx").join(path),
+        "packages" => Path::new("packages").join(path.strip_prefix("opt/venv/lib/python3.12/site-packages").ok()?),
+        "mistral" if text == "app/build_mistral5/libqmistral5.so" => PathBuf::from("build_mistral5/libqmistral5.so"),
+        "server" => Path::new("server").join(path.strip_prefix("app/server").ok()?),
+        _ => return None,
+    };
+    Some(out)
+}
+fn unpack(kind: &str, src: &Path, dir: &Path) -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(src)?));
+    let mut count = 0;
+    for entry in ar.entries()? {
+        let mut e = entry?;
+        if !e.header().entry_type().is_file() {
+            continue;
+        }
+        let Some(rel) = destination(kind, &e.path()?) else {
+            continue;
+        };
+        let dest = dir.join(rel);
+        fs::create_dir_all(dest.parent().expect("dossier"))?;
+        let mut f = fs::File::create_new(&dest)?;
+        std::io::copy(&mut e, &mut f)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600 | (e.header().mode()? & 0o100)))?;
+        count += 1;
+    }
+    anyhow::ensure!(count > 0, "Aucun fichier pour {kind}");
+    Ok(())
+}
+async fn client_for(f: &Artifact) -> anyhow::Result<(reqwest::Client, String)> {
+    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    let url = if f.repo.is_empty() {
+        f.url.clone()
+    } else {
+        let info = reqwest::Client::new()
+            .get(format!(
+                "https://ghcr.io/token?service=ghcr.io&scope=repository:{}:pull",
+                f.repo
+            ))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let token = info["token"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Accès au registre indisponible"))?;
+        let mut v = HeaderValue::from_str(&format!("Bearer {token}"))?;
+        v.set_sensitive(true);
+        headers.insert(AUTHORIZATION, v);
+        format!("https://ghcr.io/v2/{}/blobs/sha256:{}", f.repo, f.sha)
+    };
+    let http = reqwest::Client::builder()
+        .https_only(true)
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(30))
+        .build()?;
+    Ok((http, url))
+}
+async fn prepare(s: &AppState, name: &str, files: &[Artifact]) -> anyhow::Result<()> {
+    use tokio::fs;
+    let dir = root(s, name);
+    let parent = dir.parent().expect("dossier moteur");
+    fs::create_dir_all(parent).await?;
+    stores::check_room(parent, 5 << 30)?;
+    let stage = tempfile::Builder::new().prefix("native-").tempdir_in(parent)?;
+    let mut offset = 0;
+    let cancel = CancellationToken::new();
+    let model = weights(s);
+    if name == "qengine" {
+        let need = files.iter().filter(|x| x.kind == "weights").map(|x| x.size).sum();
+        stores::check_room(&s.config().models_dir, need)?;
+        fs::create_dir_all(&model).await?;
+        anyhow::ensure!(!model.is_symlink(), "Dossier de poids non valide");
+    }
+    fs::create_dir_all(stage.path().join("home")).await?;
+    let mut checked = false;
+    for f in files {
+        if f.kind == "weights" && !checked {
+            diagnostic(stage.path(), name).await?;
+            checked = true;
+        }
+        let data = f.kind == "weights";
+        let target = if f.kind == "tokenizer" {
+            stage.path().join("tekken.json")
+        } else if data {
+            model.join(f.url.rsplit('/').next().expect("fichier"))
+        } else {
+            stage.path().join("archive")
+        };
+        let part = target.with_extension("part");
+        anyhow::ensure!(!part.is_symlink() && !target.is_symlink(), "Fichier non valide");
+        let spec = FileSpec {
+            name: f.kind.clone(),
+            size: f.size,
+            sha256: f.sha.clone(),
+        };
+        if !target.is_file() || !download::matches_file(&target, &spec, &cancel).await? {
+            let (client, url) = client_for(f).await?;
+            let progress = |n| engine_api::set_job(s, |j| j.done_bytes = offset + n);
+            let fetch = download::fetch(&client, &url, &part, &spec, &cancel, &progress).await;
+            if matches!(fetch, Err(download::DownloadError::Sha256Mismatch)) {
+                fs::remove_file(&part).await?;
+            }
+            fetch.map_err(|e| match e {
+                download::DownloadError::Network(_) => {
+                    anyhow::anyhow!("Connexion interrompue pendant le téléchargement de {}", f.kind)
+                }
+                _ => anyhow::anyhow!("{} : {e}", f.kind),
+            })?;
+            fs::rename(&part, &target).await?;
+        }
+        offset += f.size;
+        engine_api::set_job(s, |j| j.done_bytes = offset);
+        if !data && f.kind != "tokenizer" {
+            let dest = stage.path().to_owned();
+            let kind = f.kind.clone();
+            tokio::task::spawn_blocking(move || {
+                unpack(&kind, &target, &dest)?;
+                std::fs::remove_file(target)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        }
+    }
+    engine_api::set_job(s, |j| j.step = "test");
+    if !checked {
+        diagnostic(stage.path(), name).await?;
+    }
+    if name == "qengine" {
+        fs::write(model.join("complete"), b"1").await?;
+    }
+    fs::write(stage.path().join("complete"), b"1").await?;
+    fs::rename(stage.path(), dir).await?;
+    Ok(())
+}
+
+mod runtime;
+pub(crate) use runtime::{allowed, compatible, diagnostic, exercise, qualified, spec, trial_ready};
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runtime::valid_call;
+    #[test]
+    fn catalogue() {
+        assert_eq!(CATALOG.len(), 3);
+        for (name, files) in CATALOG.iter() {
+            assert!(version(name).is_some());
+            for f in files {
+                assert!(f.size > 0 && f.sha.len() == 64 && f.sha.bytes().all(|c| c.is_ascii_hexdigit()));
+                assert!(f.url.starts_with("https://") ^ !f.repo.is_empty());
+            }
+        }
+        assert!(destination("server", Path::new("app/server/../../etc/passwd")).is_none());
+        assert!(destination("ncx", Path::new("/usr/bin/x")).is_none());
+        assert!(destination("ikbin", Path::new("app/llama-server")).is_some());
+        assert!(serde_json::from_value::<Request>(json!({"url":"https://example.org"})).is_err());
+    }
+    #[test]
+    fn structured_tool() {
+        let mut msg = json!({"tool_calls":[{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]});
+        assert!(valid_call(&msg));
+        msg["tool_calls"][0]["function"]["arguments"] = json!("{}");
+        assert!(!valid_call(&msg));
+        assert!(!valid_call(&json!({"content":"get_weather(Paris)"})));
+    }
+}

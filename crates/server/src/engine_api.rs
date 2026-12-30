@@ -167,7 +167,21 @@ pub async fn launch(state: &AppState, id: i64) -> Result<(), ApiError> {
 }
 
 pub(crate) async fn launch_row(state: &AppState, p: presets::PresetRow) -> Result<(), ApiError> {
-    p.usable()?;
+    launch_inner(state, p, false).await
+}
+
+pub(crate) async fn launch_candidate(state: &AppState, p: presets::PresetRow) -> Result<(), ApiError> {
+    if !state.0.trial.load(Ordering::SeqCst) {
+        return Err(ApiError::Busy);
+    }
+    launch_inner(state, p, true).await
+}
+
+async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) -> Result<(), ApiError> {
+    let native = crate::native::trial_ready(state, &p);
+    if !native || !candidate {
+        crate::native::allowed(state, &p).await?;
+    }
     let id = p.id;
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     let epoch = *state.0.stop_epoch.borrow();
@@ -177,117 +191,132 @@ pub(crate) async fn launch_row(state: &AppState, p: presets::PresetRow) -> Resul
     }
     let dir = m.root(state)?;
     let model = model_path(&dir, &m.repo, &m.file)?;
-    let mmproj = match (&m.mmproj, s.mmproj) {
-        (Some(f), true) => Some(model_path(&dir, &m.repo, f)?),
-        _ => None,
-    };
-    let meta: enginex_hub::gguf::GgufMeta = serde_json::from_str(&m.meta)?;
-    // Petit modèle brouillon : son fichier, et sa taille ajoutée à la marge
-    // de `--fit` (qui ne compte que le modèle principal), répartie par carte.
-    let (draft, draft_bytes) = match (s.spec.draft, s.spec.draft_model_id) {
-        (DraftKind::Mtp, Some(did)) => {
-            let d = models::model(state, did).await?;
-            if !presets::compatible_mtp(&m, &d)? || state.0.stores.moving(did) {
-                return Err(ApiError::Invalid(
-                    "Fichier MTP incompatible ou en cours de déplacement.".into(),
-                ));
-            }
-            (
-                Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
-                d.size_bytes.max(0) as u64,
-            )
+    let (spec, parallel) = if native {
+        if !model.is_file() {
+            return Err(ApiError::Invalid("Modèle absent.".into()));
         }
-        (DraftKind::Model, Some(did)) if did != m.id => match models::model(state, did).await {
-            Ok(d) if !state.0.stores.moving(did) => (
-                Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
-                d.size_bytes.max(0) as u64,
-            ),
-            Ok(_) => {
-                tracing::warn!("preset {id} : modèle brouillon {did} en cours de déplacement, ignoré");
-                (None, 0)
-            }
-            Err(_) => {
-                tracing::warn!("preset {id} : modèle brouillon {did} introuvable, ignoré");
-                (None, 0)
-            }
-        },
-        _ => (None, 0),
-    };
-    let bin = match engine_for_arch(state, &meta.arch) {
-        Some(b) => {
-            if !b.exists() {
-                tracing::error!(
-                    "preset {id} : architecture {} : moteur {} absent",
-                    meta.arch,
-                    b.display()
-                );
-            }
-            b
-        }
-        None => current_bin(state).await?.0,
-    };
-    let caps = probe::help(&bin).await.map(|h| probe::caps(&h)).unwrap_or(Caps::NONE);
-    let gpus = s.cuda_devices(sample_gpus(state).await.len()).len();
-    let n_gpus = gpus.max(1) as u64;
-    let extra_margin_mib = if draft_bytes > 0 {
-        (draft_bytes >> 20).div_ceil(n_gpus) + 256
+        (
+            crate::native::spec(state, &p, &model, m.size_bytes.max(1) as u64, &s).await?,
+            1,
+        )
     } else {
-        0
-    };
-    // Projecteur de vision : chargé après le modèle, sur la première carte,
-    // hors du calcul de `--fit` ; on lui garde sa taille + ses tampons de
-    // préchauffage (une image de taille maximale).
-    let mmproj_margin_mib = match &mmproj {
-        Some(f) if gpus > 0 => {
-            let bytes = tokio::fs::metadata(f).await.map(|m| m.len()).unwrap_or(0);
-            (bytes >> 20) + enginex_hub::fit::MMPROJ_COMPUTE_MIB
+        let mmproj = match (&m.mmproj, s.mmproj) {
+            (Some(f), true) => Some(model_path(&dir, &m.repo, f)?),
+            _ => None,
+        };
+        let meta: enginex_hub::gguf::GgufMeta = serde_json::from_str(&m.meta)?;
+        // Petit modèle brouillon : son fichier, et sa taille ajoutée à la marge
+        // de `--fit` (qui ne compte que le modèle principal), répartie par carte.
+        let (draft, draft_bytes) = match (s.spec.draft, s.spec.draft_model_id) {
+            (DraftKind::Mtp, Some(did)) => {
+                let d = models::model(state, did).await?;
+                if !presets::compatible_mtp(&m, &d)? || state.0.stores.moving(did) {
+                    return Err(ApiError::Invalid(
+                        "Fichier MTP incompatible ou en cours de déplacement.".into(),
+                    ));
+                }
+                (
+                    Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
+                    d.size_bytes.max(0) as u64,
+                )
+            }
+            (DraftKind::Model, Some(did)) if did != m.id => match models::model(state, did).await {
+                Ok(d) if !state.0.stores.moving(did) => (
+                    Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
+                    d.size_bytes.max(0) as u64,
+                ),
+                Ok(_) => {
+                    tracing::warn!("preset {id} : modèle brouillon {did} en cours de déplacement, ignoré");
+                    (None, 0)
+                }
+                Err(_) => {
+                    tracing::warn!("preset {id} : modèle brouillon {did} introuvable, ignoré");
+                    (None, 0)
+                }
+            },
+            _ => (None, 0),
+        };
+        let bin = match engine_for_arch(state, &meta.arch) {
+            Some(b) => {
+                if !b.exists() {
+                    tracing::error!(
+                        "preset {id} : architecture {} : moteur {} absent",
+                        meta.arch,
+                        b.display()
+                    );
+                }
+                b
+            }
+            None => current_bin(state).await?.0,
+        };
+        let caps = probe::help(&bin).await.map(|h| probe::caps(&h)).unwrap_or(Caps::NONE);
+        let gpus = s.cuda_devices(sample_gpus(state).await.len()).len();
+        let n_gpus = gpus.max(1) as u64;
+        let extra_margin_mib = if draft_bytes > 0 {
+            (draft_bytes >> 20).div_ceil(n_gpus) + 256
+        } else {
+            0
+        };
+        // Projecteur de vision : chargé après le modèle, sur la première carte,
+        // hors du calcul de `--fit` ; on lui garde sa taille + ses tampons de
+        // préchauffage (une image de taille maximale).
+        let mmproj_margin_mib = match &mmproj {
+            Some(f) if gpus > 0 => {
+                let bytes = tokio::fs::metadata(f).await.map(|m| m.len()).unwrap_or(0);
+                (bytes >> 20) + enginex_hub::fit::MMPROJ_COMPUTE_MIB
+            }
+            _ => 0,
+        };
+        let has_mtp = meta.has_mtp() || (s.spec.draft == DraftKind::Mtp && draft.is_some());
+        if s.spec.draft == DraftKind::Mtp && !(has_mtp && caps.spec) {
+            tracing::warn!("preset {id} : MTP demandé mais indisponible (modèle ou moteur), ignoré");
         }
-        _ => 0,
+        let l = Launch {
+            model: &model,
+            mmproj: mmproj.as_deref(),
+            draft: draft.as_deref(),
+            has_mtp,
+            engram: meta.engram_bytes.is_some(),
+            port: state.config().llama_port,
+            caps,
+            extra_margin_mib,
+            mmproj_margin_mib,
+            gpus,
+        };
+        let argv = build_argv(&s, &l);
+        let fallback_argv = fallback_argv(&s, &l);
+        let env = launch_env(&s, &l, gpus);
+        if !model.is_file() || mmproj.as_ref().is_some_and(|p| !p.is_file()) || !bin.is_file() {
+            return Err(ApiError::Invalid(
+                "Fichier du modèle, projecteur ou moteur absent.".into(),
+            ));
+        }
+        (
+            LaunchSpec {
+                isolated_dir: None,
+                bin,
+                argv,
+                // L'engram reste sur disque : hors de la progression du chargement.
+                model_bytes: meta.gpu_weights(m.size_bytes.max(0) as u64).max(1),
+                preset_id: id,
+                env,
+                fallback_argv,
+            },
+            s.parallel,
+        )
     };
-    let has_mtp = meta.has_mtp() || (s.spec.draft == DraftKind::Mtp && draft.is_some());
-    if s.spec.draft == DraftKind::Mtp && !(has_mtp && caps.spec) {
-        tracing::warn!("preset {id} : MTP demandé mais indisponible (modèle ou moteur), ignoré");
-    }
-    let l = Launch {
-        model: &model,
-        mmproj: mmproj.as_deref(),
-        draft: draft.as_deref(),
-        has_mtp,
-        engram: meta.engram_bytes.is_some(),
-        port: state.config().llama_port,
-        caps,
-        extra_margin_mib,
-        mmproj_margin_mib,
-        gpus,
-    };
-    let argv = build_argv(&s, &l);
-    let fallback_argv = fallback_argv(&s, &l);
-    let env = launch_env(&s, &l, gpus);
-    if !model.is_file() || mmproj.as_ref().is_some_and(|p| !p.is_file()) || !bin.is_file() {
-        return Err(ApiError::Invalid(
-            "Fichier du modèle, projecteur ou moteur absent.".into(),
-        ));
-    }
     if state.0.stop_pending.load(Ordering::SeqCst) || epoch != *state.0.stop_epoch.borrow() {
         return Err(ApiError::EngineNotReady);
     }
     *state.0.probe.lock().expect("sonde") = None;
     state
         .supervisor()
-        .start(LaunchSpec {
-            bin,
-            argv,
-            // L'engram reste sur disque : hors de la progression du chargement.
-            model_bytes: meta.gpu_weights(m.size_bytes.max(0) as u64).max(1),
-            preset_id: id,
-            env,
-            fallback_argv,
-        })
+        .start(spec)
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
     *state.0.loaded.lock().expect("preset") = Some(p);
     state.0.reload.store(false, Ordering::SeqCst);
-    state.queue().note_launch(id, s.parallel);
+    state.queue().note_launch(id, parallel);
     Ok(())
 }
 
@@ -341,7 +370,12 @@ fn watch_engine(state: &AppState) {
                 EngineState::Ready { preset_id, .. } => {
                     let port = s.config().llama_port;
                     let props = probe::props(&s.0.http, port).await.ok();
-                    let tools = probe::tools_probe(&s.0.http, port).await.ok();
+                    let tools = match presets::running(&s) {
+                        Some(p) if crate::native::version(&p.engine).is_some() => {
+                            crate::native::qualified(&s, &p).await.ok().filter(|ok| *ok)
+                        }
+                        _ => probe::tools_probe(&s.0.http, port).await.ok(),
+                    };
                     let n_ctx = props
                         .as_ref()
                         .and_then(|p| p.pointer("/default_generation_settings/n_ctx")?.as_u64());
@@ -509,7 +543,13 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     let gpus = probe::read_gpus_cached(&state.config().nvidia_smi)
         .await
         .unwrap_or_default();
-    let help = probe::help(&bin).await.ok();
+    let loaded = presets::running(&state);
+    let driver = loaded.as_ref().map(|p| p.engine.as_str()).unwrap_or("llama.cpp");
+    let help = match driver {
+        "maxwell" => probe::help(&state.config().maxwell_bin).await.ok(),
+        "llama.cpp" => probe::help(&bin).await.ok(),
+        _ => None,
+    };
     let probe = state
         .0
         .probe
@@ -522,6 +562,11 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .bind(if origin == "active" { tag.as_str() } else { IMAGE_TAG })
         .fetch_optional(&state.0.db)
         .await?;
+    let build = match driver {
+        "maxwell" => probe.as_ref().and_then(|p| p.build.clone()),
+        "llama.cpp" => build,
+        _ => crate::native::version(driver).map(str::to_owned),
+    };
     let has_fit = help.as_deref().is_some_and(probe::has_fit);
     let others = if matches!(st, EngineState::Stopped | EngineState::Failed { .. }) && !gpus.is_empty() {
         Some((now(), gpus.iter().map(|g| g.used_mib.max(0) as u64).collect()))

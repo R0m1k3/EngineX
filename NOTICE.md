@@ -10,3 +10,7 @@ EngineX reprend du code d'autres projets sous licence MIT. Merci à leurs auteur
 | `crates/server/src/limiter.rs`, `crates/server/src/client_ip.rs` (adaptés) | Presencia, `server/src/limiter.rs`, `server/src/client_ip.rs` | même auteur |
 
 Loki et AJEAN : Copyright (c) 2026 Jean contributors, licence MIT (texte : https://github.com/R0m1k3/Loki/blob/main/LICENSE).
+
+## Téléchargements facultatifs
+
+Le catalogue `crates/server/src/motors.json` référence les distributions de [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), [Strata](https://github.com/Niko1221/Strata) et [QEngine](https://github.com/bpx03/QEngine), leurs bibliothèques CUDA, ainsi que les fichiers [NemoChonk de Mistral AI](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview). EngineX télécharge les fichiers depuis leurs distributeurs au moment de l’installation. Chaque composant conserve ses conditions de licence.

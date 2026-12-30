@@ -26,7 +26,7 @@
 
 <section>
   <h2>Vitesse des presets</h2>
-  <p>Un essai mesure le chargement puis une requête de 2 048 jetons environ avec une sortie cible de 128 jetons. Le délai avant le premier texte exclut le chargement. Une seule mesure ne suffit pas pour départager deux moteurs.</p>
+  <p>Pour llama.cpp et Maxwell, EngineX mesure le chargement puis la génération de 128 jetons. Pour ik_llama.cpp, Strata et QEngine, il vérifie une réponse courte et un appel d’outil.</p>
   <Button href="#presets">Choisir un preset à essayer</Button>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if loaded && !rows.length}<p>Aucun essai enregistré. Dans Presets, sélectionnez un modèle puis « Essayer ».</p>{/if}
@@ -35,7 +35,7 @@
     {@const r = row.result}
     <article>
       <h3>{c.name} · {driverName(c.engine)} <Badge>rév. {c.revision}</Badge></h3>
-      <p>{stamp(row.created_at)} · {c.file} · {number(c.settings.ctx)} jetons · {c.build ?? 'Version inconnue'}</p>
+      <p>{stamp(row.created_at)} · {c.file} · {number(r?.n_ctx ?? (c.engine === 'qengine' ? c.driver_options?.qengine.ctx : null) ?? c.settings.ctx)} jetons · {c.build ?? 'Version inconnue'}</p>
       {#if row.status === 'running'}
         <Badge tone="warn">Essai en cours</Badge>
         <Button {busy} onclick={cancel}>Annuler et rétablir le moteur précédent</Button>
@@ -43,10 +43,16 @@
       {:else if r}
         <dl>
           <div><dt>Chargement</dt><dd>{number(r.load_ms)} ms</dd></div>
+          {#if r.text_ok}
+          <div><dt>Réponse attendue</dt><dd>Vérifiée</dd></div>
+          <div><dt>Appel d’outil</dt><dd>{r.tools_ok ? 'Vérifié' : 'Non vérifié'}</dd></div>
+          <div><dt>Deux requêtes</dt><dd>{number(r.total_ms)} ms</dd></div>
+          {:else}
           <div><dt>Premier texte</dt><dd>{r.first_text_ms == null ? 'Non mesuré' : number(r.first_text_ms) + ' ms'}</dd></div>
           <div><dt>Requête complète</dt><dd>{number(r.total_ms)} ms</dd></div>
           <div><dt>Lecture</dt><dd>{number(r.prompt_per_second)} j/s</dd></div>
           <div><dt>Génération</dt><dd>{number(r.predicted_per_second)} j/s</dd></div>
+          {/if}
         </dl>
         <p>Contexte effectif {number(r.n_ctx ?? null)} · Outils {r.tools_ok == null ? 'non vérifiés' : r.tools_ok ? 'détectés' : 'indisponibles'}
           {#each r.gpus ?? [] as g} · {g.name} {number(g.used_mib)} / {number(g.total_mib)} Mio{/each}

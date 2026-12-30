@@ -37,7 +37,7 @@
   {#each preset.drivers.filter(d => d.name !== 'maxwell' || !d.reason || driver === 'maxwell') as d (d.name)}
     <button type="button" aria-pressed={driver === d.name} onclick={() => choose(d.name)}>
       <Icon icon={d.name === 'qengine' ? CircuitBoard : d.name === 'strata' ? Layers : d.name === 'ik_llama.cpp' ? Boxes : Cpu} size={20} />
-      <span>{driverName(d.name)}<small>{preset.loaded_engine === d.name ? 'En service' : d.name === 'qengine' ? (preset.qengine_supported ? 'Banc GPU' : 'Incompatible') : d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
+      <span>{driverName(d.name)}<small>{preset.loaded_engine === d.name ? 'En service' : d.name === 'qengine' && !preset.qengine_supported ? 'Incompatible' : d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
       {#if driver === d.name}<CircleCheck size={16} />{/if}
     </button>
   {/each}
@@ -54,14 +54,14 @@
     <Input label="Carte principale" type="number" min="0" max="255" bind:value={qe.primary} />
     <Input label="Seconde carte" type="number" min="0" max="255" placeholder="Aucune" value={qe.secondary ?? ''}
       oninput={e => qe.secondary = num(e.currentTarget.value)} />
-    <Select label="Contexte du banc" bind:value={qe.ctx} options={[32768, 65536, 131072].map(value => ({value, label: value.toLocaleString('fr-FR') + ' jetons'}))} />
+    <Select label="Contexte" bind:value={qe.ctx} options={[32768, 65536, 131072].map(value => ({value, label: value.toLocaleString('fr-FR') + ' jetons'}))} />
     {#if arch === 'nemochonk'}
       <Switch bind:checked={qe.original}>Projections en BF16</Switch>
     {:else}
       <Switch bind:checked={qe.kv4}>Cache KV sur 4 bits</Switch>
     {/if}
   </div>
-  <p>Le test s’exécute hors d’EngineX avec Docker et un pilote compatible CUDA 13.1. Il vérifie le texte et les appels d’outils sur une instance isolée.</p>
+  <p>NemoChonk nécessite des poids QEngine distincts du GGUF. Le script ci-dessous permet aussi un essai sur une autre machine.</p>
   {#if dirty}
     <p>Enregistrez le preset pour télécharger le script du banc.</p>
   {:else}

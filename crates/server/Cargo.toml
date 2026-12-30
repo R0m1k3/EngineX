@@ -58,8 +58,8 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 web-push-native = "0.5"
 
-[dev-dependencies]
 flate2 = "1"
 tar = "0.4"
+[dev-dependencies]
 http-body-util = "0.1"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

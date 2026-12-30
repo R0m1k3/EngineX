@@ -290,7 +290,16 @@ pub(crate) async fn preset_info(state: &AppState, id: i64) -> Result<Option<Acti
 }
 async fn info_from_row(state: &AppState, p: presets::PresetRow) -> Result<Option<Active>, V1Error> {
     let id = p.id;
-    let settings: PresetSettings = serde_json::from_str(&p.settings).map_err(|e| internal_err(e.into()))?;
+    let mut settings: PresetSettings = serde_json::from_str(&p.settings).map_err(|e| internal_err(e.into()))?;
+    if crate::native::version(&p.engine).is_some() {
+        settings.mmproj = false;
+        settings.parallel = 1;
+        if p.engine == "qengine" {
+            let opt: crate::drivers::Options =
+                serde_json::from_str(&p.driver_options).map_err(|e| internal_err(e.into()))?;
+            settings.ctx = u64::from(opt.qengine.ctx);
+        }
+    }
     let m = models::model(state, p.model_id).await.map_err(internal_err)?;
     let vision = settings.mmproj && m.mmproj.is_some();
     Ok(Some(Active {
@@ -335,6 +344,33 @@ pub(crate) fn not_ready(st: &EngineState) -> Option<String> {
 
 pub(crate) fn chat_url(state: &AppState) -> String {
     format!("http://127.0.0.1:{}/v1/chat/completions", state.supervisor().port())
+}
+
+pub(crate) fn chat_request(state: &AppState, body: &Value) -> reqwest::RequestBuilder {
+    let request = state.0.http.post(chat_url(state));
+    match presets::running(state).as_ref().map(|p| p.engine.as_str()) {
+        Some(name @ ("qengine" | "strata")) => {
+            let mut adapted = body.clone();
+            adapted["model"] = json!(if name == "qengine" {
+                "mistral-5-nano-qengine"
+            } else {
+                "nemochonk"
+            });
+            if let Some(obj) = adapted.as_object_mut() {
+                for key in [
+                    "ignore_eos",
+                    "cache_prompt",
+                    "reasoning_budget_tokens",
+                    "id_slot",
+                    "chat_template_kwargs",
+                ] {
+                    obj.remove(key);
+                }
+            }
+            request.json(&adapted)
+        }
+        _ => request.json(body),
+    }
 }
 
 // ---- /v1/responses ----
@@ -778,7 +814,7 @@ async fn stream_llama(
     outcome: &mut Option<String>,
 ) -> Sent {
     let keepalive = state.config().timings.keepalive;
-    let req = state.0.http.post(chat_url(state)).json(body).send();
+    let req = chat_request(state, body).send();
     tokio::pin!(req);
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     let res = loop {
@@ -1017,7 +1053,7 @@ pub async fn chat_completions(
     };
     let streamed = req.get("stream").and_then(Value::as_bool) == Some(true);
     let sent = tokio::select! {
-        r = state.0.http.post(chat_url(&state)).json(&req).timeout(Duration::from_secs(2400)).send() => Some(r),
+        r = chat_request(&state,&req).timeout(Duration::from_secs(2400)).send() => Some(r),
         _=tokio::time::sleep(Duration::from_secs(600))=>return V1Error::new(StatusCode::GATEWAY_TIMEOUT,"server_error","Aucune réponse du moteur").into_response(),
         _ = abort.changed() => None,
     };

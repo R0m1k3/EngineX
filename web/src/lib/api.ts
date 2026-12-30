@@ -308,6 +308,7 @@ export interface Preset {
   revision: number;
   drivers: {name: Driver; reason: string | null}[];
   unavailable: string | null;
+  trial_ready?: boolean;
   qengine_supported: boolean;
   driver_options: DriverOptions;
   loaded_engine?: Driver;
@@ -374,7 +375,7 @@ export interface TestResult {
 }
 
 export interface Job {
-  kind: 'install' | 'use' | 'rollback' | 'auto_update' | 'activate' | 'stop' | 'delete';
+  kind: 'install' | 'install_native' | 'trial' | 'use' | 'rollback' | 'auto_update' | 'activate' | 'stop' | 'delete';
   tag: string;
   step: 'test' | 'download' | 'wait_requests' | 'loading' | 'done' | 'failed';
   done_bytes: number;
@@ -433,8 +434,8 @@ export const tryPreset = (id: number) => request('POST', `/api/presets/${id}/try
 export const cancelTrial = () => request('POST', '/api/engine/trials/cancel', {});
 export interface Trial {
   id: number; status: string; created_at: number; finished_at: number | null; error: string | null;
-  configuration: { harness?: Harness; harness_version?: string; name: string; engine: Driver; revision: number; settings: PresetSettings; file: string; build: string };
-  result: { gpus?: Gpu[]; tools_ok?: boolean | null; n_ctx?: number | null; fallback?: [number,string] | null; load_ms: number; first_text_ms: number | null; total_ms: number; prompt_per_second: number | null; predicted_per_second: number | null } | null;
+  configuration: { driver_options?: DriverOptions; harness?: Harness; harness_version?: string; name: string; engine: Driver; revision: number; settings: PresetSettings; file: string; build: string };
+  result: { text_ok?: boolean; gpus?: Gpu[]; tools_ok?: boolean | null; n_ctx?: number | null; fallback?: [number,string] | null; load_ms: number; first_text_ms: number | null; total_ms: number; prompt_per_second: number | null; predicted_per_second: number | null } | null;
 }
 export const trials = () => request<Trial[]>('GET', '/api/engine/trials');
 export const refreshSources = (id: number) => request<Preset>('POST', `/api/presets/${id}/refresh-sources`);
@@ -448,7 +449,7 @@ export interface LabProfile {
 }
 export interface DriverState {
   name: Driver; status: 'ready' | 'installed' | 'missing' | 'lab_offline' | 'lab_connected';
-  installed: boolean | null; profiles: LabProfile[];
+  installed: boolean | null; installable?: boolean; sessions: boolean; in_use: boolean; profiles: LabProfile[];
 }
 export interface LabJob {
   id: number; engine: Driver; preset_id: number; action: 'check' | 'test' | 'install';
@@ -457,6 +458,7 @@ export interface LabJob {
   result?: {code: number; elapsed_ms: number; tools_ok?: boolean; text_ok?: boolean} | null;
 }
 export const engineInventory = () => request<{engines: DriverState[]; versions: Versions; lab_jobs: LabJob[]}>('GET', '/api/engines');
+export const installDriver = (name: Driver) => request('POST', `/api/engines/${name}/install`, {weights: name === 'qengine'});
 export const checkDriver = (name: Driver) => request<TestResult & {build?: string}>('POST', `/api/engines/${name}/check`, {});
 export const labJob = (p: LabProfile, action: LabJob['action']) =>
   request('POST', '/api/engine/lab/jobs', {preset_id: p.preset_id, revision: p.revision, action});
@@ -526,6 +528,8 @@ export const codexConfig = () => request<CodexConfig>('GET', '/api/codex-config'
 /** Libellés des tâches moteur. */
 export const JOB_KIND: Record<Job['kind'], string> = {
   install: 'Installation',
+  install_native: 'Installation du moteur',
+  trial: 'Essai du preset',
   use: 'Bascule',
   rollback: 'Retour',
   auto_update: 'Mise à jour automatique',

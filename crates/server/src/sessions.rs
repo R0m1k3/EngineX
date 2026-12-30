@@ -540,13 +540,11 @@ pub(crate) fn some<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) 
 /// Un profil de banc ne peut pas servir de moteur à une session.
 pub(crate) async fn check_preset(state: &AppState, p: Option<i64>) -> Result<(), ApiError> {
     if let Some(id) = p {
-        presets::preset(state, id)
-            .await
-            .map_err(|e| match e {
-                ApiError::NotFound => ApiError::BadRequest,
-                e => e,
-            })?
-            .usable()?;
+        let row = presets::preset(state, id).await.map_err(|e| match e {
+            ApiError::NotFound => ApiError::BadRequest,
+            e => e,
+        })?;
+        crate::native::allowed(state, &row).await?;
     }
     Ok(())
 }
@@ -770,7 +768,7 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     presets::active_id(&state).await?.ok_or(ApiError::NoActivePreset)?;
     let want = preset_for(&state, &r).await.ok_or(ApiError::NoActivePreset)?;
     let chosen = presets::preset(&state, want).await?;
-    chosen.usable()?;
+    crate::native::allowed(&state, &chosen).await?;
     let wanted = v1::preset_info(&state, want)
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.message)))?

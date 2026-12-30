@@ -4,14 +4,22 @@ Les routes ci-dessous nécessitent une session authentifiée ou une clé d’adm
 
 ## Contrôler le moteur en service
 
-1. Lisez `GET /api/engines`. Vous obtenez le preset chargé, celui par défaut, les versions, les harnais et les cinq moteurs. `installed` indique la présence du fichier local. Pour un moteur externe, ce champ vaut `null` et chaque profil du banc déclare son propre état.
+1. Lisez `GET /api/engines`. Vous obtenez le preset chargé, celui par défaut, les versions, les harnais et les cinq moteurs. `installed` indique la présence du fichier local. Si seul un banc externe peut le fournir, ce champ vaut `null`. Chaque profil du banc déclare son propre état.
 2. Envoyez `POST /api/engines/llama.cpp/check` avec `{}`, ou avec `{"tag":"server-cuda-b13741"}` si cette version est déjà installée. Pour Maxwell, envoyez `{}` à `POST /api/engines/maxwell/check`. Vérifiez `ok`, `build`, `gpus` et `expected_gpus`. Ce contrôle du binaire préserve le modèle en service. Maxwell demande un modèle d’architecture `maxwell-moe`.
 3. Pour télécharger la dernière version de llama.cpp sans changer immédiatement de binaire, envoyez `{"activate":false}` à `POST /api/engine/versions/install`. Sans ce champ, l’installation lance aussi la bascule. Suivez `job` sur `GET /api/engine/versions` jusqu’à `finished` puis vérifiez `error`. Pour basculer explicitement au repos, utilisez `POST /api/engine/versions/{tag}/use`.
+
+## Installer un moteur local
+
+Dans Paramètres, ouvrez Moteur puis Installer. Par API, envoyez `POST /api/engines/{nom}/install`. Utilisez `{}` pour `ik_llama.cpp` et `strata`. Pour `qengine`, confirmez avec `{"weights":true}`. Les poids natifs de NemoChonk occupent 63,3 Go sur le stockage principal des modèles. Les deux autres moteurs lisent le GGUF existant. Strata attend un NemoChonk GSQ-RCO.
+
+Suivez `job` sur `GET /api/engine/versions`. Le téléchargement vérifie le SHA-256 de chaque fichier du catalogue intégré. Relancer la même installation reprend les poids interrompus. Le modèle chargé reste en service. Le contrôle `POST /api/engines/{nom}/check` avec `{}` vérifie le démarrage du programme. Il ne prouve pas qu’un modèle tient en mémoire.
+
+Dupliquez le preset, choisissez le moteur puis enregistrez. Quand `trial_ready` vaut vrai, lancez `POST /api/presets/{id}/try` au repos. Les GPU sont réservés et le modèle précédent est déchargé pendant la vérification. Vérifiez le retour du modèle initial et les champs `status`, `result.text_ok` et `result.tools_ok` dans `GET /api/engine/trials`. Seul un essai terminé avec les deux contrôles réussis autorise les sessions pour cette révision et cette version du moteur. Toute modification du preset impose un nouvel essai. Ces trois pilotes servent une conversation à la fois, sans vision. Pour QEngine, le contexte est dans `driver_options.qengine.ctx`.
 
 ## Modèle et harnais
 
 - `GET /api/presets` donne les identifiants, les réglages, le moteur, le harnais du Tester et la révision. Pour modifier un preset, envoyez par `PUT /api/presets/{id}` ses champs `name`, `settings`, `engine`, `driver_options`, `bench_harness` et la révision lue. En cas de conflit, relisez le preset.
-- `POST /api/presets/{id}/fit` avec les réglages dans `settings` estime la mémoire. Au repos, `POST /api/presets/{id}/try` avec `{}` mesure le modèle et tente de restaurer celui de départ. Vérifiez `GET /api/engine/trials` et `GET /api/engine`. Les actions `/load` et `/default` sont indépendantes.
+- `POST /api/presets/{id}/fit` avec les réglages dans `settings` estime la mémoire de llama.cpp et Maxwell. Au repos, `POST /api/presets/{id}/try` avec `{}` mesure le modèle et tente de restaurer celui de départ. Vérifiez `GET /api/engine/trials` et `GET /api/engine`. Les actions `/load` et `/default` sont indépendantes.
 - Pour régler les prochains fils, lisez `GET /api/settings/sessions`, modifiez `harness` et renvoyez les réglages par PUT. Un fil existant conserve son harnais. Un nouveau fil accepte aussi `harness` sur `POST /api/sessions`. Les valeurs sont `codex`, `mini-swe-agent` et `openhands`. Les deux SDK expérimentaux nécessitent le mode automatique.
 - Pour comparer les trois harnais, lancez à tour de rôle `POST /api/bench/runs` avec par exemple `{"preset_id":9,"harness":"codex","cases":["bugfix"],"skills":false}`. Suivez `GET /api/bench/runs/{id}` et contrôlez le verdict de chaque exercice. Pour arrêter la série, utilisez `POST /api/bench/runs/{id}/stop`.
 
@@ -21,7 +29,7 @@ Les routes ci-dessous nécessitent une session authentifiée ou une clé d’adm
 
 ## Brancher un banc GPU isolé
 
-Strata, ik_llama.cpp et QEngine restent réservés aux essais. Un banc connecté peut installer et lancer les profils autorisés sur sa propre machine. Il ne change jamais le moteur des sessions. Un résultat positif ne débloque pas automatiquement ces moteurs.
+Le banc reste disponible pour les essais hors de la machine de production. Un banc connecté peut installer et lancer les profils autorisés sur sa propre machine. Il ne change jamais le moteur des sessions. Un résultat positif ne débloque pas automatiquement ces moteurs.
 
 Sur une machine de confiance dédiée, préparez un fichier JSON privé. Générez un UUID stable avec `python3 -c 'import uuid; print(uuid.uuid4())'`. Remplacez les valeurs et les chemins de cet exemple par ceux du banc.
 

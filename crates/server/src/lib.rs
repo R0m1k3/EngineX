@@ -37,6 +37,7 @@ pub mod mcp_servers;
 pub mod memory;
 pub mod model_move;
 pub mod models;
+mod native;
 pub mod presets;
 pub mod preview;
 mod qengine;
@@ -135,6 +136,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/presets/{id}/refresh-sources", post(presets::refresh_sources))
         .route("/api/engines", get(engine_control::list))
         .route("/api/engines/{name}/check", post(engine_control::check))
+        .route("/api/engines/{name}/install", post(native::install))
         .route("/api/engine/lab/jobs", get(lab::list).post(lab::submit))
         .route("/api/engine/lab/jobs/{id}/cancel", post(lab::cancel))
         .route("/api/engine/lab/poll", post(lab::poll))

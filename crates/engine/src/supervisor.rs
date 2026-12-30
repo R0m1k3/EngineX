@@ -46,6 +46,7 @@ pub struct SupervisorConfig {
 #[derive(Clone, Debug)]
 pub struct LaunchSpec {
     pub bin: PathBuf,
+    pub isolated_dir: Option<PathBuf>,
     pub argv: Vec<String>,
     pub model_bytes: u64,
     pub preset_id: i64,
@@ -200,12 +201,16 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
+        if let Some(dir) = &spec.isolated_dir {
+            cmd.current_dir(dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
         }
         if let Some(dir) = probe::lib_dir(&spec.bin) {
             cmd.env("LD_LIBRARY_PATH", dir);
         }
+        cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
         // « Text file busy » : le binaire vient d'être écrit (mise à jour du
         // moteur) et un autre processus en tient encore un descripteur
         // ouvert le temps de son propre lancement. Bref : réessayé.

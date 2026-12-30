@@ -146,11 +146,7 @@ pub(crate) async fn sample(
         "ignore_eos": true,
     });
     sampling::inject(&mut req, &p.settings.sampling);
-    let res = state
-        .0
-        .http
-        .post(v1::chat_url(state))
-        .json(&req)
+    let res = v1::chat_request(state, &req)
         .send()
         .await
         .map_err(|e| ApiError::Invalid(format!("llama-server injoignable : {e}")))?;
@@ -162,6 +158,7 @@ pub(crate) async fn sample(
             txt.chars().take(300).collect::<String>()
         )));
     }
+    let mut usage = None;
     let mut stream = res.bytes_stream();
     let (mut pending, mut timings) = (Vec::<u8>::new(), None::<Value>);
     while let Some(chunk) = stream.next().await {
@@ -172,9 +169,14 @@ pub(crate) async fn sample(
         pending.extend_from_slice(&b);
         while let Some(i) = pending.iter().position(|c| *c == b'\n') {
             let line: Vec<u8> = pending.drain(..=i).collect();
-            let Some(data) = line.strip_prefix(b"data: ") else {
+            let Some(data) = line.strip_prefix(b"data:") else {
                 continue;
             };
+            if let Ok(v) = serde_json::from_slice::<Value>(data)
+                && v["usage"].is_object()
+            {
+                usage = Some(v["usage"].clone());
+            }
             if first.is_none()
                 && serde_json::from_slice::<Value>(data).ok().is_some_and(|v| {
                     v.pointer("/choices/0/delta/content")
@@ -193,6 +195,15 @@ pub(crate) async fn sample(
                 timings = Some(t.clone());
             }
         }
+    }
+    if timings.is_none()
+        && let (Some(u), Some(ms)) = (usage, first)
+        && let Some(n) = u["completion_tokens"].as_u64()
+    {
+        let elapsed = (started.elapsed().as_millis() as u64).saturating_sub(ms).max(1);
+        timings = Some(
+            json!({"source":"usage","prompt_n":u["prompt_tokens"],"predicted_n":n,"predicted_per_second":(n.saturating_sub(1) as f64)*1000./elapsed as f64}),
+        );
     }
     let mut t = timings.ok_or_else(|| ApiError::Invalid("llama-server n'a pas renvoyé de timings".into()))?;
     t["first_text_ms"] = json!(first);

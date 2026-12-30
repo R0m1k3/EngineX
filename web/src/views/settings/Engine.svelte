@@ -15,7 +15,7 @@
   import AppUpdate from './AppUpdate.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
-    engineInventory, checkDriver, labJob, cancelLab, engine, checkVersion, installVersion, useVersion, rollbackVersion, deleteVersion, setAutoUpdate,
+    engineInventory, checkDriver, installDriver, labJob, cancelLab, engine, checkVersion, installVersion, useVersion, rollbackVersion, deleteVersion, setAutoUpdate,
     driverName, message, jobError, JOB_KIND, JOB_STEP, forceEngineJob,
     type Versions, type EngineInfo, type DriverState, type Driver, type LabJob,
   } from '../../lib/api';
@@ -33,12 +33,18 @@
   const actions = { check: 'Contrôle', test: 'Essai', install: 'Installation' };
   const labBusy = $derived(lab && ['queued', 'running', 'cancelling', 'unknown'].includes(lab.status));
 
+  async function installLocal(name: Driver) {
+    const size = name === 'qengine' ? '1,2 Go pour le moteur et 63,3 Go pour les poids de NemoChonk dans /models' : name === 'strata' ? '734 Mo' : '1,5 Go';
+    if (await confirmDialog(`EngineX téléchargera ${size}. Le modèle en service restera chargé. Un essai du preset sera nécessaire avant la première session.`, {title: `Installer ${driverName(name)}`, confirm: 'Installer'})) {
+      await run(() => installDriver(name));
+    }
+  }
   async function diagnose(name: Driver) {
     testing = name;
     try {
       const result = await checkDriver(name);
       diagnostics[name] = result.ok
-        ? `${result.build ?? 'Version inconnue'} · ${result.gpus ?? 0} GPU détecté(s)`
+        ? `${result.build ?? 'Version inconnue'} · ${result.gpus == null ? 'Démarrage vérifié' : result.gpus + ' GPU détecté(s)'}`
         : result.message ?? 'Contrôle en échec.';
     } catch (e) {
       diagnostics[name] = message(e);
@@ -115,12 +121,14 @@
       <div class="driver">
         <div>
           <strong>{driverName(d.name)}</strong>
-          <span class="muted"> · {states[d.status]}</span>
-          {#if d.name === 'llama.cpp' && info.build}<span> · {info.build}</span>{/if}
+          <span class="muted"> · {d.installable && !d.installed ? 'À installer' : states[d.status]}</span>
+          {#if d.in_use && info.build}<span> · {info.build}</span>{/if}
           {#if d.name === 'maxwell'}<p class="hint">Réservé aux modèles maxwell-moe.</p>{/if}
           {#if diagnostics[d.name]}<p class="hint" role="status">{diagnostics[d.name]}</p>{/if}
         </div>
-        {#if d.installed}
+        {#if d.installable && !d.installed}
+          <Button size="sm" icon={Download} disabled={running || !!testing} onclick={() => installLocal(d.name)}>Installer</Button>
+        {:else if d.installed}
           <Button size="sm" variant="ghost" disabled={running || !!testing} onclick={() => diagnose(d.name)}>
             {testing === d.name ? 'Contrôle en cours…' : 'Contrôler'}
           </Button>
@@ -147,7 +155,7 @@
         {/if}
       </div>
     {/if}
-    <p class="hint">Les essais de QEngine, Strata et ik_llama.cpp nécessitent un banc GPU isolé. Leurs réglages sont dans <a href="#presets">Presets</a>.</p>
+    <p class="hint">Après installation, ouvrez <a href="#presets">Presets</a> et cliquez sur « Essayer ». EngineX vérifie la réponse et un appel d’outil avant d’autoriser les sessions avec ce moteur.</p>
   </Section>
 
   <Section title="Mise à jour automatique" text="Une nouvelle version n’est installée qu’au repos : 10 min sans requête.">
@@ -186,7 +194,7 @@
     {#if v.job}
       <div class="job">
         <p class="line">
-          {JOB_KIND[v.job.kind]}{v.job.tag && ['install', 'use', 'rollback', 'auto_update'].includes(v.job.kind) ? ` de ${v.job.tag}` : ''} :
+          {JOB_KIND[v.job.kind]}{v.job.tag && ['install', 'install_native', 'use', 'rollback', 'auto_update'].includes(v.job.kind) ? ` de ${v.job.tag}` : ''} :
           <span class:okc={v.job.step === 'done'} class:bad={v.job.step === 'failed'}>{JOB_STEP[v.job.step]}</span>
           {#if v.job.step === 'download' && v.job.total_bytes}<span class="muted num"> {octets(v.job.done_bytes)} / {octets(v.job.total_bytes)}</span>{/if}
         </p>

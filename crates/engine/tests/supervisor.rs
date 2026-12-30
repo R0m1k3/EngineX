@@ -18,6 +18,7 @@ fn sup(dir: &std::path::Path, port: u16, timeout: Duration) -> Supervisor {
 
 fn spec(bin: std::path::PathBuf, port: u16) -> LaunchSpec {
     LaunchSpec {
+        isolated_dir: None,
         bin,
         argv: vec![
             "-m".into(),
