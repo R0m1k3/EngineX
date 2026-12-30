@@ -30,6 +30,9 @@ const POLL: Duration = Duration::from_millis(500);
 const LOAD_POLL: Duration = Duration::from_millis(100);
 const TERM_GRACE: Duration = Duration::from_secs(5);
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// Un moteur sans SO_REUSEADDR peut laisser des connexions en TIME_WAIT pendant une minute.
+const PORT_WAIT: Duration = Duration::from_secs(75);
+pub const PORT_BUSY: &str = "Le port HTTP du moteur est encore occupé.";
 const VRAM_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
@@ -91,7 +94,9 @@ impl EngineState {
 /// Cause lisible d'un échec, tirée des dernières lignes de log.
 pub fn failure_cause(lines: &[String]) -> String {
     let all = lines.join("\n").to_ascii_lowercase();
-    if all.contains("cudamalloc failed") || all.contains("out of memory") {
+    if all.contains("couldn't bind http server socket") || all.contains("address already in use") {
+        PORT_BUSY.into()
+    } else if all.contains("cudamalloc failed") || all.contains("out of memory") {
         "VRAM insuffisante".into()
     } else if all.contains("unknown model architecture") {
         "architecture non prise en charge par cette version de llama.cpp".into()
@@ -239,12 +244,46 @@ impl Supervisor {
 
     /// Lance llama-server (après avoir arrêté le précédent). Rend la main dès
     /// que le processus tourne ; l'état passe ensuite seul à `Ready` ou `Failed`.
-    pub async fn start(&self, mut spec: LaunchSpec) -> Result<(), String> {
+    pub async fn start(&self, spec: LaunchSpec) -> Result<(), String> {
+        self.start_if(spec, || true).await
+    }
+
+    /// Ne pas lancer le processus si un arrêt a été demandé pendant la bascule.
+    pub async fn start_if(&self, mut spec: LaunchSpec, allowed: impl Fn() -> bool) -> Result<(), String> {
+        if !allowed() {
+            return Err("Arrêt demandé".into());
+        }
         let running = self.0.running.lock().await.is_some();
         if running && !self.stop(true).await {
             return Err("Arrêt du processus précédent non confirmé".into());
         }
         let generation = self.0.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let until = Instant::now() + PORT_WAIT;
+        let mut warned = false;
+        loop {
+            if !self.current(generation) || !allowed() {
+                return Err("Arrêt demandé".into());
+            }
+            // Tester l'écoute réelle sur loopback sans contacter un éventuel serveur tiers.
+            match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.port())).await {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    if Instant::now() >= until {
+                        return Err(PORT_BUSY.into());
+                    }
+                    if !warned {
+                        self.log_line(format!("[enginex] attente du port local {}", self.port()));
+                        warned = true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(e) => return Err(format!("Vérification du port local impossible ({e})")),
+            }
+        }
+        let mut running = self.0.running.lock().await;
+        if !self.current(generation) || !allowed() || running.is_some() {
+            return Err("Chargement interrompu".into());
+        }
         self.0.logs.lock().expect("logs").clear();
         let known = self.0.no_spec.lock().expect("repli").get(&Self::key(&spec)).cloned();
         let mut fell_back = None;
@@ -260,7 +299,7 @@ impl Supervisor {
         *self.0.fell_back.lock().expect("repli") = fell_back;
         let r = self.spawn_child(&spec)?;
         let pid = r.pid;
-        *self.0.running.lock().await = Some(r);
+        *running = Some(r);
         self.0.state.send_replace(EngineState::Starting {
             preset_id: spec.preset_id,
             progress: 0,

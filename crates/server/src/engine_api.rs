@@ -311,9 +311,17 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
     *state.0.probe.lock().expect("sonde") = None;
     state
         .supervisor()
-        .start(spec)
+        .start_if(spec, || {
+            !state.0.stop_pending.load(Ordering::SeqCst) && epoch == *state.0.stop_epoch.borrow()
+        })
         .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?;
+        .map_err(|e| {
+            if e == enginex_engine::supervisor::PORT_BUSY {
+                ApiError::EngineStopped(e)
+            } else {
+                ApiError::Internal(anyhow::anyhow!(e))
+            }
+        })?;
     *state.0.loaded.lock().expect("preset") = Some(p);
     state.0.reload.store(false, Ordering::SeqCst);
     state.queue().note_launch(id, parallel);

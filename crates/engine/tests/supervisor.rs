@@ -208,3 +208,46 @@ async fn non_utf8_log_lines_do_not_stop_the_pump() {
     }
     s.stop(false).await;
 }
+
+#[tokio::test]
+async fn waits_for_previous_listener_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let previous = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let s = sup(dir.path(), port, Duration::from_secs(10));
+    let launch = s.start(spec(common::fake_bin(), port));
+    tokio::pin!(launch);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(350), &mut launch)
+            .await
+            .is_err()
+    );
+    assert_eq!(s.state(), EngineState::Stopped);
+    drop(previous);
+    launch.await.unwrap();
+    until(&s, |st| matches!(st, EngineState::Ready { .. })).await;
+    assert!(s.stop(false).await);
+}
+
+#[tokio::test]
+async fn stop_during_port_wait_prevents_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let previous = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let s = sup(dir.path(), port, Duration::from_secs(10));
+    let launch = s.start(spec(common::fake_bin(), port));
+    tokio::pin!(launch);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut launch)
+            .await
+            .is_err()
+    );
+    assert!(s.stop(false).await);
+    drop(previous);
+    assert!(launch.await.is_err());
+    assert_eq!(s.state(), EngineState::Stopped);
+    assert_eq!(
+        enginex_engine::supervisor::failure_cause(&["couldn't bind HTTP server socket".into()]),
+        enginex_engine::supervisor::PORT_BUSY
+    );
+}
