@@ -250,12 +250,8 @@ async fn topic_empty(state: &AppState, t: &TopicInfo) -> Result<bool, ApiError> 
     if n != 0 {
         return Ok(false);
     }
-    // Le dossier géré reste après suppression de la dernière session.
-    // rmdir refuse un lien, un fichier ou un dossier qui contient encore des données.
-    match std::fs::remove_dir(t.dir.join("sessions")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Ok(false),
+    if !crate::wsfiles::remove_empty_sessions(t.dir.clone()).await? {
+        return Ok(false);
     }
     Ok(dir_empty(&t.dir))
 }

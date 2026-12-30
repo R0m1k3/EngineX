@@ -638,6 +638,47 @@ pub async fn delete(State(state): State<AppState>, ApiJson(b): ApiJson<PathsBody
     Ok(Json(json!({"deleted": n})))
 }
 
+/// Après un arrêt pendant une suppression, un dossier de travail vide
+/// peut subsister sans ligne en base. Ne jamais effacer son contenu ni suivre
+/// de lien. Seul le noyau décide si chaque rmdir est possible.
+pub(crate) async fn remove_empty_sessions(topic: PathBuf) -> Result<bool, ApiError> {
+    blocking(move || {
+        let root = match open_root(&topic) {
+            Ok(root) => root,
+            Err(e) => return Ok(e.kind() == std::io::ErrorKind::NotFound),
+        };
+        let dir = match open_beneath(&root, "sessions", libc::O_DIRECTORY | libc::O_RDONLY) {
+            Ok(dir) => dir,
+            Err(e) => return Ok(e.kind() == std::io::ErrorKind::NotFound),
+        };
+        let entries = files::list_dir(dir.try_clone().map_err(io_err)?)?;
+        let generated = |name: &str| {
+            name.len() == 19
+                && name.rsplit_once('-').is_some_and(|(date, id)| {
+                    id.len() == 8
+                        && id.bytes().all(|c| c.is_ascii_hexdigit())
+                        && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+                })
+        };
+        if !entries
+            .iter()
+            .all(|e| e["kind"] == "dir" && e["name"].as_str().is_some_and(generated))
+        {
+            return Ok(false);
+        }
+        for entry in entries {
+            let name = cstr(entry["name"].as_str().expect("nom vérifié")).map_err(io_err)?;
+            // SAFETY: descripteur du parent ouvert sans suivre de lien, nom simple et terminé par NUL.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                return Ok(false);
+            }
+        }
+        // SAFETY: le dossier du topic reste ouvert et le nom est constant.
+        Ok(unsafe { libc::unlinkat(root.as_raw_fd(), c"sessions".as_ptr(), libc::AT_REMOVEDIR) } == 0)
+    })
+    .await
+}
+
 /// Le dossier « sessions » d'un topic ne doit jamais être suivi si un
 /// lien l'a remplacé. Seule l'absence du dossier est un succès sans action.
 pub(crate) async fn remove_session_folder(topic: PathBuf, name: String) -> Result<(), ApiError> {

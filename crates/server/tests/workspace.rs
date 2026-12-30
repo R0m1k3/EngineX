@@ -99,3 +99,34 @@ async fn delete_after_last_session_only_removes_an_empty_sessions_directory() {
     assert_eq!(e.send("DELETE", &path, json!({})).await.status, 200);
     assert!(!dir.parent().unwrap().exists());
 }
+
+#[tokio::test]
+async fn orphan_session_after_shutdown_must_be_empty_and_never_a_link() {
+    let e = env().await;
+    let sid = new_session(&e, "auto").await;
+    let session = format!("/api/sessions/{sid}");
+    let info = e.get(&session).await.body;
+    let tid = info["session"]["topic_id"].as_i64().unwrap();
+    let path = format!("/api/topics/{tid}");
+    let parent = e
+        .dir
+        .path()
+        .join("data/workspace/projects/general/topics/inbox/sessions");
+    let orphan = parent.join("2026-12-30-3dc618d1");
+    assert_eq!(e.send("DELETE", &session, json!({})).await.status, 200);
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("note"), "à garder").unwrap();
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 409);
+    assert_eq!(std::fs::read_to_string(orphan.join("note")).unwrap(), "à garder");
+    std::fs::remove_file(orphan.join("note")).unwrap();
+    std::fs::remove_dir(&orphan).unwrap();
+    std::os::unix::fs::symlink(e.dir.path(), &orphan).unwrap();
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 409);
+    assert!(orphan.is_symlink());
+    std::fs::remove_file(&orphan).unwrap();
+    std::fs::create_dir(parent.join("personnel")).unwrap();
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 409);
+    std::fs::rename(parent.join("personnel"), &orphan).unwrap();
+    assert_eq!(e.send("DELETE", &path, json!({})).await.status, 200);
+    assert!(!parent.exists());
+}
