@@ -92,6 +92,8 @@ pub(crate) struct Inner {
     pub queue: crate::queue::Queue,
     /// Fil de notifications, push web, webhooks.
     pub feed: crate::feed::Feed,
+    /// Relevés de la machine, pour expliquer un arrêt brutal.
+    pub blackbox: crate::blackbox::BlackBox,
     /// Fin de la dernière requête `/v1` (ms Unix ; 0 = jamais).
     pub last_done_ms: AtomicI64,
     pub auto: crate::autoupdate::AutoState,
@@ -181,6 +183,7 @@ impl AppState {
             v1_abort: tokio::sync::watch::channel(0).0,
             queue: Default::default(),
             feed: Default::default(),
+            blackbox: Default::default(),
             last_done_ms: AtomicI64::new(0),
             auto: Default::default(),
             app: Default::default(),
@@ -302,6 +305,7 @@ impl AppState {
         crate::skills::boot(self)?;
         crate::sandboxes::boot(self).await?;
         crate::engine_api::measure_vram_others(self).await;
+        crate::blackbox::open(self).await;
         crate::engine_api::boot(self).await?;
         crate::models::boot(self).await?;
         crate::crons::spawn(self);

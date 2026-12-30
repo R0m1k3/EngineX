@@ -63,8 +63,8 @@ async fn venus_preset_requires_qengine_and_qualification() {
     let p = &e.get("/api/presets").await.body[0];
     assert_eq!(p["engine"], "qengine");
     assert_eq!(p["qengine_only"], true);
-    assert_eq!(p["settings"]["ctx"], 32768);
-    assert_eq!(p["driver_options"]["qengine"]["ctx"], 32768);
+    assert_eq!(p["settings"]["ctx"], 65536);
+    assert_eq!(p["driver_options"]["qengine"]["ctx"], 65536);
     assert_eq!(p["default"], false);
     assert!(p["unavailable"].is_string());
     let path = format!("/api/presets/{id}");

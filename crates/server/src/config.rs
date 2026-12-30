@@ -30,6 +30,8 @@ pub struct Timings {
     pub app_check: Duration,
     /// Retenue maximale des départs de fond quand une mise à jour attend.
     pub background_hold: Duration,
+    /// Période de la boîte noire pendant un calcul.
+    pub blackbox: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +155,7 @@ impl Default for Timings {
             app_trial: Duration::from_secs(60),
             app_check: Duration::from_secs(6 * 3600),
             background_hold: Duration::from_secs(30 * 60),
+            blackbox: crate::blackbox::PERIOD,
         }
     }
 }

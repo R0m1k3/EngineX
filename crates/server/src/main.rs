@@ -180,6 +180,7 @@ async fn shutdown_signal(state: AppState) {
         }
     }
     tracing::info!("arrêt demandé");
+    enginex_server::blackbox::close(&state);
     let forced = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(25)).await;

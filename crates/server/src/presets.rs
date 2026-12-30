@@ -200,8 +200,12 @@ async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let meta: GgufMeta = serde_json::from_str(&m.meta)?;
     if m.repo == crate::native::venus::REPO {
+        let options = crate::qengine::Options {
+            ctx: 65536,
+            ..Default::default()
+        };
         let mut settings = PresetSettings {
-            ctx: 32768,
+            ctx: options.ctx.into(),
             ..Default::default()
         };
         let inputs = SourceInputs {
@@ -218,9 +222,10 @@ async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>)
         let merged = sampling::merge(&inputs, true);
         settings.sampling = merged.values.clone();
         let t = now();
-        return Ok(sqlx::query_scalar("INSERT INTO presets (name,model_id,settings,sources,created_at,updated_at,external_engine) VALUES(?,?,?,?,?,?,'qengine') RETURNING id")
+        return Ok(sqlx::query_scalar("INSERT INTO presets (name,model_id,settings,sources,created_at,updated_at,external_engine,qengine_options) VALUES(?,?,?,?,?,?,'qengine',?) RETURNING id")
             .bind(name.unwrap_or_else(||"Agent-Venus 35B-A3B KF4".into())).bind(model_id)
-            .bind(serde_json::to_string(&settings)?).bind(serde_json::to_string(&merged)?).bind(t).bind(t).fetch_one(state.db()).await?);
+            .bind(serde_json::to_string(&settings)?).bind(serde_json::to_string(&merged)?).bind(t).bind(t)
+            .bind(serde_json::to_string(&options)?).fetch_one(state.db()).await?);
     }
     let inputs = read_sources(state, &m.repo, &meta).await;
     let merged = sampling::merge(&inputs, true);

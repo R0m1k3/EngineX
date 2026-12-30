@@ -6,7 +6,7 @@
 use std::{path::Path, process::Stdio, sync::LazyLock, time::Duration};
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 pub const CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -233,6 +233,58 @@ pub async fn read_gpus(bin: &Path) -> Result<Vec<Gpu>, String> {
     Ok(parse_nvidia_smi(&out))
 }
 
+/// Charge d'une carte à un instant. Ce que le pilote ne donne pas vaut `None`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct GpuLoad {
+    pub index: i64,
+    pub name: String,
+    pub used_mib: i64,
+    pub temp_c: Option<i64>,
+    pub watts: Option<f64>,
+    pub limit_watts: Option<f64>,
+    pub busy_percent: Option<i64>,
+    /// Lien PCIe du moment, par exemple `4.0 x8` ; il ralentit au repos.
+    pub link: Option<String>,
+}
+
+const LOAD_QUERY: &str = "--query-gpu=index,name,memory.used,temperature.gpu,power.draw,power.limit,utilization.gpu,\
+                          pcie.link.gen.current,pcie.link.width.current";
+
+pub fn parse_gpu_loads(out: &str) -> Vec<GpuLoad> {
+    out.lines()
+        .filter_map(|line| {
+            let p: Vec<&str> = line.split(',').map(str::trim).collect();
+            let [index, name, used, temp, watts, limit, busy, generation, width] = p[..] else {
+                return None;
+            };
+            let n = |s: &str| s.parse::<i64>().ok();
+            let w = |s: &str| s.parse::<f64>().ok();
+            Some(GpuLoad {
+                index: n(index)?,
+                name: name.to_string(),
+                used_mib: n(used).unwrap_or(0),
+                temp_c: n(temp),
+                watts: w(watts),
+                limit_watts: w(limit),
+                busy_percent: n(busy),
+                link: n(generation).zip(n(width)).map(|(g, w)| format!("{g}.0 x{w}")),
+            })
+        })
+        .collect()
+}
+
+/// Puissance, température et lien PCIe des cartes. L'erreur garde les mots de
+/// nvidia-smi : une carte sortie du bus s'y lit.
+pub async fn read_gpu_loads(bin: &Path) -> Result<Vec<GpuLoad>, String> {
+    let (code, out) = run(bin, &[LOAD_QUERY, "--format=csv,noheader,nounits"], true, None).await?;
+    let loads = parse_gpu_loads(&out);
+    if code != 0 || loads.is_empty() {
+        return Err(diag_summary(code, &out));
+    }
+    Ok(loads)
+}
+
 /// Relevé GPU gardé `GPU_TTL` : l'interface interroge l'état du moteur
 /// toutes les quelques secondes, génération comprise, et plusieurs onglets
 /// ou vues le font en même temps. Un seul `nvidia-smi` à la fois.
@@ -401,6 +453,20 @@ mod tests {
         assert_eq!(g[0].temp_c, 38);
         assert_eq!(g[0].driver, "595.84");
         assert_eq!((g[1].used_mib, g[1].temp_c), (0, 0));
+    }
+
+    #[test]
+    fn gpu_loads_keep_what_the_driver_gives() {
+        let out = "0, NVIDIA GeForce RTX 5060 Ti, 14974, 68, 171.52, 180.00, 99, 4, 8\r\n\
+                   1, NVIDIA GeForce RTX 3060, 11085, 74, [N/A], [Not Supported], [N/A], 3, [N/A]\n\
+                   Unable to determine the device handle for GPU1\n";
+        let g = parse_gpu_loads(out);
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].watts, g[0].limit_watts), (Some(171.52), Some(180.0)));
+        assert_eq!((g[0].temp_c, g[0].busy_percent), (Some(68), Some(99)));
+        assert_eq!(g[0].link.as_deref(), Some("4.0 x8"));
+        assert_eq!((g[1].watts, g[1].limit_watts, g[1].busy_percent), (None, None, None));
+        assert_eq!((g[1].used_mib, g[1].temp_c, g[1].link.clone()), (11085, Some(74), None));
     }
 
     #[test]

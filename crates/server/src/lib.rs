@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod auth;
 pub mod autoupdate;
 pub mod bench;
+pub mod blackbox;
 pub mod board;
 pub mod bridge;
 pub mod browser;

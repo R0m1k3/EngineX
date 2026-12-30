@@ -57,8 +57,23 @@ export interface Gpu {
   driver: string;
 }
 
+/** Carte pendant un relevé de la boîte noire ; `null` : le pilote ne le donne pas. */
+export interface GpuLoad {
+  index: number;
+  name: string;
+  used_mib: number;
+  temp_c: number | null;
+  watts: number | null;
+  limit_watts: number | null;
+  busy_percent: number | null;
+  link: string | null;
+}
+export interface Reading { at: number; doing: string; preset: string | null; ram_mib: number | null; cards: GpuLoad[]; error: string | null }
+
 export interface SystemInfo {
   measured_at: number | null;
+  readings: Reading[];
+  last_stop: { host: boolean; readings: Reading[] } | null;
   version: string;
   uptime_s: number;
   llama: { bin: string; version: string | null; devices: Device[]; error: string | null } | null;

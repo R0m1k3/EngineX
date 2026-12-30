@@ -157,6 +157,7 @@ pub async fn system(
         None => (Vec::new(), None),
     };
     drop(cache);
+    let (readings, last_stop) = crate::blackbox::view(&state);
     Ok(Json(serde_json::json!({
         "measured_at":measured_at,
         "version": env!("CARGO_PKG_VERSION"),
@@ -166,6 +167,8 @@ pub async fn system(
         "llama_origin": origin,
         "gpus": gpus,
         "gpus_error": gpus_error,
+        "readings": readings,
+        "last_stop": last_stop,
     })))
 }
 

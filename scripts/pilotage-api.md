@@ -45,6 +45,12 @@ Dupliquez le preset, choisissez le moteur puis enregistrez. Quand `trial_ready` 
 - Pour régler les prochains fils, lisez `GET /api/settings/sessions`, modifiez `harness` et renvoyez les réglages par PUT. Un fil existant conserve son harnais. Un nouveau fil accepte aussi `harness` sur `POST /api/sessions`. Les valeurs sont `codex`, `mini-swe-agent` et `openhands`. Les deux SDK expérimentaux nécessitent le mode automatique.
 - Pour comparer les trois harnais, lancez à tour de rôle `POST /api/bench/runs` avec par exemple `{"preset_id":9,"harness":"codex","cases":["bugfix"],"skills":false}`. Suivez `GET /api/bench/runs/{id}` et contrôlez le verdict de chaque exercice. Pour arrêter la série, utilisez `POST /api/bench/runs/{id}/stop`.
 
+## Comprendre un arrêt brutal
+
+`GET /api/system` renvoie `readings`, les 40 derniers relevés de la machine : tâche en cours (`turn`, `load` ou `idle`), preset, RAM libre et, pour chaque carte, mémoire occupée, température, puissance, occupation et lien PCIe. Un relevé est pris toutes les 3 secondes pendant une réponse ou un chargement, toutes les minutes au repos. EngineX les écrit au fur et à mesure dans `blackbox.json`, dans son dossier de données.
+
+Si la machine ou EngineX s’arrête sans prévenir, le démarrage suivant le signale dans les notifications avec le dernier relevé. `last_stop` garde alors tous les relevés d’avant l’arrêt. `host` vaut vrai si la machine a redémarré, faux si seul EngineX s’est arrêté. Un arrêt demandé laisse `last_stop` à `null`. Ces relevés montrent ce que faisait la machine. Ils ne prouvent pas la cause : regardez aussi le journal système de l’hôte.
+
 ## Suivre une suppression
 
 `POST /api/sessions/{id}/deletion` supprime définitivement le fil et son dossier. Une session en cours de travail est protégée. La réponse 202 confirme la prise en charge. Interrogez ensuite `GET /api/sessions/{id}/deletion` jusqu’à `done` ou `failed`. Les étapes intermédiaires sont `waiting`, `stopping` et `cleaning`. Le serveur poursuit le travail si le navigateur se déconnecte. Le suivi est en mémoire. Après un redémarrage, vérifiez directement la présence du fil. Le DELETE historique attend la fin de la suppression.

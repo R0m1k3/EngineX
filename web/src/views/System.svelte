@@ -59,6 +59,12 @@
   const rows = $derived<GaugeRow[]>(
     (info?.gpus ?? []).map((g) => ({ label: `GPU${g.index}`, sub: g.name, total_mib: g.total_mib, used_mib: g.used_mib })),
   );
+  // Dernier relevé de la boîte noire : toutes les 3 s pendant un calcul.
+  const watts = (index: number) => {
+    const c = info?.readings.at(-1)?.cards.find((c) => c.index === index);
+    if (c?.watts == null) return 'non donnée';
+    return c.limit_watts == null ? `${Math.round(c.watts)} W` : `${Math.round(c.watts)} / ${Math.round(c.limit_watts)} W`;
+  };
   const uptime = (s: number) => {
     const m = Math.floor(s / 60);
     return m < 60 ? `${m} min` : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} j ${Math.floor((m % 1440) / 60)} h`;
@@ -88,7 +94,7 @@
         {:else if rows.length}
           <Gauge {rows} size="md" />
           <table class="tbl-gpu">
-            <thead><tr><th>Carte</th><th class="r">Utilisée</th><th class="r">Libre</th><th class="r">Température</th><th>Pilote</th></tr></thead>
+            <thead><tr><th>Carte</th><th class="r">Utilisée</th><th class="r">Libre</th><th class="r">Température</th><th class="r">Puissance</th><th>Pilote</th></tr></thead>
             <tbody>
               {#each info.gpus as g (g.index)}
                 <tr>
@@ -96,6 +102,7 @@
                   <td class="r num" data-l="Utilisée">{gb(g.used_mib)} / {gb(g.total_mib)} Go</td>
                   <td class="r num" data-l="Libre">{gb(Math.max(0, g.total_mib - g.used_mib))} Go</td>
                   <td class="r num" data-l="Température" class:hot={g.temp_c >= 80}>{g.temp_c} °C</td>
+                  <td class="r num" data-l="Puissance">{watts(g.index)}</td>
                   <td class="mono" data-l="Pilote">{g.driver}</td>
                 </tr>
               {/each}

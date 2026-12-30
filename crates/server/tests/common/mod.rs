@@ -352,6 +352,7 @@ pub fn test_timings() -> Timings {
         app_trial: Duration::from_millis(200),
         app_check: Duration::from_secs(3600),
         background_hold: Duration::from_millis(600),
+        blackbox: Duration::from_millis(50),
     }
 }
 
