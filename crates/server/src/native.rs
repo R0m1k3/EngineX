@@ -224,7 +224,17 @@ pub async fn prepare_venus(s: &AppState, cancel: &CancellationToken) -> anyhow::
     if present(s, venus::PACKAGE) {
         return Ok(());
     }
-    let _job = engine_api::begin_job(s, "install_native", venus::PACKAGE).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Un chargement ou un essai occupe le moteur : attendre son tour.
+    let _job = loop {
+        match engine_api::begin_job(s, "install_native", venus::PACKAGE) {
+            Ok(job) => break job,
+            Err(ApiError::JobRunning) => tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("installation annulée"),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            },
+            Err(e) => anyhow::bail!("{e}"),
+        }
+    };
     engine_api::set_job(s, |j| {
         j.total_bytes = venus::program_bytes();
         j.step = "download";
@@ -336,6 +346,23 @@ mod tests {
         assert!(destination("ncx", Path::new("/usr/bin/x")).is_none());
         assert!(destination("ikbin", Path::new("app/llama-server")).is_some());
         assert!(serde_json::from_value::<Request>(json!({"url":"https://example.org"})).is_err());
+    }
+    /// Valeur qui suit `flag` dans une commande.
+    fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == flag).map(|i| args[i + 1].as_str())
+    }
+    #[test]
+    fn qwen_profiles_draft_with_mtp_only_when_asked() {
+        let mut q = crate::qengine::Options::default();
+        let off = runtime::qwen_args(&q);
+        assert_eq!(after(&off, "--drafts"), Some("off"));
+        assert_eq!(after(&off, "--mtp-k"), Some("0"));
+        q.mtp = true;
+        let on = runtime::qwen_args(&q);
+        assert_eq!(after(&on, "--drafts"), Some("mtp"));
+        // Un « --mtp-k 0 » résiduel couperait les brouillons demandés.
+        assert_eq!(after(&on, "--mtp-k"), None);
+        assert_eq!(after(&on, "--kv-bits"), Some("8"));
     }
     #[test]
     fn structured_tool() {

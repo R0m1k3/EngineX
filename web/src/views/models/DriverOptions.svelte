@@ -59,6 +59,9 @@
       <Switch bind:checked={qe.original}>Projections en BF16</Switch>
     {:else}
       <Switch bind:checked={qe.kv4}>Cache KV sur 4 bits</Switch>
+      {#if preset.qengine_only || arch === 'qwen35'}
+        <Switch checked={!!qe.mtp} onchange={v => qe.mtp = v || undefined}>Brouillon MTP du modèle</Switch>
+      {/if}
     {/if}
   </div>
   {#if preset.qengine_only}
@@ -106,9 +109,11 @@
   h3 { margin: 20px 0 12px; font-size: 16px; }
   p, small { color: var(--muted); font-size: var(--fs-sm); font-weight: 400; }
   p { margin: 8px 0 0; }
+  p:last-of-type { margin-bottom: 16px; }
   small { display: block; margin-top: 2px; }
   .drivers, .fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); gap: 10px; margin-bottom: 10px; }
   .fields { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 16px; margin-top: 16px; }
+  .fields :global(.sw) { justify-content: flex-start; align-self: end; }
   button { display: flex; justify-content: flex-start; align-items: center; gap: 8px; padding: 10px; text-align: left; background: transparent; color: var(--text); border: 1px solid var(--line-strong); border-radius: 7px; min-height: 64px; }
   span { overflow-wrap: anywhere; min-width: 0; flex: 1; font-weight: 600; }
   button:hover, button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb,var(--accent) 10%, transparent); }

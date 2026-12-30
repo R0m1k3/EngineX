@@ -75,7 +75,7 @@
               <strong class="ell">{d.repo}</strong>
               <span class="file ell">{d.files[0]?.name}{d.files.length > 1 ? ` + ${d.files.length - 1}` : ''}</span>
             </div>
-            <Badge tone={tone[d.state]}>{label[d.state]}</Badge>
+            <Badge tone={d.held ? 'neutral' : tone[d.state]}>{d.held ? label.queued : label[d.state]}</Badge>
             <div class="acts">
               {#if d.state === 'running' || d.state === 'queued'}
                 <Button variant="ghost" icon={Pause} label="Pause" onclick={() => act(pauseDownload, d.id)} />
@@ -90,7 +90,8 @@
             tone={d.state === 'failed' ? 'danger' : d.state === 'paused' ? 'warn' : 'accent'} />
           <div class="meta num">
             <span>{octets(d.received_bytes)} / {octets(d.total_bytes)}</span>
-            {#if d.state === 'running'}<span>{octets(d.speed_bps)}/s, reste {eta(d)}</span>{/if}
+            {#if d.held}<span>Un modèle se charge depuis ce disque. Le téléchargement reprendra ensuite.</span>
+            {:else if d.state === 'running'}<span>{octets(d.speed_bps)}/s{#if d.speed_bps > 0}, reste {eta(d)}{/if}</span>{/if}
           </div>
           {#if d.error}<Note tone="danger">{jobError(d.error)}</Note>{/if}
           {#if d.state === 'done'}<p class="done"><a href="#models/presets">Preset créé : voir les presets</a></p>{/if}
@@ -110,11 +111,13 @@
   .names strong { font-weight: 600; }
   .file { color: var(--muted); font-family: var(--mono); font-size: var(--fs-code); }
   .acts { display: flex; gap: var(--s1); }
-  .meta { display: flex; justify-content: space-between; gap: var(--s3); color: var(--muted); font-size: var(--fs-sm); }
+  .meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px var(--s3); color: var(--muted); font-size: var(--fs-sm); }
   .done { margin: 0; font-size: var(--fs-sm); }
   @media (max-width: 767px) {
     .dl { padding: var(--s4); }
     .head { flex-wrap: wrap; }
+    .names { flex-basis: calc(100% - 28px); }
+    .acts { margin-left: auto; }
     .acts :global(.btn) { width: var(--touch); height: var(--touch); }
   }
 </style>

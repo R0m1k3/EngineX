@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 use enginex_hub::{
-    download::{DownloadError, enough_space, fetch_with, free_bytes},
+    download::{DownloadError, enough_space, fetch_with, fetch_yielding, free_bytes},
     hf::FileSpec,
 };
 use futures_util::StreamExt;
@@ -93,6 +93,23 @@ async fn file(Path(mode): Path<String>, State(s): State<Srv>, headers: HeaderMap
             } else {
                 StatusCode::OK
             };
+            (code, Body::from_stream(stream)).into_response()
+        }
+        // Débit limité, plages acceptées.
+        "trickle" => {
+            let code = if from > 0 {
+                StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
+            };
+            let stream = futures_util::stream::unfold(body, |mut rest| async move {
+                if rest.is_empty() {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let next = rest.split_off(rest.len().min(10_000));
+                Some((Ok::<_, std::io::Error>(rest), next))
+            });
             (code, Body::from_stream(stream)).into_response()
         }
         "slow" => {
@@ -268,6 +285,72 @@ async fn cancel() {
     )
     .await;
     assert_eq!(r, Err(DownloadError::Cancelled));
+}
+
+/// Un modèle qui se charge depuis le même disque passe d'abord : plus aucune
+/// écriture ni requête, puis reprise là où le fichier en était.
+#[tokio::test]
+async fn yields_the_disk_then_resumes() {
+    let (base, s) = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let part = dir.path().join("m.gguf.part");
+    let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (b, got, path) = (busy.clone(), seen.clone(), part.clone());
+    let task = tokio::spawn(async move {
+        fetch_yielding(
+            &reqwest::Client::new(),
+            &format!("{base}/f/trickle"),
+            &path,
+            &spec(sha(&data())),
+            &CancellationToken::new(),
+            &|n| got.lock().unwrap().push(n),
+            &|| b.load(Ordering::SeqCst),
+        )
+        .await
+    });
+    // Le chargement commence au milieu du fichier.
+    while !seen.lock().unwrap().iter().any(|n| *n > 0) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    busy.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (held, hits) = (std::fs::metadata(&part).unwrap().len(), s.hits.load(Ordering::SeqCst));
+    assert!(held > 0 && held < 300_000, "{held}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), held);
+    assert_eq!(s.hits.load(Ordering::SeqCst), hits);
+    // La progression reste publiée : la vitesse affichée retombe à zéro.
+    let n = seen.lock().unwrap().iter().filter(|n| **n == held).count();
+    assert!(n > 1, "{n}");
+    busy.store(false, Ordering::SeqCst);
+    assert_eq!(task.await.unwrap(), Ok(()));
+    assert_eq!(std::fs::read(&part).unwrap(), data());
+    assert_eq!(s.hits.load(Ordering::SeqCst), hits + 1);
+}
+
+#[tokio::test]
+async fn cancel_while_yielding() {
+    let (base, s) = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let t = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.cancel();
+    });
+    let r = fetch_yielding(
+        &reqwest::Client::new(),
+        &format!("{base}/f/ok"),
+        &dir.path().join("p"),
+        &spec(sha(&data())),
+        &token,
+        &|_| {},
+        &|| true,
+    )
+    .await;
+    assert_eq!(r, Err(DownloadError::Cancelled));
+    assert_eq!(s.hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -24,7 +24,7 @@ Le dépôt [Stableapy/Agent-Venus-35BA3B-KF4-QEngine](https://huggingface.co/Sta
 {"repo":"Stableapy/Agent-Venus-35BA3B-KF4-QEngine","quant":"KF4"}
 ```
 
-EngineX vérifie la taille et la somme SHA-256 de chaque fichier de la révision `2b637f6e`. Suivez le téléchargement dans `GET /api/downloads`. Le preset créé utilise QEngine avec un contexte de 32 768 jetons. Le modèle actif et le modèle par défaut restent inchangés. Pour contrôler le programme, envoyez `{"tag":"agent-venus-kf4"}` à `POST /api/engines/qengine/check`. Lancez ensuite « Essayer » au repos pour valider la génération de texte et un appel d’outil avant la première session. La vision est désactivée pour ce profil.
+EngineX vérifie la taille et la somme SHA-256 de chaque fichier de la révision `2b637f6e`. Suivez le téléchargement dans `GET /api/downloads`. Le champ `held` vaut vrai quand un modèle se charge depuis le même disque : le téléchargement laisse la place puis reprend seul au même octet. Le preset créé utilise QEngine avec un contexte de 32 768 jetons. Le modèle actif et le modèle par défaut restent inchangés. Pour contrôler le programme, envoyez `{"tag":"agent-venus-kf4"}` à `POST /api/engines/qengine/check`. Lancez ensuite « Essayer » au repos pour valider la génération de texte et un appel d’outil avant la première session. La vision est désactivée pour ce profil.
 
 ## Installer un moteur local
 
@@ -36,7 +36,7 @@ Pour Qwen3.8-27B, utilisez `POST /api/engines/qengine/install` avec `{"weights":
 
 Suivez `job` sur `GET /api/engine/versions`. Le téléchargement vérifie le SHA-256 de chaque fichier du catalogue intégré. Relancer la même installation reprend les poids interrompus. Le modèle chargé reste en service. Le contrôle `POST /api/engines/{nom}/check` avec `{}` vérifie le démarrage du programme. Il ne prouve pas qu’un modèle tient en mémoire.
 
-Dupliquez le preset, choisissez le moteur puis enregistrez. Quand `trial_ready` vaut vrai, lancez `POST /api/presets/{id}/try` au repos. Les GPU sont réservés et le modèle précédent est déchargé pendant la vérification. Vérifiez le retour du modèle initial et les champs `status`, `result.text_ok` et `result.tools_ok` dans `GET /api/engine/trials`. Seul un essai terminé avec les deux contrôles réussis autorise les sessions pour cette révision et cette version du moteur. Toute modification du preset impose un nouvel essai. Ces trois pilotes servent une conversation à la fois, sans vision. Pour QEngine, le contexte est dans `driver_options.qengine.ctx`.
+Dupliquez le preset, choisissez le moteur puis enregistrez. Quand `trial_ready` vaut vrai, lancez `POST /api/presets/{id}/try` au repos. Les GPU sont réservés et le modèle précédent est déchargé pendant la vérification. Vérifiez le retour du modèle initial et les champs `status`, `result.text_ok` et `result.tools_ok` dans `GET /api/engine/trials`. Seul un essai terminé avec les deux contrôles réussis autorise les sessions pour cette révision et cette version du moteur. Toute modification du preset impose un nouvel essai. Ces trois pilotes servent une conversation à la fois, sans vision. Pour QEngine, le contexte est dans `driver_options.qengine.ctx`. Avec Agent-Venus et Qwen3.8-27B, `driver_options.qengine.mtp` à vrai utilise la tête MTP du modèle pour proposer plusieurs jetons à la fois. Comparez la vitesse avec et sans avant de garder ce réglage.
 
 ## Modèle et harnais
 

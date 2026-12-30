@@ -5,7 +5,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{REPO, env, publish};
+use common::{REPO, VISION, env, env_with, publish};
 use serde_json::{Value, json};
 
 fn engine_state(v: &Value) -> &str {
@@ -451,4 +451,72 @@ async fn failed_restoration_keeps_candidate_measurements_without_qualifying() {
     assert_eq!(trials[0]["status"], "failed", "{trials}");
     assert!(trials[0]["error"].as_str().unwrap().contains("Impossible de rétablir"));
     assert!(trials[0]["result"]["load_ms"].is_number());
+}
+
+/// Installe le petit modèle de test et lance son chargement.
+async fn start_loading(e: &common::Env) {
+    let model = json!({"repo": REPO, "quant": "Q8_0"});
+    assert_eq!(e.send("POST", "/api/downloads", model).await.status, StatusCode::OK);
+    let id = e.until("/api/presets", |v| v[0]["id"].is_i64()).await[0]["id"].clone();
+    let load = e.send("POST", &format!("/api/presets/{id}/activate"), json!({})).await;
+    assert_eq!(load.status, StatusCode::OK, "{}", load.text);
+    e.until("/api/engine", |v| v["state"]["state"] == "starting").await;
+}
+
+/// Installer Agent-Venus prépare d'abord QEngine : pendant le chargement d'un
+/// modèle, l'installation attend le moteur au lieu d'échouer.
+#[tokio::test]
+async fn venus_install_waits_for_a_loading_model() {
+    let e = env_with("FAKE_LOAD_MS=4000").await;
+    // Ligne posée en base : l'API exigerait 46 Go libres sur la machine de test.
+    let repo = "Stableapy/Agent-Venus-35BA3B-KF4-QEngine";
+    let info = e.get(&format!("/api/hf/repo?repo={repo}")).await.body;
+    let row: i64 = sqlx::query_scalar(
+        "INSERT INTO downloads(repo,files,total_bytes,state,created_at,updated_at) VALUES(?,?,1,'paused',1,1) RETURNING id",
+    )
+    .bind(repo)
+    .bind(info["groups"][0]["files"].to_string())
+    .fetch_one(e.state.db())
+    .await
+    .unwrap();
+    start_loading(&e).await;
+    let path = format!("/api/downloads/{row}");
+    let go = e.send("POST", &format!("{path}/resume"), json!({})).await;
+    assert_eq!(go.status, StatusCode::OK, "{}", go.text);
+    let mine = |v: &serde_json::Value| v.as_array().unwrap().iter().find(|d| d["id"] == row).unwrap().clone();
+    e.until("/api/downloads", |v| mine(v)["state"] != "queued").await;
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let d = mine(&e.get("/api/downloads").await.body);
+    assert_eq!(d["state"], "running", "{d}");
+    // La pause reste possible pendant l'attente, sans gêner le chargement.
+    assert_eq!(
+        e.send("POST", &format!("{path}/pause"), json!({})).await.status,
+        StatusCode::OK
+    );
+    e.until("/api/engine", |v| v["state"]["state"] == "ready").await;
+    let d = mine(&e.get("/api/downloads").await.body);
+    assert_eq!(
+        (&d["state"], &d["error"]),
+        (&json!("paused"), &serde_json::Value::Null),
+        "{d}"
+    );
+}
+
+/// Un modèle qui se charge lit son disque en continu : un téléchargement vers
+/// ce disque attend la fin du chargement, puis reprend seul.
+#[tokio::test]
+async fn download_yields_the_disk_to_a_loading_model() {
+    let e = env_with("FAKE_LOAD_MS=3000").await;
+    start_loading(&e).await;
+
+    let second = json!({"repo": VISION, "quant": "Q8_0", "mmproj": "mmproj-test.gguf"});
+    assert_eq!(e.send("POST", "/api/downloads", second).await.status, StatusCode::OK);
+    let d = e.until("/api/downloads", |v| v[0]["held"] == true).await;
+    assert_eq!(d[0]["state"], "running");
+    assert_eq!(d[0]["received_bytes"], 0);
+    assert_eq!(e.get("/api/engine").await.body["state"]["state"], "starting");
+
+    let d = e.until("/api/downloads", |v| v[0]["state"] == "done").await;
+    assert_eq!(d[0]["held"], false);
+    assert_eq!(e.get("/api/engine").await.body["state"]["state"], "ready");
 }

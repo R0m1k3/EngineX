@@ -66,6 +66,8 @@ pub(crate) struct Inner {
     pub last_gen: Mutex<Option<serde_json::Value>>,
     /// Installation ou bascule de moteur en cours (ou la dernière terminée).
     pub loaded: Mutex<Option<crate::presets::PresetRow>>,
+    /// Disque (`st_dev`) des poids du dernier lancement.
+    pub weights_disk: Mutex<Option<u64>>,
     pub reload: AtomicBool,
     pub cancel_trial: tokio::sync::watch::Sender<u64>,
     pub trial: AtomicBool,
@@ -161,6 +163,7 @@ impl AppState {
             vram_others: Mutex::new(None),
             last_gen: Mutex::new(None),
             loaded: Mutex::new(None),
+            weights_disk: Mutex::new(None),
             reload: AtomicBool::new(false),
             cancel_trial: tokio::sync::watch::channel(0).0,
             trial: AtomicBool::new(false),

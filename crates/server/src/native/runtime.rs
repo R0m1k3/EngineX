@@ -156,6 +156,16 @@ fn ik_args(o: &crate::drivers::Ik, ctx: u64, model: &Path, port: u16) -> Vec<Str
     }
     args
 }
+/// Réglages communs aux profils Qwen3.8-27B et Agent-Venus de QEngine.
+pub(super) fn qwen_args(q: &crate::qengine::Options) -> Vec<String> {
+    let mut args = vec!["--kv-bits", if q.kv4 { "4" } else { "8" }, "--drafts"];
+    if q.mtp {
+        args.push("mtp");
+    } else {
+        args.extend(["off", "--mtp-k", "0"]);
+    }
+    args.into_iter().map(String::from).collect()
+}
 pub async fn spec(
     s: &AppState,
     p: &PresetRow,
@@ -256,8 +266,6 @@ pub async fn spec(
                 "0".into(),
                 "--metrics-port".into(),
                 "0".into(),
-                "--mtp-k".into(),
-                "0".into(),
                 "--think".into(),
                 "0".into(),
                 "--devices".into(),
@@ -267,13 +275,9 @@ pub async fn spec(
                 env.push(("FLASH_PAR".into(), "tp".into()));
             }
             if matches!(package, super::QWEN27 | super::venus::PACKAGE) {
-                args.extend([
-                    "--drafts".into(),
-                    "off".into(),
-                    "--kv-bits".into(),
-                    if q.kv4 { "4" } else { "8" }.into(),
-                ]);
+                args.extend(qwen_args(&q));
             } else {
+                args.extend(["--mtp-k".into(), "0".into()]);
                 for (key, value) in [
                     ("M5_GDP", if q.original { "bf16" } else { "int8" }),
                     // M5_KV imposé désactive le calcul automatique de la marge

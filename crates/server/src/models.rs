@@ -416,10 +416,14 @@ pub async fn list_downloads(State(state): State<AppState>) -> Result<Json<Value>
             Some((id, b)) if id == r.id && r.state == "running" => (b, speed),
             _ => (r.received_bytes.max(0) as u64, 0),
         };
+        // En cours, mais le disque sert au chargement d'un modèle.
+        let held = r.state == "running"
+            && stores::root(state.config(), r.store.as_deref())
+                .is_ok_and(|d| crate::engine_api::loading_from(&state, crate::engine_api::disk_of(&d)));
         out.push(json!({
             "id": r.id, "repo": r.repo, "files": files, "mmproj": r.mmproj,
             "received_bytes": received, "total_bytes": r.total_bytes, "state": r.state,
-            "error": r.error, "speed_bps": speed, "store": r.store,
+            "error": r.error, "speed_bps": speed, "store": r.store, "held": held,
         }));
     }
     Ok(Json(Value::Array(out)))
@@ -717,6 +721,8 @@ async fn download_files(state: &AppState, row: &DownloadRow, token: &Cancellatio
             return Err(DownloadError::Io("qengine_install".into()));
         }
     }
+    let disk = crate::engine_api::disk_of(dir);
+    let hold = || crate::engine_api::loading_from(state, disk);
     let mut done: u64 = 0;
     for f in &files {
         let dest =
@@ -744,7 +750,8 @@ async fn download_files(state: &AppState, row: &DownloadRow, token: &Cancellatio
         } else {
             state.0.hf.file_url(&row.repo, &f.name)
         };
-        download::fetch(&state.0.http, &url, &part, f, token, &|n| q.progress(row.id, base + n)).await?;
+        let progress = |n| q.progress(row.id, base + n);
+        download::fetch_yielding(&state.0.http, &url, &part, f, token, &progress, &hold).await?;
         tokio::fs::rename(&part, &dest).await?;
         done += f.size;
         let _ = sqlx::query("UPDATE downloads SET received_bytes = ?, updated_at = ? WHERE id = ?")

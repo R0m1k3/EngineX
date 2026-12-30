@@ -121,8 +121,13 @@ pub fn render(model: &str, ctx: u64, reserve: u64, base_url: &str, mcp: Option<&
 
 pub async fn codex_config(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let id = presets::active_id(&state).await?.ok_or(ApiError::NoActivePreset)?;
-    let p = presets::preset(&state, id).await?;
-    let s: PresetSettings = serde_json::from_str(&p.settings)?;
+    // Même lecture que pour les sessions : le contexte de QEngine se règle
+    // à part de celui du GGUF.
+    let p = crate::v1::preset_info(&state, id)
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.message)))?
+        .ok_or(ApiError::NoActivePreset)?;
+    let s = p.settings;
     let base_url = format!("{}/v1", origin(&state, &headers));
     Ok(Json(json!({
         "base_url": base_url,

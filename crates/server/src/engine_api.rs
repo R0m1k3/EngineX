@@ -309,6 +309,12 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
         return Err(ApiError::EngineNotReady);
     }
     *state.0.probe.lock().expect("sonde") = None;
+    // Un moteur natif peut lire ses propres poids plutôt que le GGUF.
+    let own = spec.argv.iter().position(|a| a == "--model");
+    let weights = own
+        .and_then(|i| spec.argv.get(i + 1))
+        .map_or(model.as_path(), Path::new);
+    *state.0.weights_disk.lock().expect("disque") = disk_of(weights);
     state
         .supervisor()
         .start_if(spec, || {
@@ -326,6 +332,20 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
     state.0.reload.store(false, Ordering::SeqCst);
     state.queue().note_launch(id, parallel);
     Ok(())
+}
+
+/// Disque où se trouve `path` (`None` s'il n'existe pas).
+pub(crate) fn disk_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| m.dev())
+}
+
+/// Un modèle se charge depuis ce disque. Deux flux sur un même disque dur se
+/// ralentissent de plus de moitié (mesuré : 26 % → 12 % en cinq minutes).
+pub(crate) fn loading_from(state: &AppState, disk: Option<u64>) -> bool {
+    matches!(state.supervisor().state(), EngineState::Starting { .. })
+        && disk.is_some()
+        && *state.0.weights_disk.lock().expect("disque") == disk
 }
 
 /// Attend la fin du chargement : `true` si prêt.

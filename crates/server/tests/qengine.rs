@@ -79,3 +79,28 @@ async fn qengine_bench_preserves_live_engine_and_rejects_bad_profiles() {
     assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], a);
     assert_eq!(enginex_server::presets::default_id(&e.state).await.unwrap(), Some(a));
 }
+
+/// L'extrait pour un Codex installé hors d'EngineX annonce le contexte de
+/// QEngine, pas celui que le preset garde pour llama.cpp.
+#[tokio::test]
+async fn codex_config_announces_the_qengine_context() {
+    let e = common::env().await;
+    let loaded = common::make_active_preset(&e).await;
+    let copy = json!({"from":loaded,"name":"QEngine"});
+    let id = e.send("POST", "/api/presets", copy).await.body["id"].as_i64().unwrap();
+    let stop = e.send("POST", "/api/engine/stop", json!({})).await;
+    assert_eq!(stop.status, 200, "{}", stop.text);
+    sqlx::query("UPDATE presets SET external_engine='qengine', qengine_options='{\"ctx\":131072}' WHERE id=?")
+        .bind(id)
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR REPLACE INTO settings(key,value) VALUES('preset.active',?)")
+        .bind(id.to_string())
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let r = e.get("/api/codex-config").await;
+    let toml = r.body["toml"].as_str().expect(&r.text);
+    assert!(toml.contains("model_context_window = 131072"), "{toml}");
+}

@@ -95,6 +95,8 @@ pub async fn matches_file(path: &Path, spec: &FileSpec, token: &CancellationToke
 
 enum Attempt {
     Done,
+    /// Arrêt volontaire : le disque sert au chargement d'un modèle.
+    Held,
     Retry(String),
 }
 
@@ -107,6 +109,23 @@ pub async fn fetch(
     progress: &(dyn Fn(u64) + Send + Sync),
 ) -> Result<(), DownloadError> {
     fetch_with(client, url, part, spec, cancel, progress, &DELAYS).await
+}
+
+/// Entre deux lectures de `hold` pendant une mise en attente.
+const HOLD_POLL: Duration = Duration::from_millis(250);
+
+/// `fetch` qui laisse le disque tant que `hold` est vrai : la connexion est
+/// fermée, le fichier partiel gardé, et la suite reprend par plage.
+pub async fn fetch_yielding(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    spec: &FileSpec,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    hold: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), DownloadError> {
+    fetch_loop(client, url, part, spec, cancel, progress, &DELAYS, STALL, hold).await
 }
 
 /// Sans un octet reçu pendant ce délai, l'essai est abandonné et repris
@@ -138,6 +157,21 @@ pub async fn fetch_stall(
     delays: &[Duration],
     stall: Duration,
 ) -> Result<(), DownloadError> {
+    fetch_loop(client, url, part, spec, cancel, progress, delays, stall, &|| false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_loop(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    spec: &FileSpec,
+    cancel: &CancellationToken,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    delays: &[Duration],
+    stall: Duration,
+    hold: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<(), DownloadError> {
     let mut hasher = Sha256::new();
     let mut have = rehash(part, &mut hasher).await?;
     if have > spec.size {
@@ -148,9 +182,29 @@ pub async fn fetch_stall(
     progress(have);
     let mut tries = 0usize;
     while have < spec.size {
+        while hold() {
+            progress(have);
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+                _ = tokio::time::sleep(HOLD_POLL) => {}
+            }
+        }
         let before = have;
-        match attempt(client, url, part, spec, cancel, progress, &mut hasher, &mut have, stall).await? {
-            Attempt::Done => {}
+        match attempt(
+            client,
+            url,
+            part,
+            spec,
+            cancel,
+            progress,
+            &mut hasher,
+            &mut have,
+            stall,
+            hold,
+        )
+        .await?
+        {
+            Attempt::Done | Attempt::Held => {}
             Attempt::Retry(why) => {
                 // Les essais ne comptent que s'ils n'apportent rien : un gros
                 // fichier sur une ligne qui coupe finit par arriver.
@@ -186,6 +240,7 @@ async fn attempt(
     hasher: &mut Sha256,
     have: &mut u64,
     stall: Duration,
+    hold: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Attempt, DownloadError> {
     let mut req = client.get(url).header(reqwest::header::ACCEPT_ENCODING, "identity");
     if *have > 0 {
@@ -262,6 +317,10 @@ async fn attempt(
                 if last.elapsed() >= Duration::from_millis(250) {
                     progress(*have);
                     last = Instant::now();
+                }
+                if hold() {
+                    f.flush().await?;
+                    return Ok(Attempt::Held);
                 }
             }
         }

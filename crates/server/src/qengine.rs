@@ -15,6 +15,10 @@ pub struct Options {
     pub(crate) ctx: u32,
     pub(crate) original: bool,
     pub(crate) kv4: bool,
+    /// Brouillons de la tête MTP (profils Qwen). Omis quand il est faux :
+    /// la version précédente refuserait ce champ après un retour arrière.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) mtp: bool,
 }
 
 impl Default for Options {
@@ -25,6 +29,7 @@ impl Default for Options {
             ctx: 32768,
             original: false,
             kv4: false,
+            mtp: false,
         }
     }
 }
@@ -82,4 +87,20 @@ pub async fn download(
         script,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Options;
+
+    /// Les versions précédentes refusent un champ inconnu : sans MTP, le
+    /// réglage enregistré doit rester lisible après un retour arrière.
+    #[test]
+    fn mtp_is_stored_only_when_enabled() {
+        let mut o = Options::default();
+        assert!(serde_json::to_value(&o).unwrap().get("mtp").is_none());
+        o.mtp = true;
+        let saved = serde_json::to_string(&o).unwrap();
+        assert!(serde_json::from_str::<Options>(&saved).unwrap().mtp);
+    }
 }
