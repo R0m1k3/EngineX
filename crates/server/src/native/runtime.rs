@@ -253,7 +253,11 @@ pub async fn spec(
             ]);
             for (key, value) in [
                 ("M5_GDP", if q.original { "bf16" } else { "int8" }),
-                ("M5_KV", "ram"),
+                // M5_KV imposé désactive le calcul automatique de la marge
+                // des experts sur deux cartes. Une seule conversation ici.
+                ("M5_ROWS", "8"),
+                ("M5_KV_CACHE_ROWS", "4096"),
+                ("M5_OWN_FFN", "0"),
                 ("QE_FETCH_ASSETS", "0"),
                 ("QE_MAX_SEQS", "1"),
                 ("QE_READ_AHEAD", "0"),
@@ -261,6 +265,7 @@ pub async fn spec(
             ] {
                 env.push((key.into(), value.into()))
             }
+            env.push(("M5_KV_RAM_TOKENS".into(), q.ctx.to_string()));
             cards(q.primary, q.secondary)
         }
         _ => return Err(ApiError::BadRequest),
@@ -277,7 +282,15 @@ pub async fn spec(
         bin: program(&dir, name),
         isolated_dir: Some(dir),
         argv: args,
-        model_bytes: bytes,
+        model_bytes: if name == "qengine" {
+            super::CATALOG[name]
+                .iter()
+                .filter(|a| a.kind == "weights")
+                .map(|a| a.size)
+                .sum()
+        } else {
+            bytes
+        },
         preset_id: p.id,
         env,
         fallback_argv: None,

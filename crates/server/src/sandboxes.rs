@@ -99,7 +99,7 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
         }
     };
     let _ = sb.instance.set(instance.clone());
-    let backend = make_backend(state).await;
+    let backend = prepare_backend(state).await;
     if let Err(e) = &backend {
         tracing::error!("sessions désactivées : {e}");
         // Docker pas encore là (EngineX démarré avant le relais, au
@@ -111,7 +111,6 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
     }
     *sb.backend.write().expect("verrou") = Some(backend);
     // Nettoyage : sandboxes de cette instance, clés internes, tours en cours.
-    clean_leftovers(state).await;
     sqlx::query("DELETE FROM api_keys WHERE internal = 1")
         .execute(state.db())
         .await?;
@@ -188,16 +187,30 @@ async fn make_backend(state: &AppState) -> Result<Arc<Backend>, String> {
     }
 }
 
+// Docker peut mettre plusieurs minutes à répondre sous charge. Ne pas
+// bloquer le démarrage du moteur. Aucune nouvelle session avant le nettoyage.
+async fn prepare_backend(state: &AppState) -> Result<Arc<Backend>, String> {
+    let prepare = async {
+        let backend = make_backend(state).await?;
+        clean_leftovers(state, &backend).await;
+        Ok(backend)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), prepare)
+        .await
+        .unwrap_or_else(|_| {
+            Err("Initialisation des sandboxes trop longue. Nouvelle tentative dans 15 secondes.".into())
+        })
+}
+
 /// Réessaie le backend Docker jusqu'à ce qu'il réponde, puis nettoie ce
 /// qu'un arrêt brutal a laissé (comme au démarrage).
 async fn retry_backend(state: AppState) {
     loop {
         tokio::time::sleep(BACKEND_RETRY).await;
-        match make_backend(&state).await {
+        match prepare_backend(&state).await {
             Ok(b) => {
                 tracing::info!("Docker joignable : sessions activées");
                 *state.0.sandboxes.backend.write().expect("verrou") = Some(Ok(b));
-                clean_leftovers(&state).await;
                 return;
             }
             Err(e) => {
@@ -209,10 +222,9 @@ async fn retry_backend(state: AppState) {
 }
 
 /// Sandboxes et conteneurs d'aide de cette instance laissés par un arrêt brutal.
-async fn clean_leftovers(state: &AppState) {
+async fn clean_leftovers(state: &AppState, b: &Backend) {
     let sb = &state.0.sandboxes;
     let instance = sb.instance().to_string();
-    let Ok(b) = sb.backend() else { return };
     match b.list_owned(&instance).await {
         Ok(list) => {
             for o in list {
@@ -588,13 +600,16 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     let (docker, image_present, codex) = match &backend {
         Some(Ok(b)) => match &**b {
             Backend::Docker(d) => {
-                let s = d.status().await;
-                let codex = if s.image_present { d.codex_version().await } else { None };
-                (
-                    json!({"reachable": s.reachable, "error": s.error}),
-                    s.image_present,
-                    codex,
-                )
+                // Le nombre de sandboxes vivantes vient du serveur, même
+                // lorsque Docker tarde à répondre pendant un transfert.
+                let check = async {
+                    let s = d.status().await;
+                    let codex = if s.image_present { d.codex_version().await } else { None };
+                    (json!({"reachable":s.reachable,"error":s.error}), s.image_present, codex)
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(8),check).await.unwrap_or_else(|_|(
+                    json!({"reachable":false,"error":"Docker ne répond pas après 8 secondes. Présence de la devbox non vérifiée."}),false,None
+                ))
             }
             Backend::Local(_) => (json!({"reachable": false, "error": null}), false, None),
         },

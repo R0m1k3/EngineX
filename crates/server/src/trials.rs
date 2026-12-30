@@ -54,6 +54,78 @@ pub(crate) async fn configuration(state: &AppState, p: &PresetRow) -> Result<Val
     )
 }
 
+// Le superviseur vide le journal au prochain démarrage. Garder uniquement
+// le diagnostic du candidat, sans les arguments ni les variables du processus.
+fn candidate_failure(state: &AppState, id: i64, cause: String) -> String {
+    use enginex_engine::supervisor::EngineState;
+    let EngineState::Failed {
+        preset_id, last_lines, ..
+    } = state.supervisor().state()
+    else {
+        return cause;
+    };
+    if id != preset_id {
+        return cause;
+    }
+    let reason = if cause == "llama-server s'est arrêté" {
+        "Le moteur candidat s’est arrêté."
+    } else {
+        &cause
+    };
+    let masker = state.masker();
+    let mut notes = last_lines
+        .iter()
+        .rev()
+        .filter(|s| !s.starts_with("[enginex]") && !s.starts_with("env:") && !s.starts_with("argv:"))
+        .filter(|s| {
+            let line = s.to_ascii_lowercase();
+            [
+                "error",
+                "not enough",
+                "cannot",
+                "failed",
+                "not supported",
+                "not fit",
+                "insufficient",
+                "requires",
+                "out of memory",
+                "mistral5:",
+                "ncx:",
+                "exception",
+                "not found",
+                "unsupported",
+            ]
+            .iter()
+            .any(|k| line.contains(k))
+        })
+        .take(4)
+        .map(|s| masker.mask(s).chars().take(360).collect::<String>())
+        .collect::<Vec<_>>();
+    notes.reverse();
+    notes.insert(0, reason.to_owned());
+    notes.join("\n")
+}
+
+async fn restore(state: &AppState, old: PresetRow, epoch: u64) -> Result<(), String> {
+    let id = old.id;
+    for attempt in 0..2 {
+        if state.0.stop_pending.load(Ordering::SeqCst) || epoch != *state.0.stop_epoch.borrow() {
+            return Err("Arrêt demandé".into());
+        }
+        engine_api::launch_row(state, old.clone())
+            .await
+            .map_err(engine_api::launch_error)?;
+        let result = engine_api::activation_result(state, id).await;
+        if attempt > 0 || result.as_ref().err().map(String::as_str) != Some("VRAM insuffisante") {
+            return result;
+        }
+        tracing::warn!("VRAM indisponible au retour de l’essai, nouvelle mesure et reprise du preset {id}");
+        let mut stop = state.0.stop_epoch.subscribe();
+        tokio::select! {_=stop.changed()=>return Err("Arrêt demandé".into()),_=tokio::time::sleep(Duration::from_secs(5))=>{}}
+    }
+    unreachable!()
+}
+
 pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
     let mut stop = state.0.stop_epoch.subscribe();
     let mut cancel = state.0.cancel_trial.subscribe();
@@ -102,7 +174,13 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 .await
                 .map_err(engine_api::launch_error)?;
             prepared = true;
-            engine_api::activation_result(&state, id).await?;
+            engine_api::activation_result(&state, id).await.map_err(|cause| {
+                if native {
+                    candidate_failure(&state, id, cause)
+                } else {
+                    cause
+                }
+            })?;
             let load_ms = started.elapsed().as_millis() as u64;
             let gpus = engine_api::sample_gpus(&state).await;
             engine_api::wait_probe(&state).await;
@@ -147,10 +225,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 && epoch == *state.0.stop_epoch.borrow()
             {
                 let previous_id = old.id;
-                let restored = match engine_api::launch_row(&state, old).await {
-                    Ok(()) => engine_api::activation_result(&state, previous_id).await,
-                    Err(e) => Err(engine_api::launch_error(e)),
-                };
+                let restored = restore(&state, old, epoch).await;
                 if let Err(reason) = restored {
                     let failure = outcome.err().map(|e| format!("{e} ")).unwrap_or_default();
                     outcome = Err(format!(

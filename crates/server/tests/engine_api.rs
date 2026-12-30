@@ -383,3 +383,35 @@ async fn unusable_drivers_cannot_replace_the_loaded_or_default_preset() {
     }
     assert_eq!(e.get("/api/presets").await.body, list);
 }
+
+#[tokio::test]
+async fn trial_retries_one_transient_oom_while_restoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = dir.path().join("starts");
+    let script = format!(
+        r#"case " $* " in
+ *" --port "*) echo start >> '{0}'
+ if [ "$(wc -l < '{0}')" = 3 ]; then echo "cudaMalloc failed: out of memory" >&2; exit 1; fi ;;
+ esac;
+ "#,
+        count.display()
+    );
+    let e = common::env_with(&script).await;
+    let id = common::make_active_preset(&e).await;
+    let copy = e
+        .send("POST", "/api/presets", json!({"from":id,"name":"copie"}))
+        .await
+        .body["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        e.send("POST", &format!("/api/presets/{copy}/try"), json!({}))
+            .await
+            .status,
+        200
+    );
+    let trials = e.until("/api/engine/trials", |v| v[0]["status"] != "running").await;
+    assert_eq!(trials[0]["status"], "done", "{trials}");
+    assert_eq!(std::fs::read_to_string(count).unwrap().lines().count(), 4);
+    assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], id);
+}
