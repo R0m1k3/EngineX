@@ -306,6 +306,14 @@ qu'il envoie au modèle. Une commande lancée dans la sandbox peut quand même l
 donnez que des jetons aux droits limités. Les valeurs de moins de 6 caractères ne sont pas masquées. Une sandbox déjà démarrée garde ses variables jusqu'à
 son arrêt : un secret ajouté, modifié ou supprimé compte au démarrage suivant.
 
+### Serveurs MCP
+
+Paramètres → MCP donne à EX les outils d'autres serveurs, par adresse (HTTP) ou par commande (`npx`, `uvx`) lancée dans
+la sandbox. Le premier message d'une session attend que ces serveurs soient prêts, 15 secondes au plus : arrivés plus
+tard, leurs outils obligeraient le modèle à relire toute la conversation. La page montre le dernier démarrage de chaque
+serveur et la raison d'un échec. Un serveur qui n'a pas répondu à temps n'est plus attendu les fois suivantes, jusqu'à
+ce qu'il soit de nouveau prêt ou que vous changiez ses réglages.
+
 ### Accès à Docker
 
 EngineX ne monte pas le socket Docker. Il passe par le service `docker-proxy` de la stack : un relais filtrant

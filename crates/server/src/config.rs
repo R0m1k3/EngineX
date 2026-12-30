@@ -40,6 +40,8 @@ pub struct SandboxTimings {
     pub ready_wait: Duration,
     /// Délai d'une requête à l'app-server.
     pub rpc_timeout: Duration,
+    /// Attente des serveurs MCP avant le premier appel au modèle.
+    pub tools_wait: Duration,
     /// Période du contrôle d'inactivité.
     pub idle_tick: Duration,
     /// Remplace `sandbox.idle_minutes` (tests).
@@ -58,6 +60,7 @@ impl Default for SandboxTimings {
         Self {
             ready_wait: Duration::from_secs(60),
             rpc_timeout: Duration::from_secs(30),
+            tools_wait: Duration::from_secs(15),
             idle_tick: Duration::from_secs(30),
             idle_override: None,
             pull_every: Some(Duration::from_secs(3600)),

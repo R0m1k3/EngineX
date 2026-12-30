@@ -10,11 +10,13 @@
 //! Les valeurs des jetons restent au coffre ; elles arrivent déjà dans
 //! l'environnement de la sandbox (`vault::env_for`), on n'écrit que leurs noms.
 
+use std::{collections::HashMap, sync::Mutex, time::Duration};
+
 use axum::{
     Json,
     extract::{Path as UrlPath, State},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -116,12 +118,57 @@ fn list_of(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
 }
 
+/// Une option et sa valeur sur la même ligne (« -y paquet ») sont deux
+/// arguments : collés, `npx` ouvre un shell vide. Une ligne qui n'est pas une
+/// option garde ses espaces.
+fn split_option(line: String) -> Vec<String> {
+    let first = line.split_whitespace().next().unwrap_or_default();
+    if !line.starts_with('-') || first == line || first.contains('=') {
+        return vec![line];
+    }
+    shlex::split(&line).unwrap_or_else(|| line.split_whitespace().map(String::from).collect())
+}
+
+/// Dernier démarrage d'un serveur dans une sandbox, annoncé par Codex.
+#[derive(Clone, Serialize)]
+pub struct Start {
+    /// `ready`, `failed` ou `cancelled` ; `starting` : pas prêt à temps.
+    status: String,
+    ms: u64,
+    error: Option<String>,
+    at: i64,
+}
+
+/// Par nom de serveur, depuis le démarrage d'EngineX.
+pub type Starts = Mutex<HashMap<String, Start>>;
+
+pub fn note_start(state: &AppState, name: &str, status: &str, took: Duration, error: Option<&str>) {
+    let start = Start {
+        status: status.into(),
+        ms: took.as_millis() as u64,
+        error: error
+            .and_then(|e| e.split("MCP startup failed: ").last())
+            .map(|e| e.chars().take(300).collect()),
+        at: now(),
+    };
+    let mut all = state.0.mcp_starts.lock().expect("verrou");
+    all.insert(name.into(), start);
+}
+
+/// Le serveur vaut-il l'attente ? Oui s'il n'a jamais servi, ou s'il était prêt
+/// dans ce délai la dernière fois.
+pub fn worth_waiting(state: &AppState, name: &str, limit: Duration) -> bool {
+    let all = state.0.mcp_starts.lock().expect("verrou");
+    all.get(name)
+        .is_none_or(|s| s.status == "ready" && u128::from(s.ms) <= limit.as_millis())
+}
+
 fn server(r: &Row) -> Server {
     Server {
         name: r.1.clone(),
         url: r.2.clone(),
         command: r.3.clone(),
-        args: list_of(&r.4),
+        args: list_of(&r.4).into_iter().flat_map(split_option).collect(),
         token_env: r.5.clone(),
         env_vars: list_of(&r.6),
     }
@@ -141,6 +188,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
     let rows: Vec<Row> = sqlx::query_as(&format!("{SELECT} ORDER BY name"))
         .fetch_all(state.db())
         .await?;
+    let starts = state.0.mcp_starts.lock().expect("verrou").clone();
     let servers: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -148,7 +196,7 @@ pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError
             json!({
                 "id": r.0, "name": s.name, "url": s.url, "command": s.command, "args": s.args,
                 "token_env": s.token_env, "env_vars": s.env_vars, "enabled": r.7,
-                "created_at": r.8, "updated_at": r.9,
+                "created_at": r.8, "updated_at": r.9, "last": starts.get(&r.1),
             })
         })
         .collect();
@@ -273,6 +321,8 @@ async fn write(state: &AppState, id: Option<i64>, b: Body) -> Result<i64, ApiErr
     match res {
         Ok(id) => {
             tracing::info!("serveur MCP {} enregistré", s.name);
+            // Autres réglages : son dernier démarrage ne dit plus rien.
+            state.0.mcp_starts.lock().expect("verrou").remove(&s.name);
             Ok(id)
         }
         Err(sqlx::Error::RowNotFound) => Err(ApiError::NotFound),
@@ -349,6 +399,42 @@ mod tests {
         assert!(on);
         assert_eq!(s.command.as_deref(), Some("npx"));
         assert_eq!(s.args, vec!["-y", "pkg"]);
+    }
+
+    /// « -y paquet » sur une ligne : `npx` ouvrirait un shell vide au lieu du paquet.
+    #[test]
+    fn an_option_and_its_value_on_one_line_are_two_arguments() {
+        let read = |args: Value| {
+            let row = (
+                1,
+                "a".into(),
+                None,
+                Some("npx".into()),
+                args.to_string(),
+                None,
+                "[]".into(),
+                true,
+                0,
+                0,
+            );
+            server(&row).args
+        };
+        assert_eq!(
+            read(json!(["-y threenative-asset-mcp"])),
+            ["-y", "threenative-asset-mcp"]
+        );
+        assert_eq!(
+            read(json!(["-y paquet --header \"Authorization: Bearer x\""])),
+            ["-y", "paquet", "--header", "Authorization: Bearer x"]
+        );
+        // Une valeur seule sur sa ligne garde ses espaces.
+        let kept = [
+            "-c",
+            "exec serveur --port 1",
+            "--titre=Mes notes",
+            "Authorization: Bearer x",
+        ];
+        assert_eq!(read(json!(kept)), kept);
     }
 
     #[test]

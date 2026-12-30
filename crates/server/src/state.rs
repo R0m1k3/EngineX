@@ -108,6 +108,8 @@ pub(crate) struct Inner {
     pub vault: crate::vault::Vault,
     pub masker: std::sync::RwLock<Arc<crate::mask::Masker>>,
     pub sandboxes: crate::sandboxes::Sandboxes,
+    /// Dernier démarrage de chaque serveur MCP.
+    pub mcp_starts: crate::mcp_servers::Starts,
     /// Hubs des sessions ouvertes depuis le démarrage.
     pub hubs: Mutex<HashMap<String, Arc<crate::bridge::Hub>>>,
     pub(crate) deletions: Mutex<HashMap<String, crate::deletions::Deletion>>,
@@ -192,6 +194,7 @@ impl AppState {
             vault: Default::default(),
             masker: Default::default(),
             sandboxes: Default::default(),
+            mcp_starts: Default::default(),
             hubs: Mutex::new(HashMap::new()),
             deletions: Default::default(),
             folder_locks: Default::default(),

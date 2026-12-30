@@ -342,6 +342,8 @@ pub fn test_timings() -> Timings {
         sandbox: SandboxTimings {
             ready_wait: Duration::from_secs(5),
             rpc_timeout: Duration::from_secs(5),
+            // Le faux Codex n'annonce pas ses serveurs MCP.
+            tools_wait: Duration::ZERO,
             idle_tick: Duration::from_millis(100),
             consent_wait: Duration::from_millis(400),
             idle_override: None,

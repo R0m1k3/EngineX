@@ -67,6 +67,7 @@ struct TurnState {
 mod compaction;
 mod harness;
 mod live;
+mod tools;
 
 struct PendingReq {
     rid: String,
@@ -155,6 +156,8 @@ struct HubState {
     cancel_queue: bool,
     /// Débit du dernier appel au modèle (collé aux éléments qui en sortent).
     last_gen: Option<Value>,
+    /// Serveurs MCP de la connexion pas encore prêts.
+    tools: tools::Opening,
 }
 
 pub struct Hub {
@@ -167,6 +170,8 @@ pub struct Hub {
     start: tokio::sync::Mutex<()>,
     /// Un seul envoi de `thread/revert` à la fois.
     revert: tokio::sync::Mutex<()>,
+    /// Un serveur MCP a répondu, ou l'attente n'a plus lieu d'être.
+    tools_changed: tokio::sync::Notify,
     recorder: Mutex<Option<Arc<Recorder>>>,
 }
 
@@ -202,9 +207,11 @@ pub fn hub(state: &AppState, session_id: &str) -> Arc<Hub> {
                     settling: false,
                     cancel_queue: false,
                     last_gen: None,
+                    tools: Default::default(),
                 }),
                 start: tokio::sync::Mutex::new(()),
                 revert: tokio::sync::Mutex::new(()),
+                tools_changed: tokio::sync::Notify::new(),
                 recorder: Mutex::new(None),
             })
         })
@@ -942,6 +949,7 @@ impl Hub {
                 }
             }
         }
+        self.wait_tools(&state).await;
         match client
             .request("turn/start", types::turn_start(&thread_id, input, policy, &effort))
             .await
@@ -1185,6 +1193,9 @@ impl Hub {
                     (None, Some(_)) => None,
                 }
             };
+            if target.is_none() {
+                self.skip_tools();
+            }
             if let Some((client, thread, tid)) = target {
                 if tid.starts_with("ex-live-") {
                     {
@@ -1396,6 +1407,7 @@ impl Hub {
             st.last_activity = Instant::now();
             st.last_read.clear();
             st.conn_memory_sha = Some(memory_sha);
+            st.tools = Default::default();
             Some(st.generation)
         };
         let Some(generation) = generation else {
@@ -1531,6 +1543,10 @@ impl Hub {
     }
 
     async fn on_notification(self: &Arc<Self>, state: &AppState, method: &str, mut params: Value) {
+        if method == types::MCP_STARTUP {
+            self.on_mcp_startup(state, params);
+            return;
+        }
         if !types::WHITELIST.contains(&method) {
             tracing::debug!("notification de Codex ignorée : {method}");
             return;

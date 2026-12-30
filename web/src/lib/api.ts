@@ -925,6 +925,14 @@ export interface Secret {
   updated_at: number;
 }
 
+/** Dernier démarrage d’un serveur MCP dans une sandbox ; `starting` : pas prêt à temps. */
+export interface McpStart {
+  status: 'ready' | 'failed' | 'cancelled' | 'starting';
+  ms: number;
+  error: string | null;
+  at: number;
+}
+
 export interface McpServer {
   id: number;
   name: string;
@@ -936,9 +944,10 @@ export interface McpServer {
   enabled: boolean;
   created_at: number;
   updated_at: number;
+  last: McpStart | null;
 }
 
-export type McpServerInput = Omit<McpServer, 'id' | 'created_at' | 'updated_at'>;
+export type McpServerInput = Omit<McpServer, 'id' | 'created_at' | 'updated_at' | 'last'>;
 
 export interface SandboxStatus {
   backend: 'docker' | 'local';

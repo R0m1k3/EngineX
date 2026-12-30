@@ -20,6 +20,10 @@ pub const WHITELIST: &[&str] = &[
     "command/exec/outputDelta",
 ];
 
+/// Démarrage d'un serveur MCP (`name`, `status`, `error`) : lu par le pont,
+/// pas relayé à l'UI.
+pub const MCP_STARTUP: &str = "mcpServer/startupStatus/updated";
+
 /// Requêtes du serveur que l'UI sait traiter.
 pub const SERVER_REQUESTS: &[&str] = &[
     "item/commandExecution/requestApproval",

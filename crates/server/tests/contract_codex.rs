@@ -535,6 +535,7 @@ async fn bridge_env(scenario: &str, fake_env: &str, vision: bool) -> Bridge {
             c.sandbox.record_dir = Some(rec);
             c.timings.sandbox.ready_wait = Duration::from_secs(30);
             c.timings.sandbox.rpc_timeout = Duration::from_secs(30);
+            c.timings.sandbox.tools_wait = Duration::from_secs(30);
         },
     )
     .await;
@@ -672,6 +673,66 @@ async fn bridge_stall() {
     );
     let chat = std::fs::read_to_string(&b.chat_log).unwrap();
     assert_eq!(chat.lines().count(), 3, "une relance, puis le résultat de la commande");
+}
+
+/// Serveur MCP qui met deux secondes à démarrer, comme un `npx …@latest`.
+const SLOW_MCP: &str = r#"
+import json, sys, time
+time.sleep(2)
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    known = {
+        "initialize": {
+            "protocolVersion": m.get("params", {}).get("protocolVersion"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "lent", "version": "1"},
+        },
+        "tools/list": {"tools": [{"name": "sonde", "description": "Sonde", "inputSchema": {"type": "object"}}]},
+    }
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": known.get(m["method"], {})}), flush=True)
+"#;
+
+/// Les outils ouvrent le texte envoyé au modèle : un serveur MCP qui n'arrive
+/// qu'au deuxième appel fait relire toute la conversation au moteur. Même liste
+/// au premier appel et après un redémarrage de la sandbox.
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_waits_for_slow_tools() {
+    let b = bridge_env("resume", "", false).await;
+    let server = b._tmp.path().join("lent.py");
+    std::fs::write(&server, SLOW_MCP).unwrap();
+    let body = json!({"name": "lent", "command": "python3", "args": [server]});
+    let r = b.e.send("POST", "/api/mcp-servers", body).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    let sid = new_session(&b.e, "auto").await;
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Premier").await;
+    ev.until("turn_stored", |_| true).await;
+    for archived in [true, false] {
+        let path = format!("/api/sessions/{sid}");
+        assert_eq!(
+            b.e.send("PATCH", &path, json!({"archived": archived})).await.status,
+            200
+        );
+    }
+    ev.until("sandbox", |v| v["state"] == "stopped").await;
+    turn(&b.e, &sid, "Deuxième").await;
+    ev.until("turn_stored", |_| true).await;
+    let chat = std::fs::read_to_string(&b.chat_log).unwrap();
+    let tools: Vec<Vec<String>> = chat
+        .lines()
+        .map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            let all = v["tools"].as_array().unwrap().iter();
+            all.map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(tools.len(), 2, "{tools:?}");
+    assert!(tools[0].iter().any(|t| t == "mcp__lent__sonde"), "{:?}", tools[0]);
+    assert_eq!(tools[0], tools[1]);
 }
 
 #[tokio::test]

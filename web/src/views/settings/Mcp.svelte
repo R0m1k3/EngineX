@@ -16,7 +16,7 @@
   import Note from './Note.svelte';
   import {
     mcpServers, createMcpServer, updateMcpServer, deleteMcpServer, vault, message, ApiError,
-    type McpServer, type McpServerInput,
+    type McpServer, type McpServerInput, type McpStart,
   } from '../../lib/api';
 
   let servers = $state<McpServer[]>([]);
@@ -96,7 +96,7 @@
 
   async function toggle(s: McpServer, on: boolean) {
     try {
-      const { id, created_at: _c, updated_at: _u, ...rest } = s;
+      const { id, created_at: _c, updated_at: _u, last: _l, ...rest } = s;
       await updateMcpServer(id, { ...rest, enabled: on });
       await load();
     } catch (err) {
@@ -127,6 +127,9 @@
   ]);
   const missing = (s: McpServer) =>
     [s.token_env, ...s.env_vars].filter((n): n is string => !!n && !secretNames.includes(n));
+  const seconds = (ms: number) => `${(ms / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} s`;
+  const trouble = (l: McpStart) =>
+    l.status === 'starting' ? `Pas prêt après ${seconds(l.ms)} : les sessions ne l’attendent plus.` : `N’a pas démarré : ${l.error ?? 'raison inconnue'}`;
   const summary = (s: McpServer) => s.url ?? [s.command, ...s.args].join(' ');
   load();
 </script>
@@ -180,6 +183,11 @@
             {#if missing(s).length}
               <span class="warn">Absent du coffre : {missing(s).join(', ')}</span>
             {/if}
+            {#if s.last?.status === 'ready'}
+              <span class="rmeta">Prêt en {seconds(s.last.ms)} au dernier démarrage</span>
+            {:else if s.last}
+              <span class="warn">{trouble(s.last)}</span>
+            {/if}
           </div>
           <Badge>{s.url ? 'HTTP' : 'Commande'}</Badge>
           <Button variant="ghost" icon={Pencil} label="Modifier {s.name}" onclick={() => edit(s)} />
@@ -204,12 +212,13 @@
   .rmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .rname { font-weight: 600; overflow-wrap: anywhere; }
   .rmeta { color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
-  .warn { color: var(--warn); font-size: var(--fs-sm); }
+  .warn { color: var(--warn); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   @media (max-width: 767px) {
     .err { padding: var(--s4) var(--s4) 0; }
     .form { grid-template-columns: minmax(0, 1fr); }
     .form :global(.box), .form :global(.sel), .form :global(.btn) { height: var(--touch); }
-    .rows li { flex-wrap: wrap; }
+    .rows li { flex-wrap: wrap; justify-content: flex-end; }
+    .rmain { flex-basis: calc(100% - 4rem); }
     .rows :global(.btn) { width: var(--touch); height: var(--touch); }
   }
 </style>
