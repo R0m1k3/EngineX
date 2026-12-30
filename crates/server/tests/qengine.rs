@@ -300,6 +300,34 @@ async fn a_trial_survives_a_rename_and_covers_the_same_settings_elsewhere() {
     assert!(edit(other, "Autre", 131072).await.is_string(), "contexte jamais essayé");
 }
 
+/// QEngine n'utilise pas llama.cpp : une nouvelle version de llama.cpp entre en
+/// service sans recharger un modèle qui met plusieurs minutes à revenir.
+#[tokio::test]
+async fn a_llama_update_leaves_qengine_running() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    n.e.until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+        .await;
+    // Réécrit à chaque lancement du faux moteur.
+    std::fs::remove_file(&n.seen).unwrap();
+    common::publish(&n.e.reg, "b12500", "");
+    for _ in 0..20 {
+        enginex_server::autoupdate::tick(&n.e.state).await;
+        if n.e.get("/api/engine/versions").await.body["active"] == "server-cuda-b12500" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let versions = n.e.get("/api/engine/versions").await.body;
+    assert_eq!(versions["active"], "server-cuda-b12500", "{versions}");
+    let engine = n.e.get("/api/engine").await.body;
+    assert_eq!(engine["auto_last"]["ok"], true, "{engine}");
+    assert_eq!(engine["loaded"]["id"], n.candidate, "{engine}");
+    assert_eq!(engine["state"]["state"], "ready", "{engine}");
+    assert_eq!(engine["tools_ok"], true, "{engine}");
+    assert!(!n.seen.exists(), "QEngine a été relancé");
+}
+
 /// Sans cette demande, l'essai rend le moteur précédent, comme avant.
 #[tokio::test]
 async fn a_trial_gives_the_engine_back_by_default() {

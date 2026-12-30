@@ -183,7 +183,8 @@ des requêtes en cours.
 regarde si une version plus récente est publiée. Il la télécharge et la teste sans toucher au modèle en service, puis
 la met en service quand le modèle est au repos (10 minutes sans requête, aucun téléchargement en cours). Si le modèle
 ne charge pas ou si les appels d'outils ne passent plus, EngineX revient à la version d'avant et ne retente plus
-celle-là ; l'installer à la main la remet en jeu.
+celle-là ; l'installer à la main la remet en jeu. Un modèle servi par QEngine, Strata, ik_llama.cpp ou Maxwell n'utilise
+pas ce programme : il reste chargé pendant la mise à jour.
 
 ## Sessions et sandboxes
 

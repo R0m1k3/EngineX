@@ -999,7 +999,13 @@ pub(crate) async fn switch_to(
     set_settings(state, tag, Some(&old_active)).await.map_err(failed)?;
     drop(_guard);
     reset_cache(state).await;
-    if let Some(id) = presets::active_id(state).await.map_err(|e| failed(e.to_string()))? {
+    // QEngine, Strata, ik_llama.cpp et Maxwell ont leur propre programme : les
+    // recharger les arrêterait plusieurs minutes pour rien, et leur échec
+    // ferait écarter une version saine de llama.cpp.
+    let active = presets::active_id(state).await.map_err(|e| failed(e.to_string()))?;
+    if let Some(id) = active
+        && uses_llama(state, id).await
+    {
         set_job(state, |j| j.step = "loading");
         let ok = launch(state, id).await.is_ok() && wait_loaded(state).await;
         let verdict = if !ok {
@@ -1046,6 +1052,11 @@ pub(crate) async fn switch_to(
     cleanup(state).await;
     tracing::info!("moteur {tag} ({build}) actif ({origin:?})");
     Ok(format!("moteur {tag} ({build}) actif"))
+}
+
+/// Le preset lance-t-il le binaire llama.cpp choisi dans Paramètres → Moteur ?
+async fn uses_llama(state: &AppState, id: i64) -> bool {
+    presets::preset(state, id).await.is_ok_and(|p| p.engine == "llama.cpp")
 }
 
 async fn set_settings(state: &AppState, active: &str, previous: Option<&str>) -> Result<(), String> {
