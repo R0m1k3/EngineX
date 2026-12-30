@@ -133,14 +133,28 @@ async fn live_turns_resume_from_sqlite_after_sandbox_restart() {
     assert_eq!(exec.len(), 2);
     assert_eq!(exec[1]["params"]["command"][3], "mini-swe-agent");
     assert!(!exec[1]["params"].to_string().contains("message"));
-    let writes = fake.received("command/exec/write");
-    let data = STANDARD
-        .decode(writes[1]["params"]["deltaBase64"].as_str().unwrap())
+    let orders: Vec<Value> = fake
+        .received("command/exec/write")
+        .iter()
+        .map(|w| STANDARD.decode(w["params"]["deltaBase64"].as_str().unwrap()).unwrap())
+        .map(|b| serde_json::from_slice(&b).unwrap())
+        .collect();
+    let [first, second] = [0, 1].map(|i| orders[i]["task"].as_str().unwrap());
+    // Même début mot pour mot : le moteur reprend ce qu'il a déjà lu.
+    assert!(second.starts_with(first), "{first}\n---\n{second}");
+    let added = &second[first.len()..];
+    for part in ["ls (code 0)", "réponse numéro un", "deuxième message"] {
+        assert!(added.contains(part), "« {part} » absent de : {added}");
+    }
+    assert_eq!(second.matches("deuxième message").count(), 1);
+    // Le harnais résume au même seuil que Codex.
+    let n_ctx = exec[1]["params"]["command"][5]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
         .unwrap();
-    let task = serde_json::from_slice::<Value>(&data).unwrap();
-    let task = task["task"].as_str().unwrap();
-    assert!(task.contains("premier message") && task.contains("réponse numéro un"));
-    assert_eq!(task.matches("deuxième message").count(), 1);
+    let limit = orders[1]["compact"].as_u64().unwrap();
+    assert!(limit >= n_ctx / 2 && limit <= n_ctx * 3 / 4, "{limit} sur {n_ctx}");
     let s = e.get(&format!("/api/sessions/{sid}")).await.body;
     assert_eq!(s["items"][1]["data"]["aggregatedOutput"], "résultat");
     assert_eq!(s["items"][5]["data"]["text"], "réponse numéro deux");

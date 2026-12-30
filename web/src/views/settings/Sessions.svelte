@@ -103,7 +103,7 @@
       <p class="small muted">Codex prend en charge les demandes d’accord, les images et les outils MCP.</p>
     {:else}
       <Note tone="warn">Mode expérimental. Les commandes s’exécutent automatiquement dans la sandbox, sans demande d’accord.</Note>
-      <p class="small muted">{harness === 'openhands' ? 'OpenHands utilise le terminal et son éditeur de fichiers.' : 'mini-SWE-agent travaille dans le terminal.'}
+      <p class="small muted">{harness === 'openhands' ? 'OpenHands utilise le terminal et son éditeur de fichiers.' : 'mini-SWE-agent travaille dans le terminal, avec 3 minutes au plus par commande.'}
         Le harnais reprend les échanges récents et lit la mémoire du projet. Les images, le coffre, les outils MCP et la mise à jour automatique de la mémoire sont indisponibles.</p>
     {/if}
   </Section>

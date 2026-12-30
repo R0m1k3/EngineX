@@ -185,7 +185,11 @@ ouvrez deux sessions avec le même preset. Le Tester conserve son propre réglag
 
 mini-SWE-agent utilise le terminal. OpenHands SDK dispose aussi d’un éditeur de fichiers.
 Ces deux harnais expérimentaux exécutent les commandes automatiquement dans la sandbox.
-Ils reçoivent le message, les échanges récents et une partie de la mémoire en lecture seule.
+Ils reçoivent le message, les échanges récents avec les commandes déjà lancées, et une partie de la mémoire
+en lecture seule. Le fil repris occupe au plus un tiers du contexte du preset. À 65 536 jetons, il garde donc
+deux fois plus d’échanges qu’à 32 768. Quand le travail d’un tour remplit le contexte, le harnais le résume
+et continue. mini-SWE-agent arrête une commande au bout de 3 minutes ; le modèle lance les tâches plus longues
+en arrière-plan.
 Les images, les clés du coffre, les outils MCP et le mode prudent sont réservés aux sessions Codex.
 Les agents et les planifications conservent Codex. Si la devbox installée ne contient pas les deux SDK,
 mettez-la à jour dans **Paramètres → Sessions** avant de créer votre session.

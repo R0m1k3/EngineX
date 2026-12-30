@@ -1,6 +1,7 @@
 """Un processus par tour ou exercice, dans la devbox de la session."""
 import json
 import os
+import re
 import sys
 from importlib.metadata import version
 
@@ -23,39 +24,70 @@ def command(text, code, output=""):
         emit(event)
 
 
-def mini(key, url, ctx, task):
+# Appel d'outil resté en texte : le modèle voulait agir, pas répondre.
+RAW_CALL = re.compile(r"\[TOOL_CALLS\]|<\|?tool_call|<function=|<invoke")
+STOPS = {"Submitted": "finished", "LimitsExceeded": "limit", "RepeatedFormatError": "format"}
+# Sortie brute, sans les échappements JSON du modèle fourni : ils coûtent des
+# jetons et cassent les accents. Au milieu d'une longue sortie, rien d'utile.
+OBSERVATION = """{% if output.exception_info %}<exception>{{output.exception_info}}</exception>
+{% endif %}<returncode>{{output.returncode}}</returncode>
+<output>
+{% if output.output | length <= 10000 %}{{output.output}}{% else %}{{output.output[:5000]}}
+[... {{output.output | length - 10000}} characters removed here: print only the part you need ...]
+{{output.output[-5000:]}}{% endif %}</output>"""
+LIVE_TASK = """{{task}}
+
+Reply to the last user message above. Use the bash tool to work in this session's directory when needed. Each
+command runs in a new shell from that directory and is killed after 3 minutes: start servers and longer jobs in the
+background, with nohup and a log file. To finish, write your complete reply in the user's language without calling
+bash: that message ends your turn. Never announce an action without calling bash in the same message."""
+LIVE_ERROR = """{% if finish_reason == "length" %}Your previous response was cut at the output limit. Be shorter.\
+{% else %}{{ error }}{% endif %}
+Call bash to act, or write your complete reply to the user as plain text to finish."""
+
+
+def mini(key, url, ctx, task, compact=None):
+    import litellm
     import yaml
     from minisweagent import package_dir
     from minisweagent.agents.default import DefaultAgent
     from minisweagent.environments.local import LocalEnvironment
+    from minisweagent.exceptions import Submitted
     from minisweagent.models.litellm_model import LitellmModel
 
     class Terminal(LocalEnvironment):
         def execute(self, action, *args, **kwargs):
-            # La réponse finale est du texte, jamais du code à exécuter.
-            text = action.get("command", "").strip()
-            if live and text.startswith("ENGINEX_FINAL "):
-                self._check_finished({"output": "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n" + text[14:],
-                                      "returncode": 0})
             result = super().execute(action, *args, **kwargs)
             command(action.get("command"), result["returncode"], result.get("output"))
             return result
 
-    config = yaml.safe_load((package_dir / "config/mini.yaml").read_text())["agent"]
-    if live:
-        config["instance_template"] = """{{task}}
+    class Model(LitellmModel):
+        # Une demande refusée le sera encore : seules les pannes passagères se répètent.
+        abort_exceptions = [*LitellmModel.abort_exceptions, litellm.exceptions.BadRequestError]
 
-Use bash to work in this session's directory when needed. To finish, call bash with
-ENGINEX_FINAL followed by a space and your complete reply in the user's language.
-EngineX displays this text directly without shell evaluation. For a question that
-needs no commands, use ENGINEX_FINAL immediately. Never submit an empty answer."""
-        config["system_template"] += " Finish with ENGINEX_FINAL and your answer in the bash tool."
-    config["step_limit"] = 100
-    model = LitellmModel(model_name="openai/enginex", context_window=ctx,
-                         model_kwargs={"api_key": key, "api_base": url, "num_retries": 0},
-                         cost_tracking="ignore_errors")
-    result = DefaultAgent(model, Terminal(), **config).run(task)
-    status = "finished" if result.get("exit_status") == "Submitted" else "incomplete"
+        def _parse_actions(self, response):
+            choice = response.choices[0]
+            text = (choice.message.content or "").strip()
+            if (live and text and not choice.message.tool_calls and choice.finish_reason == "stop"
+                    and not RAW_CALL.search(text)):
+                raise Submitted({"role": "exit", "content": text,
+                                 "extra": {"exit_status": "Submitted", "submission": text}})
+            return super()._parse_actions(response)
+
+    config = yaml.safe_load((package_dir / "config/mini.yaml").read_text())
+    agent, templates = config["agent"], {"observation_template": OBSERVATION,
+                                         "format_error_template": config["model"]["format_error_template"]}
+    if live:
+        agent["instance_template"] = LIVE_TASK
+        templates["format_error_template"] = LIVE_ERROR
+    agent["step_limit"] = 250 if live else 100
+    # Résumer avant que la réflexion et la réponse manquent de place.
+    agent["context"] = {"threshold": min(compact / ctx, 0.9) if compact else 0.75}
+    model = Model(model_name="openai/enginex", context_window=ctx,
+                  model_kwargs={"api_key": key, "api_base": url, "num_retries": 0},
+                  cost_tracking="ignore_errors", **templates)
+    result = DefaultAgent(model, Terminal(timeout=180 if live else 30), **agent).run(task)
+    status = STOPS.get(result.get("exit_status"), "incomplete")
     return version("mini-swe-agent"), status, result.get("submission", ""), False
 
 
@@ -69,8 +101,9 @@ def run_hands(conversation):
     return conversation.state.execution_status.value, retried
 
 
-def hands(key, url, ctx, task):
+def hands(key, url, ctx, task, compact=None):
     from openhands.sdk import LLM, Agent, Conversation, Tool
+    from openhands.sdk.context.condenser import LLMSummarizingCondenser
     from openhands.tools.terminal import TerminalTool
     from openhands.tools.file_editor import FileEditorTool
 
@@ -91,7 +124,11 @@ def hands(key, url, ctx, task):
 
     model = LLM(model="openai/enginex", api_key=key, base_url=url, usage_id="agent",
                 max_input_tokens=ctx, native_tool_calling=True, num_retries=1)
-    agent = Agent(llm=model, tools=[Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)])
+    # Sans résumé, un long travail s'arrête sur une erreur quand le contexte est plein.
+    condenser = LLMSummarizingCondenser(llm=model.model_copy(update={"usage_id": "condenser"}),
+                                        max_tokens=compact or ctx * 3 // 4)
+    agent = Agent(llm=model, tools=[Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)],
+                  condenser=condenser)
     conversation = Conversation(agent=agent, workspace=os.getcwd(), callbacks=[observe],
                                 max_iteration_per_run=100)
     try:
@@ -108,14 +145,14 @@ def main():
     live = not args
     if live:
         emit({"ready": True})
-        task = json.loads(sys.stdin.readline())["task"]
+        order = json.loads(sys.stdin.readline())
     else:
-        task, = args
+        order = {"task": args[0]}
     key = os.environ.pop("ENGINEX_API_KEY")
     os.environ.update(LITELLM_LOCAL_MODEL_COST_MAP="True", MSWEA_SILENT_STARTUP="1",
                       OTEL_SDK_DISABLED="true", DO_NOT_TRACK="1")
     run = {"mini-swe-agent": mini, "openhands": hands}[name]
-    ver, status, answer, retried = run(key, url, int(ctx), task)
+    ver, status, answer, retried = run(key, url, int(ctx), order["task"], order.get("compact"))
     result = dict(ok=status == "finished", version=ver, status=status, retried=retried)
     if live:
         return dict(result, done=True, answer=(answer or "").strip()[:65536])

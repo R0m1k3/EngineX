@@ -17,7 +17,17 @@ pub(super) fn failure(report: &Value, fallback: &'static str) -> &'static str {
             "OpenHands attend une confirmation que ce mode automatique ne peut pas fournir."
         }
         Some("incomplete") => "mini-SWE-agent s’est arrêté sans soumettre de réponse finale.",
-        _ => fallback,
+        Some("limit") => {
+            "mini-SWE-agent a atteint sa limite d’étapes. Les fichiers sont conservés : écrivez « continue » pour reprendre."
+        }
+        Some("format") => "Le modèle n’a ni répondu ni appelé l’outil trois fois de suite. Renvoyez votre message.",
+        _ => match report["error"].as_str() {
+            Some("ContextWindowExceededError") => {
+                "Le contexte du modèle est plein. Ouvrez une nouvelle session ou choisissez un preset au contexte plus grand."
+            }
+            Some("BadRequestError") => "Le moteur a refusé la demande du harnais. Consultez son journal dans Système.",
+            _ => fallback,
+        },
     }
 }
 

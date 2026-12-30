@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,19 +47,29 @@ class Model(BaseHTTPRequestHandler):
         tool, args = ("bash" if name == "mini-swe-agent" else "terminal"), {"command": cmd}
         if step:
             if name == "mini-swe-agent":
-                args = {"command": "ENGINEX_FINAL Terminé" if live else "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}
+                args = {"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}
             elif step == 1:
                 tool = "file_editor"
                 args = dict(command="create", path=str(Path(work) / "edited"), file_text="ok")
             else:
                 tool, args = "finish", {"message": "Terminé"}
         assert tool in names, names
-        message = dict(role="assistant", content="", tool_calls=[dict(
-            id=f"call_{step}", type="function", function=dict(name=tool, arguments=json.dumps(args)))])
+        if live and step and name == "mini-swe-agent":
+            self.reply(text="Terminé")
+        else:
+            self.reply(tool=tool, args=args)
+
+    def reply(self, text="", tool=None, args=None, finish=None, total=29, status=200):
+        message = dict(role="assistant", content=text)
+        if tool:
+            message["tool_calls"] = [dict(id=f"call_{time.monotonic_ns()}", type="function",
+                                          function=dict(name=tool, arguments=json.dumps(args)))]
         obj = dict(id="chatcmpl-test", model="enginex", object="chat.completion", created=1,
-                   choices=[dict(index=0, finish_reason="tool_calls", message=message)],
-                   usage=dict(prompt_tokens=21, completion_tokens=8, total_tokens=29))
-        self.send_response(200)
+                   choices=[dict(index=0, finish_reason=finish or ("tool_calls" if tool else "stop"), message=message)],
+                   usage=dict(prompt_tokens=total - 8, completion_tokens=8, total_tokens=total))
+        if status != 200:
+            obj = dict(error=dict(message="demande refusée", type="invalid_request_error", code=status))
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(json.dumps(obj).encode())
@@ -119,6 +130,83 @@ def execute(argv, env):
                 server.terminate()
 
 
+class Scripted(Model):
+    """Rejoue une suite de réponses du modèle et garde chaque demande reçue."""
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.seen.append(data)
+        if not data.get("tools"):
+            return self.reply(text="Résumé du travail.")
+        self.reply(**(self.server.answers.pop(0) if self.server.answers else dict(status=400)))
+
+
+def bash(command, **kwargs):
+    return dict(tool="bash", args={"command": command}, **kwargs)
+
+
+def converse(python, answers, name="mini-swe-agent", **payload):
+    """Un tour de session. Rend les commandes, la réponse et les demandes faites au modèle."""
+    with ThreadingHTTPServer(("127.0.0.1", 0), Scripted) as server, tempfile.TemporaryDirectory() as home:
+        server.seen, server.answers = [], list(answers)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        argv = [os.path.abspath(python), "-I", runner, name, f"http://127.0.0.1:{server.server_port}/v1", "65536"]
+        proc = subprocess.run(argv, input=json.dumps(dict(task="Dis bonjour.", **payload)) + "\n", cwd=home, timeout=120,
+                              env=dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=home, ENGINEX_API_KEY="cle"),
+                              capture_output=True, text=True)
+        server.shutdown()
+        ready, *events, done = map(json.loads, proc.stdout.splitlines())
+        assert ready["ready"] and done["done"] and not server.answers, (done, len(server.answers))
+        return events, done, server.seen
+
+
+def check_session(python):
+    # Une réponse sans commande termine le tour du premier coup.
+    events, done, seen = converse(python, [dict(text="Bonjour !")])
+    assert done["ok"] and done["answer"] == "Bonjour !" and not events and len(seen) == 1, done
+    # Elle le termine aussi après du travail.
+    events, done, seen = converse(python, [bash("echo ok"), dict(text="Fichier créé.")])
+    assert done["answer"] == "Fichier créé." and events[0]["exitCode"] == 0 and len(seen) == 2, done
+    # Un appel d'outil écrit en texte, un message vide et une réponse coupée ne sont pas des réponses.
+    for bad in (dict(text='[TOOL_CALLS]bash{"command": "ls"}'), dict(text="  "),
+                dict(text="Une réponse coup", finish="length")):
+        events, done, seen = converse(python, [bad, dict(text="Fini.")])
+        assert done["answer"] == "Fini." and not events and len(seen) == 2, (bad, done)
+        assert "COMPLETE_TASK" not in json.dumps(seen[1]), "consigne contradictoire"
+    # Une commande de plus de 30 s va au bout. Le modèle ne reçoit que le début et la fin d'une longue sortie.
+    long = "sleep 31; python3 -c \"print('début ' + 'x' * 60000 + ' fin')\""
+    events, done, seen = converse(python, [bash(long), dict(text="Fini.")])
+    result = seen[1]["messages"][-1]["content"]
+    assert events[0]["exitCode"] == 0 and len(result) < 12000, len(result)
+    assert "début x" in result and "x fin" in result and "50" in result, result[:200]
+    # Le résumé part au seuil donné par EngineX, avant que le contexte soit plein.
+    events, done, seen = converse(python, [bash("echo un", total=41000), dict(text="Résumé du travail."),
+                                           dict(text="Fini.")], compact=40000)
+    assert done["answer"] == "Fini." and seen[1]["tool_choice"] == "none", seen[1].get("tool_choice")
+    assert "Résumé du travail." in json.dumps(seen[2]["messages"], ensure_ascii=False)
+    # Une demande refusée par le moteur n'est pas répétée dix fois.
+    events, done, seen = converse(python, [dict(status=400)])
+    assert not done.get("ok") and done["error"] == "BadRequestError" and len(seen) == 1, (done, len(seen))
+    # Le motif d'arrêt remonte à EngineX.
+    events, done, seen = converse(python, [dict(text="")] * 3)
+    assert not done["ok"] and done["status"] == "format", done
+
+
+def check_hands(python):
+    # OpenHands résume lui aussi au seuil donné par EngineX, et finit son tour.
+    big = [dict(tool="terminal", args={"command": f"seq {i} 1500"}) for i in range(8)]
+    events, done, seen = converse(python, [*big, dict(tool="finish", args={"message": "Fini."})],
+                                  "openhands", compact=9000)
+    assert done["ok"] and done["answer"] == "Fini." and len(events) == 8, done
+    at = next((i for i, r in enumerate(seen) if not r.get("tools")), None)
+    assert at, "aucun résumé demandé"
+    assert "Résumé du travail." in json.dumps(seen[at + 1]["messages"], ensure_ascii=False)
+
+
+check_session(sys.argv[1])
+print("session mini-swe-agent : réponses, sorties longues et résumé", flush=True)
+check_hands(sys.argv[2])
+print("session openhands : résumé", flush=True)
 with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/v1"
