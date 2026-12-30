@@ -223,3 +223,97 @@ fn text_or_call_is_not_only_reasoning() {
     t.push_chunk(&chunk(json!({"content": "Voilà."}), Some("stop")));
     assert!(!t.only_reasoning());
 }
+
+/// Annonce sans action, puis relance dans la même réponse.
+fn announced() -> Translator {
+    let mut t = Translator::new("resp_1".into(), "qwen".into(), names(), counter_ids());
+    t.start();
+    assert_eq!(t.text_without_call().as_deref(), Some(""), "rien encore");
+    t.push_chunk(&chunk(json!({"content": "Je l'ajoute "}), None));
+    t.push_chunk(&chunk(json!({"content": "à config.js."}), Some("stop")));
+    assert_eq!(t.text_without_call().as_deref(), Some("Je l'ajoute à config.js."));
+    let closed = t.prepare_retry();
+    assert_eq!(closed.last().unwrap().data["type"], "response.output_item.done");
+    t.expect_done();
+    t
+}
+
+fn output(end: &[enginex_oai::Event]) -> Vec<String> {
+    let r = &end.last().unwrap().data["response"];
+    assert_eq!(r["status"], "completed", "{r}");
+    r["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| match i["type"].as_str().unwrap() {
+            "message" => i["content"][0]["text"].as_str().unwrap().to_string(),
+            k => k.to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn an_announced_action_can_be_followed_by_its_call() {
+    let mut t = announced();
+    t.push_chunk(&chunk(
+        json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+            "function": {"name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"}}]}),
+        Some("tool_calls"),
+    ));
+    assert_eq!(t.text_without_call(), None);
+    assert_eq!(output(&t.finish(true)), ["Je l'ajoute à config.js.", "function_call"]);
+}
+
+#[test]
+fn done_after_an_announced_action_stays_invisible() {
+    let mut t = announced();
+    let mut seen = Vec::new();
+    for d in ["DO", "NE", ".\n"] {
+        seen.extend(t.push_chunk(&chunk(json!({"content": d}), None)));
+    }
+    seen.extend(t.push_chunk(&chunk(json!({}), Some("stop"))));
+    assert!(seen.is_empty(), "{seen:?}");
+    assert_eq!(output(&t.finish(true)), ["Je l'ajoute à config.js."]);
+}
+
+#[test]
+fn another_answer_after_an_announced_action_is_shown_whole() {
+    let mut t = announced();
+    let mut deltas = String::new();
+    for d in ["Do", "ne: MOONS", " est exporté."] {
+        for e in t.push_chunk(&chunk(json!({"content": d}), None)) {
+            deltas.push_str(e.data["delta"].as_str().unwrap_or_default());
+        }
+    }
+    assert_eq!(deltas, "Done: MOONS est exporté.");
+    assert_eq!(
+        output(&t.finish(true)),
+        ["Je l'ajoute à config.js.", "Done: MOONS est exporté."]
+    );
+
+    // Un début de mot retenu n'est pas perdu.
+    let mut t = announced();
+    t.push_chunk(&chunk(json!({"content": "Do"}), Some("stop")));
+    assert_eq!(output(&t.finish(true)), ["Je l'ajoute à config.js.", "Do"]);
+}
+
+/// La réponse tenait déjà debout : une relance qui échoue ne la casse pas.
+#[test]
+fn a_failed_retry_keeps_the_first_answer() {
+    assert_eq!(
+        output(&announced().fail("server_error", "coupé")),
+        ["Je l'ajoute à config.js."]
+    );
+    assert_eq!(output(&announced().finish(false)), ["Je l'ajoute à config.js."]);
+    let mut t = announced();
+    t.push_chunk(&chunk(json!({"reasoning_content": "long"}), Some("length")));
+    assert_eq!(output(&t.finish(true)), ["Je l'ajoute à config.js.", "reasoning"]);
+    // Un appel entamé puis coupé reste une erreur : Codex refait la demande.
+    let mut t = announced();
+    t.push_chunk(&chunk(
+        json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+            "function": {"name": "exec_command", "arguments": "{\"cmd"}}]}),
+        None,
+    ));
+    assert_eq!(t.finish(false).last().unwrap().data["type"], "response.failed");
+}

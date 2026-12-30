@@ -212,6 +212,11 @@ mini-SWE-agent le lui signalent à partir de la troisième fois. Au bout de douz
 interrompt le tour, garde les fichiers et le dit dans le fil. Une action de plus de cinq secondes passe pour une
 attente et ne compte pas.
 
+Un petit modèle peut aussi s'arrêter au milieu : il écrit « Je corrige config.js » sans lancer la commande, et le
+harnais y voit la fin du tour. EngineX reconnaît ces fins de message, dans les trois harnais, et relance le modèle une
+fois dans la même réponse. S'il n'y avait plus rien à faire, le modèle le dit et rien ne s'ajoute au fil. Un client de
+l'API Chat avec sa propre clé reçoit la réponse du modèle telle quelle.
+
 ### Sandbox et historique
 
 Chaque session a sa sandbox. Le premier message démarre un conteneur à partir de l'image

@@ -11,6 +11,7 @@ use rand::Rng;
 use serde_json::{Value, json};
 
 use crate::names::NameMap;
+use crate::stall;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
@@ -63,6 +64,9 @@ pub struct Translator {
     /// `timings` de llama-server (débit, jetons de brouillon acceptés).
     timings: Option<Value>,
     finish_reason: Option<String>,
+    /// Relance d'une réponse déjà complète : son texte est retenu tant qu'il
+    /// peut n'être que « DONE », que personne ne doit voir.
+    hold: Option<String>,
     closed: bool,
 }
 
@@ -82,6 +86,7 @@ impl Translator {
             usage: None,
             timings: None,
             finish_reason: None,
+            hold: None,
             closed: false,
         }
     }
@@ -204,6 +209,14 @@ impl Translator {
     }
 
     fn text_delta(&mut self, reasoning: bool, delta: &str, out: &mut Vec<Event>) {
+        if !reasoning && let Some(mut held) = self.hold.take() {
+            held.push_str(delta);
+            if stall::may_be_done(&held) {
+                self.hold = Some(held);
+                return;
+            }
+            return self.text_delta(false, &held, out);
+        }
         let same = matches!(
             (&self.open, reasoning),
             (Some(Open::Reasoning { .. }), true) | (Some(Open::Message { .. }), false)
@@ -270,6 +283,7 @@ impl Translator {
         let name_piece = f.and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
         let args_piece = f.and_then(|f| f.get("arguments")).and_then(Value::as_str).unwrap_or("");
         if !self.calls.contains_key(&key) {
+            self.release(out);
             self.close_open(out);
             let index = self.next_index;
             self.next_index += 1;
@@ -375,13 +389,50 @@ impl Translator {
         done_ok && (open_ok || !self.output.is_empty())
     }
 
-    /// Prépare une seconde requête dans la même réponse : la réflexion en
-    /// cours est close, la suite du flux ouvre de nouveaux éléments.
+    /// Texte de la réponse si aucun outil n'a été appelé, `None` sinon.
+    pub fn text_without_call(&self) -> Option<String> {
+        let mut text = String::new();
+        for i in self.output.values() {
+            match i["type"].as_str() {
+                Some("message") => text.push_str(i["content"][0]["text"].as_str().unwrap_or_default()),
+                Some("reasoning") => {}
+                _ => return None,
+            }
+        }
+        if let Some(Open::Message { text: t, .. }) = &self.open {
+            text.push_str(t);
+        }
+        (!self.closed && self.calls.is_empty()).then_some(text)
+    }
+
+    /// Prépare une seconde requête dans la même réponse : l'élément en cours
+    /// est clos, la suite du flux en ouvre de nouveaux.
     pub fn prepare_retry(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         self.close_open(&mut out);
         self.finish_reason = None;
         out
+    }
+
+    /// La relance peut n'apporter que « DONE », ou échouer : dans les deux cas
+    /// la première réponse reste la bonne.
+    pub fn expect_done(&mut self) {
+        self.hold = Some(String::new());
+    }
+
+    /// Relance restée sans suite.
+    fn settled(&self) -> bool {
+        self.hold.is_some() && self.calls.is_empty()
+    }
+
+    /// Rend le texte retenu, sauf s'il dit seulement que tout était fait.
+    fn release(&mut self, out: &mut Vec<Event>) {
+        if let Some(held) = self.hold.take()
+            && !held.trim().is_empty()
+            && !stall::said_done(&held)
+        {
+            self.text_delta(false, &held, out);
+        }
     }
 
     fn usage_json(&self) -> Value {
@@ -441,12 +492,14 @@ impl Translator {
         if self.closed {
             return Vec::new();
         }
-        if !done_seen {
+        let settled = self.settled();
+        if !done_seen && !settled {
             return self.fail("server_error", "le flux de llama-server s'est arrêté avant la fin");
         }
         let mut out = Vec::new();
+        self.release(&mut out);
         self.close_open(&mut out);
-        let cut = self.finish_reason.as_deref() == Some("length");
+        let cut = !settled && self.finish_reason.as_deref() == Some("length");
         // Un appel coupé par la limite a des arguments illisibles : transmis,
         // il resterait dans l'historique de Codex et llama.cpp refuserait
         // ensuite chaque requête du fil (erreur 500). On le remplace par un
@@ -477,6 +530,9 @@ impl Translator {
     pub fn fail(&mut self, code: &str, message: &str) -> Vec<Event> {
         if self.closed {
             return Vec::new();
+        }
+        if self.settled() {
+            return self.finish(true);
         }
         self.closed = true;
         let mut r = self.response("failed");

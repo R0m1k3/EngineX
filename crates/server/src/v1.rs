@@ -20,7 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use enginex_engine::{args::PresetSettings, supervisor::EngineState};
-use enginex_oai::{Ctx, Event, Translator, random_id, sampling};
+use enginex_oai::{Ctx, Event, Translator, random_id, sampling, stall};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedRwLockReadGuard, mpsc};
@@ -754,31 +754,71 @@ async fn relay_served(
         Err(e) => return send(tx, tr.fail("server_error", &e.message), outcome).await,
     };
     log.sampling = sampling::describe(&body);
-    match stream_llama(state, tx, tr, &body, outcome).await {
-        Sent::Done(done) => {
-            // Réflexion seule (coupée par son budget, sans texte ni appel) :
-            // Codex finirait le tour sans rien faire. Une relance, dans la
-            // même réponse, avec une consigne d'agir et un budget court.
-            if done && tr.only_reasoning() {
-                tracing::warn!(
-                    "/v1/responses : réflexion seule ({}), relance pour agir",
-                    tr.finish_reason().unwrap_or("?")
-                );
-                if !send(tx, tr.prepare_retry(), outcome).await {
-                    return false;
-                }
-                log.sampling.push_str(" · relance après réflexion seule");
-                let again = retry_body(&body);
-                return match stream_llama(state, tx, tr, &again, outcome).await {
-                    Sent::Done(done) => send(tx, tr.finish(done), outcome).await,
-                    s => s.into(),
-                };
-            }
-            send(tx, tr.finish(done), outcome).await
-        }
+    let done = match stream_llama(state, tx, tr, &body, outcome).await {
+        Sent::Done(done) => done,
+        s => return s.into(),
+    };
+    // Codex prendrait cette réponse pour la fin du tour alors que rien n'est
+    // fait : une relance, dans la même réponse.
+    let Some((again, why)) = follow_up(&body, tr).filter(|_| done) else {
+        return send(tx, tr.finish(done), outcome).await;
+    };
+    tracing::warn!(
+        "/v1/responses : {why} ({}), relance pour agir",
+        tr.finish_reason().unwrap_or("?")
+    );
+    let settled = tr.text_without_call().is_some_and(|t| !t.trim().is_empty());
+    if !send(tx, tr.prepare_retry(), outcome).await {
+        return false;
+    }
+    if settled {
+        tr.expect_done();
+    }
+    log.sampling.push_str(&format!(" · relance après {why}"));
+    match stream_llama(state, tx, tr, &again, outcome).await {
+        Sent::Done(done) => send(tx, tr.finish(done), outcome).await,
         s => s.into(),
     }
 }
+
+/// Seconde requête à faire quand le modèle s'est arrêté sans agir ni conclure,
+/// et sa raison.
+fn follow_up(body: &Value, tr: &Translator) -> Option<(Value, &'static str)> {
+    if tr.only_reasoning() {
+        return Some((retry_body(body), "réflexion seule"));
+    }
+    if tr.finish_reason() == Some("length") {
+        return None;
+    }
+    nudge(body, &tr.text_without_call()?)
+}
+
+/// `text` : réponse entière, sans appel d'outil. Une demande sans outils (un
+/// compactage, une question) n'est jamais relancée.
+fn nudge(body: &Value, text: &str) -> Option<(Value, &'static str)> {
+    let tools = body["tools"].as_array().is_some_and(|t| !t.is_empty()) && body["tool_choice"] != "none";
+    if !tools || !stall::unfinished(text) {
+        return None;
+    }
+    let mut b = body.clone();
+    let messages = b.get_mut("messages")?.as_array_mut()?;
+    if text.trim().is_empty() {
+        messages.push(json!({"role": "user", "content": EMPTY_NOTE}));
+        return Some((b, "réponse vide"));
+    }
+    messages.push(json!({"role": "assistant", "content": text}));
+    messages.push(json!({"role": "user", "content": STALL_NOTE}));
+    Some((b, "action annoncée sans être lancée"))
+}
+
+const EMPTY_NOTE: &str = "[EngineX] Your reply was empty: no tool was called and nothing was written. Continue the \
+task with your tools, or write your final answer to the user.";
+
+/// Le mot final est [`stall::DONE`], que personne ne voit.
+const STALL_NOTE: &str = "[EngineX] Your last message contained no tool call, so nothing was executed and your turn \
+is about to end. If you announced an action or if work remains, call the tool now, without repeating your message. \
+Only if everything the user asked for is already done, or if you need their answer first, reply with the single \
+word DONE.";
 
 /// Consigne de la relance après une réponse faite de réflexion seule.
 pub(crate) const RETRY_NOTE: &str = "[EngineX] Your reasoning reached its limit and was cut before you did \
@@ -1063,7 +1103,7 @@ pub async fn chat_completions(
     } else {
         None
     };
-    let log = Log {
+    let mut log = Log {
         route: "/v1/chat/completions",
         preset: p.name.clone(),
         sampling: sampling::describe(&req),
@@ -1097,14 +1137,34 @@ pub async fn chat_completions(
         .cloned()
         .unwrap_or_else(|| header::HeaderValue::from_static("application/json"));
     if !streamed || !status.is_success() {
-        let bytes = tokio::select! {
+        let mut bytes = tokio::select! {
             b = res.bytes() => b.unwrap_or_default(),
             _ = abort.changed() => {
                 log.write(&state, "interrompu", None, None);
                 return V1Error::new(StatusCode::SERVICE_UNAVAILABLE, "engine_unavailable", ABORTED).into_response();
             }
         };
-        let body = serde_json::from_slice::<Value>(&bytes).ok();
+        let mut body = serde_json::from_slice::<Value>(&bytes).ok();
+        // Harnais d'une session : même relance que pour Codex. Un client de
+        // l'API reçoit la réponse du modèle telle quelle.
+        if log.session.is_some()
+            && status.is_success()
+            && let Some(first) = &body
+            && let Some(text) = text_without_call(first)
+            && let Some((again, why)) = nudge(&req, text)
+        {
+            tracing::warn!("/v1/chat/completions : {why}, relance pour agir");
+            let second = tokio::select! {
+                v = complete(&state, &again) => v,
+                _ = abort.changed() => None,
+            };
+            if let Some(v) = second.filter(|v| text_without_call(v).is_none_or(|t| !stall::said_done(t))) {
+                log.sampling.push_str(&format!(" · relance après {why}"));
+                let v = joined(text, v);
+                bytes = Bytes::from(v.to_string());
+                body = Some(v);
+            }
+        }
         let field = |k: &str| body.as_ref().and_then(|v| v.get(k));
         log.write(
             &state,
@@ -1180,6 +1240,40 @@ pub async fn chat_completions(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .expect("réponse")
+}
+
+/// Texte d'une réponse entière si le modèle s'est arrêté de lui-même sans
+/// appeler d'outil.
+fn text_without_call(v: &Value) -> Option<&str> {
+    let c = v.pointer("/choices/0")?;
+    let called = c["message"]["tool_calls"].as_array().is_some_and(|t| !t.is_empty());
+    (!called && c["finish_reason"] == "stop").then(|| c["message"]["content"].as_str().unwrap_or_default())
+}
+
+/// Relance non streamée ; `None` si elle échoue : la première réponse reste.
+async fn complete(state: &AppState, body: &Value) -> Option<Value> {
+    let r = chat_request(state, body)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    match r {
+        Ok(r) => r.json::<Value>().await.ok().filter(|v| v["choices"][0].is_object()),
+        Err(e) => {
+            tracing::warn!("relance sans réponse du moteur : {e}");
+            None
+        }
+    }
+}
+
+/// `second` précédée du texte déjà écrit : le harnais garde les deux dans son
+/// historique.
+fn joined(text: &str, mut second: Value) -> Value {
+    let m = &mut second["choices"][0]["message"];
+    let more = m["content"].as_str().unwrap_or_default().trim();
+    let all = [text.trim(), more].into_iter().filter(|t| !t.is_empty());
+    m["content"] = json!(all.collect::<Vec<_>>().join("\n\n"));
+    second
 }
 
 // ---- /v1/models ----

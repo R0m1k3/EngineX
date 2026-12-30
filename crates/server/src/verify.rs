@@ -28,7 +28,8 @@ programme : découpe-le en plusieurs fichiers de 400 lignes au plus (HTML, CSS, 
 ta réflexion : réfléchis au plan en quelques lignes, puis écris les fichiers avec tes outils. Ne relis pas un fichier que tu viens d'écrire ; pour en \
 vérifier une partie, utilise wc -l, grep -n ou sed -n 'a,bp' par tranches de 200 lignes. Dans le fil, EngineX \
 résume les écritures passées (`enginex_resume`) : le fichier est bien écrit en entier, ne le réécris pas et ne \
-recopie jamais ce résumé.";
+recopie jamais ce résumé. Un message sans appel d'outil termine ton tour : quand tu annonces une action, lance-la \
+dans le même message.";
 
 pub const RECIPE: &str = ".enginex/verify.toml";
 const RECIPE_MAX: usize = 64 * 1024;

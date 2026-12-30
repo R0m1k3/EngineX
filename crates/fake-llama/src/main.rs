@@ -297,6 +297,9 @@ impl Chat {
         }
         let model = req.get("model").and_then(Value::as_str).unwrap_or("fake").to_string();
         if req.get("stream").and_then(Value::as_bool) != Some(true) {
+            if let Some(e) = &turn.error {
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e);
+            }
             return Json(full_completion(&turn, &model)).into_response();
         }
         let usage = req.pointer("/stream_options/include_usage").and_then(Value::as_bool) == Some(true);

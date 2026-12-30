@@ -304,3 +304,66 @@ async fn session_settings_matrix_and_rejected_updates_are_atomic() {
         }
     }
 }
+
+/// mini-SWE-agent et OpenHands passent par l'API Chat : la même relance leur
+/// évite de finir le tour sur une action annoncée.
+#[tokio::test]
+async fn an_announced_action_is_followed_up_for_the_other_harnesses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (script_file, log) = (tmp.path().join("script.json"), tmp.path().join("chat.log"));
+    let said = "Je l'ajoute à config.js.";
+    let call = json!({"tool_calls": [{"name": "bash", "arguments": "{\"command\":\"ls\"}", "id": "call_1"}]});
+    std::fs::write(
+        &script_file,
+        json!([{"content": said}, call, {"content": said}, {"content": "DONE"}, {"content": said}, {"error": "coupé"}])
+            .to_string(),
+    )
+    .unwrap();
+    let fake_env = format!(
+        "FAKE_CHAT_SCRIPT={} FAKE_CHAT_LOG={}",
+        script_file.display(),
+        log.display()
+    );
+    let (e, fake) = env_sessions_cfg(&script(), &fake_env, |_| {}).await;
+    make_active_preset(&e).await;
+    choose(&e, "mini-swe-agent").await;
+    let sid = new_session(&e, "auto").await;
+    turn(&e, &sid, "exporte MOONS").await;
+    wait_for(|| !fake.received("command/exec/write").is_empty()).await;
+    sqlx::query("DELETE FROM api_keys WHERE internal=1 AND name=?")
+        .bind(format!("sandbox:{sid}"))
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let internal = sandbox_key(&e, &sid).await;
+    let ask = async || -> Value {
+        use tower::ServiceExt;
+        let body = json!({"model":"enginex","messages":[{"role":"user","content":"exporte MOONS"}],
+            "tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]});
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "enginex:8090")
+            .header("authorization", format!("Bearer {internal}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let res = e.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]["message"].clone()
+    };
+    let sent = || std::fs::read_to_string(&log).unwrap().lines().count();
+
+    let m = ask().await;
+    assert_eq!(m["tool_calls"][0]["function"]["name"], "bash", "{m}");
+    assert_eq!(m["content"], said, "le message déjà écrit reste dans l'historique");
+    assert_eq!(sent(), 2);
+    // Rien ne restait à faire, puis relance en échec : la première réponse.
+    for n in [4, 6] {
+        let m = ask().await;
+        assert_eq!(m["content"], said, "{m}");
+        assert!(m["tool_calls"].as_array().is_none_or(Vec::is_empty));
+        assert_eq!(sent(), n);
+    }
+}

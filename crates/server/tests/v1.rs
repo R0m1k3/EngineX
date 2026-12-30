@@ -736,3 +736,86 @@ async fn reasoning_only_answer_is_retried_once_in_the_same_response() {
     assert_eq!(ev.last().unwrap().1["response"]["status"], "completed", "{}", res.text);
     assert_eq!(chat_log(&log).len(), 4, "une seule relance par réponse");
 }
+
+/// « Je l'ajoute à config.js. » sans appel d'outil : Codex y verrait la fin du
+/// tour. Une relance dans la même réponse, avec le message déjà écrit.
+#[tokio::test]
+async fn an_announced_action_without_a_call_is_followed_up_in_the_same_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("script.json");
+    let said = "Je l'ajoute à config.js.";
+    std::fs::write(
+        &script,
+        json!([
+            {"content": said},
+            {"tool_calls": [{"name": "exec_command", "arguments": "{\"cmd\":\"ls\"}", "id": "call_1"}]},
+            {"content": said},
+            {"content": "DONE"},
+            {"content": ""},
+            {"content": "C'est fait."},
+            {"content": "Tout est en place."},
+            {"content": said},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let log = tmp.path().join("chat.log");
+    let e = env_with(&format!(
+        "FAKE_CHAT_SCRIPT={} FAKE_CHAT_LOG={}",
+        script.display(),
+        log.display()
+    ))
+    .await;
+    make_active_preset(&e).await;
+    let key = new_key(&e, "test").await;
+    let mut req = request("exporte MOONS");
+    req["tools"] = json!([{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]);
+    let ask = async |req: &Value| -> Vec<String> {
+        let res = v1(&e.router, "POST", "/v1/responses", Some(&key), Some(req.clone()), None).await;
+        assert!(!res.text.contains("DONE"), "{}", res.text);
+        let ev = events(&res.text);
+        let last = &ev.last().unwrap().1["response"];
+        assert_eq!(last["status"], "completed", "{}", res.text);
+        let items = last["output"].as_array().unwrap().iter();
+        items
+            .map(|i| match i["content"][0]["text"].as_str() {
+                Some(t) => t.to_string(),
+                None => i["type"].as_str().unwrap().to_string(),
+            })
+            .collect()
+    };
+
+    assert_eq!(ask(&req).await, [said, "function_call"]);
+    let sent = chat_log(&log);
+    assert_eq!(sent.len(), 2, "une relance");
+    let (first, again) = (&sent[0]["messages"], sent[1]["messages"].as_array().unwrap());
+    assert_eq!(again[..again.len() - 2], first.as_array().unwrap()[..]);
+    assert_eq!(again[again.len() - 2], json!({"role": "assistant", "content": said}));
+    let note = again.last().unwrap();
+    assert_eq!(note["role"], "user");
+    assert!(note["content"].as_str().unwrap().contains("DONE"), "{note}");
+    assert_eq!(sent[1]["tools"], sent[0]["tools"]);
+
+    // Rien ne restait à faire : le message seul, sans « DONE ».
+    assert_eq!(ask(&req).await, [said]);
+    assert_eq!(chat_log(&log).len(), 4);
+    // Réponse vide : relancée aussi, sans message vide dans l'historique.
+    assert_eq!(ask(&req).await, ["C'est fait."]);
+    let sent = chat_log(&log);
+    assert_eq!(sent.len(), 6);
+    assert_eq!(
+        sent[5]["messages"].as_array().unwrap().len(),
+        sent[4]["messages"].as_array().unwrap().len() + 1
+    );
+    // Vraie réponse, puis demande sans outils : jamais relancées.
+    assert_eq!(ask(&req).await, ["Tout est en place."]);
+    assert_eq!(chat_log(&log).len(), 7);
+    let tools = req.as_object_mut().unwrap().remove("tools").unwrap();
+    assert_eq!(ask(&req).await, [said]);
+    assert_eq!(chat_log(&log).len(), 8);
+    // Un client de l'API Chat reçoit la réponse du modèle telle quelle.
+    let chat = json!({"model": "x", "tools": tools, "messages": [{"role": "user", "content": "exporte MOONS"}]});
+    let res = v1(&e.router, "POST", "/v1/chat/completions", Some(&key), Some(chat), None).await;
+    assert_eq!(res.body["choices"][0]["message"]["content"], said, "{}", res.text);
+    assert_eq!(chat_log(&log).len(), 9);
+}

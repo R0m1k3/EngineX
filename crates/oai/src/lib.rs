@@ -9,6 +9,7 @@ pub mod history;
 pub mod names;
 pub mod request;
 pub mod sampling;
+pub mod stall;
 pub mod stream;
 pub mod types;
 
