@@ -265,7 +265,8 @@ pub async fn spec(
             ] {
                 env.push((key.into(), value.into()))
             }
-            env.push(("M5_KV_RAM_TOKENS".into(), q.ctx.to_string()));
+            // Le pool contient aussi l’état récurrent. QEngine calcule la
+            // place qui lui revient en plus du contexte demandé à --max-ctx.
             cards(q.primary, q.secondary)
         }
         _ => return Err(ApiError::BadRequest),
