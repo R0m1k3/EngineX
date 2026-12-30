@@ -54,14 +54,18 @@ pub async fn diagnostic(dir: &Path, name: &str) -> anyhow::Result<()> {
     for (bin, args) in programs {
         let output = tokio::time::timeout(
             Duration::from_secs(90),
-            tokio::process::Command::new(bin)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .envs(python_env(dir, name))
-                .current_dir(dir)
-                .args(args)
-                .kill_on_drop(true)
-                .output(),
+            enginex_engine::probe::probe_output(
+                tokio::process::Command::new(bin)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .envs(python_env(dir, name))
+                    .current_dir(dir)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true),
+            ),
         )
         .await??;
         if !output.status.success() {

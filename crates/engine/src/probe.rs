@@ -87,6 +87,22 @@ pub fn parse_nvidia_smi(out: &str) -> Vec<Gpu> {
         .collect()
 }
 
+/// Comme pour le lancement du serveur, un processus démarré en parallèle
+/// peut garder brièvement ouvert en écriture le binaire tout juste installé.
+/// Seul un refus avant le démarrage autorise une nouvelle tentative.
+pub async fn probe_output(cmd: &mut tokio::process::Command) -> std::io::Result<std::process::Output> {
+    let mut retries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 10 => {
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            child => return child?.wait_with_output().await,
+        }
+    }
+}
+
 /// Lance une commande bornée dans le temps. Renvoie le code de sortie et la
 /// sortie standard (plus la sortie d'erreur si `merge_stderr`).
 ///
@@ -109,7 +125,7 @@ pub async fn run(
         .stdout(Stdio::piped())
         .stderr(if merge_stderr { Stdio::piped() } else { Stdio::null() })
         .kill_on_drop(true);
-    let out = match tokio::time::timeout(CMD_TIMEOUT, cmd.output()).await {
+    let out = match tokio::time::timeout(CMD_TIMEOUT, probe_output(&mut cmd)).await {
         Err(_) => return Err("timeout".into()),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err("not_found".into()),
         Ok(Err(e)) => return Err(e.to_string()),
@@ -138,7 +154,7 @@ pub async fn list_devices_diag(bin: &Path) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(CMD_TIMEOUT, cmd.output()).await {
+    match tokio::time::timeout(CMD_TIMEOUT, probe_output(&mut cmd)).await {
         Err(_) => "délai dépassé (10 s)".into(),
         Ok(Err(e)) => e.to_string(),
         Ok(Ok(o)) => {

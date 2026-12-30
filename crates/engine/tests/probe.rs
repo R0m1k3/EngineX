@@ -56,3 +56,21 @@ async fn gpus_are_read_once_for_a_burst() {
     }
     assert_eq!(count(dir.path(), "nvidia-smi"), 1);
 }
+
+#[tokio::test]
+async fn busy_executable_is_probed_once_after_writer_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = counting(dir.path(), "new-server", "--fit --fit-target");
+    let writer = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+    let probe = probe::help(&bin);
+    tokio::pin!(probe);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(35), &mut probe)
+            .await
+            .is_err()
+    );
+    assert_eq!(count(dir.path(), "new-server"), 0);
+    drop(writer);
+    assert!(probe::has_fit(&probe.await.unwrap()));
+    assert_eq!(count(dir.path(), "new-server"), 1);
+}
