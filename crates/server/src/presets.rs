@@ -484,7 +484,13 @@ pub async fn update(
     if external && !standalone && !crate::qengine::supported(&next.arch) && !crate::native::qwen27(&next) {
         return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
     }
-    if let Err(reason) = next.usable() {
+    next.name = name;
+    next.settings = serde_json::to_string(&b.settings)?;
+    next.revision += 1;
+    // Des réglages déjà essayés valent ceux d'un moteur intégré.
+    if let Err(reason) = next.usable()
+        && !crate::native::qualified(&state, &next).await?
+    {
         if matches!(next.engine.as_str(), "llama.cpp" | "maxwell") {
             return Err(reason);
         }
@@ -501,13 +507,10 @@ pub async fn update(
             || running(&state).is_some_and(|p| p.id == id)
         {
             return Err(ApiError::Invalid(
-                "Dupliquez le preset en service ou par défaut pour préparer un moteur en attente de validation.".into(),
+                "Dupliquez le preset en service ou par défaut pour essayer ces réglages.".into(),
             ));
         }
     }
-    next.name = name;
-    next.settings = serde_json::to_string(&b.settings)?;
-    next.revision += 1;
     let loaded = running(&state).filter(|p| p.id == id);
     let reload_needed = loaded.as_ref().map(|p| p.reload(&next)).transpose()?.unwrap_or(false);
     let n=sqlx::query("UPDATE presets SET name=?,settings=?,engine=?,external_engine=?,driver_options=json_remove(?,'$.qengine'),qengine_options=json_extract(?,'$.qengine'),bench_harness=?,revision=revision+1,updated_at=? WHERE id=? AND revision=? AND NOT EXISTS (SELECT 1 FROM turn_requests WHERE preset_id=presets.id AND phase IN ('queued','sending','inProgress')) AND NOT EXISTS(SELECT 1 FROM bench_runs WHERE preset_id=presets.id AND status='running')")

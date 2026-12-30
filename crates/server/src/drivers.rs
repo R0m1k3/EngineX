@@ -104,11 +104,17 @@ impl PresetRow {
         }
         Ok(())
     }
+    /// Options du moteur, sans dépendre de l'ordre ni des champs absents du texte.
+    fn options(&self) -> Result<serde_json::Value, ApiError> {
+        Ok(serde_json::to_value(serde_json::from_str::<Options>(
+            &self.driver_options,
+        )?)?)
+    }
     pub fn reload(&self, other: &Self) -> Result<bool, ApiError> {
         Ok(self.id != other.id
             || self.model_id != other.model_id
             || self.engine != other.engine
-            || (crate::native::version(&self.engine).is_some() && self.driver_options != other.driver_options)
+            || (crate::native::version(&self.engine).is_some() && self.options()? != other.options()?)
             || enginex_engine::args::needs_reload(
                 &serde_json::from_str(&self.settings)?,
                 &serde_json::from_str(&other.settings)?,

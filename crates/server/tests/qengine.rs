@@ -300,6 +300,57 @@ async fn a_trial_survives_a_rename_and_covers_the_same_settings_elsewhere() {
     assert!(edit(other, "Autre", 131072).await.is_string(), "contexte jamais essayé");
 }
 
+/// QEngine sert de moteur par défaut : son preset se renomme et reçoit des
+/// réglages déjà essayés. Un réglage jamais essayé passe par une copie.
+#[tokio::test]
+async fn the_default_qengine_preset_takes_tried_settings() {
+    let options = |ctx: u32| json!({"primary":0,"secondary":1,"ctx":ctx,"mtp":true});
+    let n = native(options(131072), None).await;
+    let read = async || {
+        let all = n.e.get("/api/presets").await.body;
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == n.candidate)
+            .unwrap()
+            .clone()
+    };
+    let edit = async |name: &str, ctx: u32| {
+        let p = read().await;
+        let body = json!({"name":name,"settings":p["settings"],"revision":p["revision"],"engine":"qengine",
+            "driver_options":{"qengine":options(ctx)}});
+        n.e.send("PUT", &format!("/api/presets/{}", n.candidate), body).await
+    };
+    assert_eq!(n.trial(json!({})).await["status"], "done");
+    assert_eq!(edit("Agent", 65536).await.status, 200);
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    n.e.until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+        .await;
+    let path = format!("/api/presets/{}/default", n.candidate);
+    assert_eq!(n.e.send("POST", &path, json!({})).await.status, 200);
+
+    let r = edit("Renommé", 65536).await;
+    assert_eq!(
+        (r.status.as_u16(), &r.body["reload_needed"]),
+        (200, &json!(false)),
+        "{}",
+        r.text
+    );
+    let r = edit("Renommé", 131072).await;
+    assert_eq!(
+        (r.status.as_u16(), &r.body["reload_needed"]),
+        (200, &json!(true)),
+        "{}",
+        r.text
+    );
+    let r = edit("Renommé", 98304).await;
+    assert_eq!(r.status, 400, "contexte jamais essayé");
+    let p = read().await;
+    assert_eq!(p["name"], "Renommé");
+    assert_eq!(p["driver_options"]["qengine"]["ctx"], 131072);
+    assert!(p["unavailable"].is_null(), "{p}");
+}
+
 /// QEngine n'utilise pas llama.cpp : une nouvelle version de llama.cpp entre en
 /// service sans recharger un modèle qui met plusieurs minutes à revenir.
 #[tokio::test]
