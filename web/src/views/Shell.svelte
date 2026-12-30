@@ -116,6 +116,7 @@
   let showPassword = $state(false);
   let current = $state('');
   let next = $state('');
+  let confirmation = $state('');
   let pwMessage = $state('');
 
   async function doLogout() {
@@ -126,6 +127,14 @@
     }
   }
 
+  $effect(() => {
+    if (!showPassword) {
+      current = '';
+      next = '';
+      confirmation = '';
+    }
+  });
+
   function openPassword() {
     pwMessage = '';
     showPassword = true;
@@ -134,6 +143,10 @@
   async function submitPassword(e: SubmitEvent) {
     e.preventDefault();
     pwMessage = '';
+    if (next !== confirmation) {
+      pwMessage = 'Les deux mots de passe diffèrent.';
+      return;
+    }
     try {
       await changePassword(current, next);
       current = '';
@@ -177,6 +190,7 @@
   <form id="pw-form" class="pw" onsubmit={submitPassword}>
     <Input label="Mot de passe actuel" type="password" bind:value={current} autocomplete="current-password" required />
     <Input label="Nouveau mot de passe" hint="12 caractères au moins" type="password" bind:value={next} autocomplete="new-password" minlength={12} required />
+    <Input label="Confirmer le nouveau mot de passe" type="password" bind:value={confirmation} autocomplete="new-password" required />
     {#if pwMessage}<p class="error small" role="alert">{pwMessage}</p>{/if}
   </form>
   {#snippet actions()}

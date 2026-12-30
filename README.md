@@ -38,12 +38,23 @@ ce tag dans la stack, puis redéployez. Remettez `latest` quand le problème est
 
 ### Mot de passe perdu
 
-```sh
-docker exec enginex enginex reset-password
-```
+1. Sur la page de connexion, choisissez **Mot de passe oublié ?**.
+2. Depuis le terminal de l’hôte Docker (sur Unraid, dans le tableau de bord), exécutez la commande suivante. Elle déconnecte tous les navigateurs et conserve vos projets et conversations.
 
-Le mot de passe et toutes les sessions sont effacés. Rouvrez EngineX : un nouveau code de configuration apparaît dans
-`docker logs enginex`. Aucun redémarrage n'est nécessaire.
+   ```sh
+   docker exec enginex enginex reset-password
+   ```
+
+3. Cliquez sur **Continuer** dans EngineX. Vous pouvez aussi actualiser la page. Cette étape déclenche la création du code.
+4. Dans le terminal, affichez le dernier code de configuration.
+
+   ```sh
+   docker logs enginex 2>&1 | grep "Code de configuration" | tail -1
+   ```
+
+5. Entrez le code dans EngineX, puis choisissez et confirmez votre mot de passe de 12 caractères minimum. Ne partagez ni le code ni le mot de passe.
+
+Si vous connaissez encore votre mot de passe, ouvrez **Compte → Changer le mot de passe**.
 
 ### Dossier monté au lieu du volume nommé
 
