@@ -395,6 +395,71 @@ fn rel_paths() {
     }
 }
 
+/// Un programme laissé en arrière-plan vide puis réécrit un fichier pendant les
+/// instantanés : git lit moins d'octets qu'annoncé, ou plante sur un fichier
+/// projeté en mémoire (plus de 32 Kio). Le passage recommence.
+#[tokio::test]
+async fn file_rewritten_during_snapshots() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let (e, _fake) = env_sessions(&[]).await;
+    // Durée de l'écriture puis repos, en microsecondes.
+    for (size, step, pause) in [(1024 * 1024, 1000, 40_000), (8 * 1024, 0, 200)] {
+        let f = folder(&e, &format!("ecrit-{size}"));
+        write(&f, "journal", vec![b'a'; size]);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (stop, p) = (stop.clone(), f.work.join("journal"));
+            std::thread::spawn(move || {
+                let part = vec![b'a'; size / 8];
+                while !stop.load(Ordering::Relaxed) {
+                    let mut file = std::fs::File::create(&p).unwrap();
+                    for _ in 0..8 {
+                        file.write_all(&part).unwrap();
+                        if step > 0 {
+                            std::thread::sleep(Duration::from_micros(step));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_micros(pause));
+                }
+            })
+        };
+        let mut errors = Vec::new();
+        for _ in 0..25 {
+            if let Err(e) = snapshots::snapshot(&e.state, &f, "test", SnapOpts::default()).await {
+                errors.push(e.to_string());
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(
+            errors.is_empty(),
+            "{size} octets, {} échecs : {:?}",
+            errors.len(),
+            errors.first()
+        );
+    }
+}
+
+/// Git tué en plein passage (redémarrage, délai dépassé) : son verrou ne
+/// bloque pas les instantanés suivants de la session.
+#[tokio::test]
+async fn a_lock_left_by_a_killed_git_is_removed() {
+    let (e, _fake) = env_sessions(&[]).await;
+    let f = folder(&e, "verrou");
+    write(&f, "a.txt", "1");
+    let first = snap(&e, &f, None).await;
+    std::fs::write(f.snap.join("index.lock"), "").unwrap();
+    write(&f, "a.txt", "2");
+    let second = snap(&e, &f, Some(&first.sha)).await;
+    assert_eq!(second.changes.unwrap()["files"][0]["path"], "a.txt");
+    // Le retour arrière passe par le même index.
+    std::fs::write(f.snap.join("index.lock"), "").unwrap();
+    snapshots::restore_to(&e.state, &f, &first.sha).await.unwrap();
+    assert_eq!(std::fs::read_to_string(f.work.join("a.txt")).unwrap(), "1");
+}
+
 /// Un fichier qui devient lien (et disparaît) pendant les instantanés : jamais
 /// le contenu de la cible, et l'instantané aboutit.
 #[tokio::test]

@@ -33,7 +33,9 @@ pub const MAX_DIFF: usize = 512 * 1024;
 
 /// Début de chaque script : dépôt créé au besoin, variables et options `-c`
 /// communes (transmises aux git enfants, elles l'emportent sur la config d'un
-/// dépôt imbriqué), aucune identité venue de l'environnement.
+/// dépôt imbriqué), aucune identité venue de l'environnement. Le verrou du
+/// dossier garantit un seul passage à la fois : un `index.lock` déjà là vient
+/// d'un git tué (redémarrage, délai) et bloquerait toute la suite.
 macro_rules! prelude {
     () => {
         r#"set -eu
@@ -43,6 +45,7 @@ if [ ! -f "$SNAP/HEAD" ]; then
   printf '%s\n' node_modules/ .venv/ venv/ target/ __pycache__/ .pytest_cache/ .mypy_cache/ \
     .next/ .nuxt/ .turbo/ .parcel-cache/ .cache/ .gradle/ .enginex/cache/ > "$SNAP/info/exclude"
 fi
+rm -f "$SNAP/index.lock"
 export GIT_DIR="$SNAP" GIT_WORK_TREE="$WORK" GIT_INDEX_FILE="$SNAP/index" \
   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$SNAP" GIT_TERMINAL_PROMPT=0 \
   GIT_LITERAL_PATHSPECS=1 GIT_OPTIONAL_LOCKS=0
@@ -78,9 +81,12 @@ while ! err=$(g add -A 2>&1 > /dev/null); do
   if [ -n "$p" ] && [ "$n" -lt 50 ]; then
     printf '/%s\n' "${p%/}" >> "$SNAP/enginex-skip"
     n=$((n + 1))
-  elif [ "$t" -lt 10 ] && printf '%s\n' "$err" | grep -q 'No such file or directory'; then
-    # Fichier supprimé pendant le passage (compilation en cours) : on recommence.
+  elif [ "$t" -lt 10 ]; then
+    # Fichier supprimé ou réécrit pendant le passage (compilation, journal) : on
+    # recommence. Git plante si un fichier de plus de 32 Kio est vidé pendant sa
+    # lecture, et laisse alors son verrou.
     t=$((t + 1))
+    rm -f "$SNAP/index.lock"
     sleep 0.2
   else
     printf '%s\n' "$err" >&2; exit 1
