@@ -65,6 +65,8 @@ async fn venus_preset_requires_qengine_and_qualification() {
     assert_eq!(p["qengine_only"], true);
     assert_eq!(p["settings"]["ctx"], 65536);
     assert_eq!(p["driver_options"]["qengine"]["ctx"], 65536);
+    // Mesuré sur l'Unraid : 127 jetons/s sans les brouillons du modèle, 227 avec.
+    assert_eq!(p["driver_options"]["qengine"]["mtp"], true);
     assert_eq!(p["default"], false);
     assert!(p["unavailable"].is_string());
     let path = format!("/api/presets/{id}");

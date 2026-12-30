@@ -202,6 +202,7 @@ async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>)
     if m.repo == crate::native::venus::REPO {
         let options = crate::qengine::Options {
             ctx: 65536,
+            mtp: true,
             ..Default::default()
         };
         let mut settings = PresetSettings {
