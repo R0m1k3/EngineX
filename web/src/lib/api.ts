@@ -288,7 +288,7 @@ export type Driver = 'llama.cpp' | 'maxwell' | 'strata' | 'ik_llama.cpp' | 'qeng
 export const driverName = (id: Driver) => id === 'qengine' ? 'QEngine' : id === 'strata' ? 'Strata' : id === 'maxwell' ? 'Maxwell' : id;
 type Cache = 'auto' | 'f16' | 'q8_0' | 'q4_0';
 export interface DriverOptions {
-  qengine: { primary: number; secondary: number | null; ctx: number; original: boolean; kv4: boolean; mtp?: boolean };
+  qengine: { primary: number; secondary: number | null; ctx: number; original: boolean; kv4: boolean; mtp?: boolean; margin_mib?: number };
   strata: { primary: number; peer: number | null; peer_pool: boolean; primary_mib: number | null; peer_mib: number | null;
     ram_mib: number | null; cache: Cache; auto_fit: boolean };
   'ik_llama.cpp': { primary: number; secondary: number | null; split_percent: number | null; margin_mib: number | null;
@@ -331,6 +331,10 @@ export interface Preset {
   /** Preset par défaut des sessions (dernier activé par Michael). */
   default?: boolean;
 }
+
+/** Contexte demandé au moteur. QEngine a le sien, distinct des réglages GGUF. */
+export const askedCtx = (p: Pick<Preset, 'engine' | 'settings' | 'driver_options'>) =>
+  p.engine === 'qengine' ? p.driver_options.qengine.ctx : p.settings.ctx;
 
 export type EngineState =
   | { state: 'stopped' }
@@ -438,12 +442,13 @@ export const presetFit = (id: number, settings: PresetSettings, engine: Driver) 
 export const activatePreset = (id: number, confirm_nofit = false) =>
   request<{ started: boolean; fit: FitReport }>('POST', `/api/presets/${id}/load`, { confirm_nofit });
 export const defaultPreset = (id: number) => request('POST', `/api/presets/${id}/default`, {});
-export const tryPreset = (id: number) => request('POST', `/api/presets/${id}/try`, {});
+/** `keep` : un essai réussi laisse le preset en service. */
+export const tryPreset = (id: number, keep = false) => request('POST', `/api/presets/${id}/try`, { keep });
 export const cancelTrial = () => request('POST', '/api/engine/trials/cancel', {});
 export interface Trial {
   id: number; status: string; created_at: number; finished_at: number | null; error: string | null;
   configuration: { driver_options?: DriverOptions; harness?: Harness; harness_version?: string; name: string; engine: Driver; revision: number; settings: PresetSettings; file: string; build: string };
-  result: { text_ok?: boolean; gpus?: Gpu[]; tools_ok?: boolean | null; n_ctx?: number | null; fallback?: [number,string] | null; load_ms: number; first_text_ms: number | null; total_ms: number; prompt_per_second: number | null; predicted_per_second: number | null } | null;
+  result: { text_ok?: boolean; gpus?: Gpu[]; tools_ok?: boolean | null; n_ctx?: number | null; fallback?: [number,string] | null; load_ms: number; first_text_ms: number | null; total_ms: number; prompt_per_second?: number | null; predicted_per_second?: number | null; draft_n?: number | null; draft_n_accepted?: number | null } | null;
 }
 export const trials = () => request<Trial[]>('GET', '/api/engine/trials');
 export const refreshSources = (id: number) => request<Preset>('POST', `/api/presets/${id}/refresh-sources`);

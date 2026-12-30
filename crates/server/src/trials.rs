@@ -1,7 +1,8 @@
-//! Essai exclusif. Le candidat ne devient jamais le preset actif persistant.
+//! Essai exclusif. Le candidat rend sa place au moteur précédent, sauf si
+//! l'essai réussit et que la demande est de le garder en service.
 use crate::{
     engine_api,
-    error::ApiError,
+    error::{ApiError, ApiJson},
     presets::{self, PresetRow},
     state::{AppState, now},
     v1,
@@ -10,6 +11,7 @@ use axum::{
     Json,
     extract::{Path, State},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::atomic::Ordering,
@@ -106,6 +108,30 @@ fn candidate_failure(state: &AppState, id: i64, cause: String) -> String {
     notes.join("\n")
 }
 
+/// Vitesse d'un moteur local, pour comparer les presets entre eux. Une mesure
+/// refusée ne change pas le verdict des contrôles ; un moteur mort, si.
+async fn add_speed(state: &AppState, active: v1::Active, result: &mut Value) -> Result<(), String> {
+    use enginex_engine::supervisor::EngineState;
+    let sample = crate::speedtest::sample(state, active, 2048, 128);
+    if let Ok(Ok((_, speed))) = tokio::time::timeout(Duration::from_secs(180), sample).await {
+        for key in [
+            "prompt_per_second",
+            "predicted_per_second",
+            "draft_n",
+            "draft_n_accepted",
+        ] {
+            result[key] = speed[key].clone();
+        }
+        return Ok(());
+    }
+    let mut rx = state.supervisor().subscribe();
+    let stopped = rx.wait_for(|s| !matches!(s, EngineState::Ready { .. }));
+    if tokio::time::timeout(Duration::from_secs(1), stopped).await.is_ok() {
+        return Err("Le moteur s’est arrêté pendant la mesure de vitesse.".into());
+    }
+    Ok(())
+}
+
 async fn restore(state: &AppState, old: PresetRow, epoch: u64) -> Result<(), String> {
     let id = old.id;
     for attempt in 0..2 {
@@ -126,7 +152,21 @@ async fn restore(state: &AppState, old: PresetRow, epoch: u64) -> Result<(), Str
     unreachable!()
 }
 
-pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result<Json<Value>, ApiError> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TryBody {
+    /// Essai réussi : garder ce preset en service. Un gros modèle met un quart
+    /// d'heure à se charger, le rendre puis le reprendre coûterait deux
+    /// chargements de plus.
+    #[serde(default)]
+    keep: bool,
+}
+
+pub async fn start(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    ApiJson(b): ApiJson<TryBody>,
+) -> Result<Json<Value>, ApiError> {
     let mut stop = state.0.stop_epoch.subscribe();
     let mut cancel = state.0.cancel_trial.subscribe();
     let epoch = *stop.borrow();
@@ -196,8 +236,18 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
                 .await
                 .map_err(|e| e.message)?
                 .ok_or("Moteur indisponible")?;
+            let (served, asked) = (probe.as_ref().and_then(|p| p.n_ctx), active.settings.ctx);
+            if native && let Some(served) = served.filter(|n| *n < asked) {
+                return Err(format!(
+                    "Le moteur ne sert que {served} jetons de contexte sur les {asked} demandés, faute de place."
+                ));
+            }
             let mut result = if native {
-                crate::native::exercise(&state, &active.name).await?
+                let mut checks = crate::native::exercise(&state, &active.name).await?;
+                add_speed(&state, active, &mut checks)
+                    .await
+                    .map_err(|cause| candidate_failure(&state, id, cause))?;
+                checks
             } else {
                 let (_, mut result) = crate::speedtest::sample(&state, active, 2048, 128)
                     .await
@@ -207,7 +257,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
             };
             result["load_ms"] = json!(load_ms);
             result["gpus"] = json!(gpus);
-            result["n_ctx"] = json!(probe.as_ref().and_then(|p| p.n_ctx));
+            result["n_ctx"] = json!(served);
             result["fallback"] = json!(state.supervisor().fell_back());
             Ok::<_, String>(result)
         };
@@ -221,7 +271,14 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
         // Conserver les mesures si seul le retour échoue. La qualification
         // exige toujours un essai terminé avec le statut « done ».
         let measures = outcome.as_ref().ok().map(Value::to_string);
-        if prepared || state.supervisor().state().preset_id() != initial.as_ref().map(|p| p.id) {
+        if b.keep
+            && outcome.is_ok()
+            && let Err(reason) = presets::keep_candidate(&state, id, epoch).await
+        {
+            outcome = Err(reason);
+        }
+        let kept = b.keep && outcome.is_ok();
+        if !kept && (prepared || state.supervisor().state().preset_id() != initial.as_ref().map(|p| p.id)) {
             if !state.supervisor().stop(true).await {
                 outcome = Err("Arrêt du candidat non confirmé".into())
             } else if let Some(old) = initial
@@ -246,11 +303,22 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
             .bind(trial)
             .execute(state.db())
             .await;
+        if kept
+            && native
+            && saved.is_ok()
+            && let Some(p) = state.0.probe.lock().expect("sonde").as_mut()
+        {
+            // La sonde a répondu avant que l'essai ne valide les outils.
+            p.tools_ok = Some(true);
+        }
+        let done = if kept {
+            "Essai réussi, preset en service"
+        } else {
+            "Essai terminé"
+        };
         engine_api::end_job(
             &state,
-            saved
-                .map_err(|e| e.to_string())
-                .and(outcome.map(|_| "Essai terminé".into())),
+            saved.map_err(|e| e.to_string()).and(outcome.map(|_| done.into())),
         );
     });
     Ok(Json(json!({"id":trial})))

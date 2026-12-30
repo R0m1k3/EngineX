@@ -68,6 +68,34 @@ pub async fn default_id(state: &AppState) -> Result<Option<i64>, ApiError> {
     }
 }
 
+/// Note `id` comme preset en service, sauf arrêt demandé entre-temps.
+async fn set_active(s: &AppState, id: i64, epoch: u64) -> Result<(), String> {
+    let _command = s.0.command.lock().await;
+    if epoch != *s.0.stop_epoch.borrow() {
+        return Err("Arrêt demandé".into());
+    }
+    set_setting(s, "preset.active", Some(&id.to_string()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Un chargement ne change pas le choix par défaut des sessions : l'écrire
+/// s'il suivait seulement le preset en service.
+async fn pin_default(state: &AppState) -> Result<(), ApiError> {
+    if setting(state, "preset.default").await?.is_none()
+        && let Some(previous) = active_id(state).await?
+    {
+        set_setting(state, "preset.default", Some(&previous.to_string())).await?;
+    }
+    Ok(())
+}
+
+/// Garde en service le candidat d'un essai réussi, sans le recharger.
+pub(crate) async fn keep_candidate(state: &AppState, id: i64, epoch: u64) -> Result<(), String> {
+    pin_default(state).await.map_err(|e| e.to_string())?;
+    set_active(state, id, epoch).await
+}
+
 /// Charge `id` : porte prise avant de changer de preset (les requêtes en
 /// cours finissent sur l'ancien, les suivantes attendent le nouveau).
 async fn load(s: &AppState, id: i64, name: &str, epoch: u64) -> Result<String, String> {
@@ -76,14 +104,7 @@ async fn load(s: &AppState, id: i64, name: &str, epoch: u64) -> Result<String, S
         return Err("Arrêt demandé".into());
     }
     engine_api::launch(s, id).await.map_err(engine_api::launch_error)?;
-    let command = s.0.command.lock().await;
-    if epoch != *s.0.stop_epoch.borrow() {
-        return Err("Arrêt demandé".into());
-    }
-    set_setting(s, "preset.active", Some(&id.to_string()))
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(command);
+    set_active(s, id, epoch).await?;
     engine_api::activation_result(s, id).await?;
     Ok(format!("preset « {name} » chargé"))
 }
@@ -680,13 +701,9 @@ pub async fn activate(
     }
     let reservation = engine_api::begin_job(&state, "activate", &id.to_string())?;
     // Compatibilité de /activate. /load et /default sont indépendants.
-    if b.temporary
-        && setting(&state, "preset.default").await?.is_none()
-        && let Some(previous) = active_id(&state).await?
-    {
-        set_setting(&state, "preset.default", Some(&previous.to_string())).await?;
-    }
-    if !b.temporary {
+    if b.temporary {
+        pin_default(&state).await?;
+    } else {
         set_setting(&state, "preset.default", Some(&id.to_string())).await?;
     }
     let s = state.clone();

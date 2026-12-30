@@ -13,7 +13,7 @@
   import Note from '../settings/Note.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import {
-    engineLogs, stopEngine, forceEngineJob, versions, message, jobError, JOB_KIND, JOB_STEP,
+    askedCtx, engineLogs, stopEngine, forceEngineJob, versions, message, jobError, JOB_KIND, JOB_STEP,
     type Job,
   } from '../../lib/api';
 
@@ -75,9 +75,9 @@
   };
   let preset = $derived(list.find((p) => p.id === info?.preset_id) ?? null);
   let presetName = $derived(info?.loaded?.name ?? preset?.name ?? null);
-  // `--fit` a réduit le contexte faute de VRAM : EX reçoit ce contexte-là.
+  // Contexte réduit faute de place : EX reçoit celui que le moteur sert.
   let ctxCut = $derived(
-    info?.state.state === 'ready' && !info.reload_needed && info.n_ctx != null && preset != null && info.n_ctx < preset.settings.ctx,
+    info?.state.state === 'ready' && !info.reload_needed && info.n_ctx != null && preset != null && info.n_ctx < askedCtx(preset),
   );
   let gen = $derived(info?.last_gen ?? null);
   // Tout sur GPU, llama-server occupe ≈ 1 cœur (le fil qui attend les cartes).
@@ -150,8 +150,13 @@
 
     {#if ctxCut && preset}
       <Note tone="warn">
-        Contexte réduit par --fit : {int(info.n_ctx ?? 0)} jetons chargés au lieu de {int(preset.settings.ctx)} (VRAM courte).
-        EX reçoit {int(info.n_ctx ?? 0)}. Baisser le contexte, passer le KV en q4_0 ou mettre des experts en RAM.
+        {#if ['llama.cpp', 'maxwell'].includes(preset.engine)}
+          Contexte réduit par --fit : {int(info.n_ctx ?? 0)} jetons chargés au lieu de {int(preset.settings.ctx)} (VRAM courte).
+          EX reçoit {int(info.n_ctx ?? 0)}. Baisser le contexte, passer le KV en q4_0 ou mettre des experts en RAM.
+        {:else}
+          Contexte réduit faute de place : {int(info.n_ctx ?? 0)} jetons servis au lieu de {int(askedCtx(preset))}.
+          Baissez le contexte ou la marge par carte du preset.
+        {/if}
       </Note>
     {/if}
     {#if cpuHeavy && gen}

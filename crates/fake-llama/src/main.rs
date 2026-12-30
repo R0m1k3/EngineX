@@ -16,7 +16,8 @@
 //! - `FAKE_CHAT_SCRIPT` : fichier JSON, liste de tours rendus par
 //!   `/v1/chat/completions` (le tour n répond à la n-ième requête ; au-delà, le
 //!   dernier tour) ; un tour = `{reasoning?, content?, tool_calls?:[{name,
-//!   arguments, id?}], finish_reason?, error?, no_done?}` ; sans script : « ok » ;
+//!   arguments, id?}], finish_reason?, error?, no_done?, crash?}` (`crash` : le
+//!   programme s'arrête sans répondre) ; sans script : « ok » ;
 //! - `FAKE_CHAT_LOG` : fichier où chaque corps reçu est ajouté (une ligne JSON) ;
 //! - `FAKE_CTX_LIMIT` : corps plus long (en caractères) → 400
 //!   `exceed_context_size_error` ;
@@ -225,6 +226,8 @@ struct Turn {
     error: Option<String>,
     #[serde(default)]
     no_done: bool,
+    #[serde(default)]
+    crash: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,6 +292,9 @@ impl Chat {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
         }
         let turn = self.turn(self.n.fetch_add(1, Ordering::SeqCst));
+        if turn.crash {
+            std::process::exit(1);
+        }
         let model = req.get("model").and_then(Value::as_str).unwrap_or("fake").to_string();
         if req.get("stream").and_then(Value::as_bool) != Some(true) {
             return Json(full_completion(&turn, &model)).into_response();

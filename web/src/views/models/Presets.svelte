@@ -22,7 +22,7 @@
   import { toast } from '../../lib/ui/toast.svelte';
   import Note from '../settings/Note.svelte';
   import {
-    presets, models, stopEngine, activatePreset, defaultPreset, tryPreset, driverName, copyPreset, deletePreset, refreshSources, ApiError, message,
+    presets, models, stopEngine, activatePreset, askedCtx, defaultPreset, tryPreset, driverName, copyPreset, deletePreset, refreshSources, ApiError, message,
     type Preset, type PresetDraft, type LocalModel,
   } from '../../lib/api';
   import PresetEditor from './PresetEditor.svelte';
@@ -158,6 +158,11 @@
     if (!await confirmDialog(`EngineX réserve les cartes et teste « ${p.name} ». À la fin, il rétablit le moteur précédent, sauf si vous l’arrêtez.`, {title:p.trial_ready ? 'Vérifier le texte et les outils' : 'Mesurer la vitesse',confirm:'Essayer'})) return;
     await run(async () => { await tryPreset(p.id); location.hash = 'bench/speed'; });
   }
+  // Réglages jamais vérifiés : l'essai charge le preset et le garde s'il réussit.
+  async function verify(p: Preset) {
+    if (!await confirmDialog(`EngineX n’a pas encore vérifié « ${p.name} » avec ces réglages. Il charge le preset, contrôle une réponse et un appel d’outil, puis le garde en service. En cas d’échec, il rétablit le moteur précédent.`, {title:'Vérifier puis charger',confirm:'Charger'})) return;
+    await run(async () => { await tryPreset(p.id, true); location.hash = 'bench/speed'; });
+  }
   onDestroy(poll(load, 10000));
 </script>
 
@@ -186,8 +191,8 @@
         <div class="list">
           {#each filtered as t (t.id)}
             <button type="button" class:sel={p.id === t.id} aria-current={p.id === t.id ? 'true' : undefined} onclick={() => pick(t.id)}>
-              <strong>{t.name}{#if drafts[t.id]} · modifié{/if}</strong>
-              <span>{driverName(t.engine)} · {(t.engine === 'qengine' ? t.driver_options.qengine.ctx : t.settings.ctx).toLocaleString('fr-FR')}</span>
+              <strong>{t.name}{drafts[t.id] ? ' · modifié' : ''}</strong>
+              <span>{driverName(t.engine)} · {askedCtx(t).toLocaleString('fr-FR')}</span>
               {#if t.loaded_engine || t.default || t.sources.error}
                 <span class="tags">
                   {#if t.loaded_engine}<StatusDot kind="ok" />{t.reload_needed ? 'À recharger' : 'En service'}{/if}
@@ -212,14 +217,15 @@
             <Button variant="ghost" icon={Trash2} disabled={blocked || locked} label="Supprimer" onclick={() => remove(p)} />
           {/snippet}
           {#snippet actions(blocked: boolean)}
-            {@const disabled = blocked || locked || !!p.unavailable || !!status.eng?.trial}
+            {@const wait = blocked || locked || !!status.eng?.trial}
+            {@const loadable = !wait && (!p.unavailable || !!p.trial_ready)}
             <div class="choice">
               {#if p.default}<span class="tags"><Icon icon={Star} size={16}/> Par défaut</span>
-              {:else}<Button variant="ghost" icon={Star} {disabled} onclick={() => run(() => defaultPreset(p.id),'Les sessions sans choix explicite suivront ce preset.')}>Définir par défaut</Button>{/if}
+              {:else}<Button variant="ghost" icon={Star} disabled={wait || !!p.unavailable} onclick={() => run(() => defaultPreset(p.id),'Les sessions sans choix explicite suivront ce preset.')}>Définir par défaut</Button>{/if}
               <a href="#bench/speed">Comparer</a>
             </div>
-            <Button icon={Play} disabled={blocked || locked || (!!p.unavailable && !p.trial_ready) || !!status.eng?.trial} onclick={() => trial(p)}>Essayer</Button>
-            <Button icon={Power} {disabled} variant="primary" onclick={() => activate(p)}>{p.loaded_engine ? 'Recharger' : 'Charger'}</Button>
+            <Button icon={Play} disabled={!loadable} onclick={() => trial(p)}>Essayer</Button>
+            <Button icon={Power} disabled={!loadable} variant="primary" onclick={() => p.unavailable ? verify(p) : activate(p)}>{p.loaded_engine ? 'Recharger' : 'Charger'}</Button>
           {/snippet}
         </PresetEditor>
       {/key}

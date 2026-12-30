@@ -89,12 +89,15 @@ def launch_args(directory, owner, image, memory):
         env.update(M5_GDP='bf16' if OPT['original'] else 'int8', M5_KV='ram')
     else:
         env.update(QE_KV_BITS=4 if OPT['kv4'] else 8)
+    # En milliards d'octets, comme dans EngineX.
+    margin = OPT.get('margin_mib')
+    free = ['--free-vram', f'{margin * 1048576 / 1e9:.3f}'] if margin else []
     return ['create', '--name', NAME, '--label', LABEL + '=' + owner, '--network', 'none',
             '--gpus', 'all', '--ipc=host', '--ulimit', 'memlock=-1',
             '--memory', f'{memory - 4096}m', '--mount',
             f'type=bind,src={directory},dst=/app/models/bench,readonly',
             *(x for k, v in env.items() for x in ('-e', f'{k}={v}')),
-            image, '--max-ctx', str(OPT['ctx']), '--think', '0']
+            image, *free, '--max-ctx', str(OPT['ctx']), '--think', '0']
 
 
 # Ce code est exécuté par le Python de l'image, sans port publié.

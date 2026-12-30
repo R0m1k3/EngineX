@@ -15,10 +15,13 @@ pub struct Options {
     pub(crate) ctx: u32,
     pub(crate) original: bool,
     pub(crate) kv4: bool,
-    /// Brouillons de la tête MTP (profils Qwen). Omis quand il est faux :
-    /// la version précédente refuserait ce champ après un retour arrière.
+    /// Brouillons de la tête MTP. Omis quand il est faux : la version
+    /// précédente refuserait ce champ après un retour arrière.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) mtp: bool,
+    /// Mio laissés libres sur chaque carte ; la marge de QEngine sinon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) margin_mib: Option<u32>,
 }
 
 impl Default for Options {
@@ -30,6 +33,7 @@ impl Default for Options {
             original: false,
             kv4: false,
             mtp: false,
+            margin_mib: None,
         }
     }
 }
@@ -39,6 +43,11 @@ impl Options {
         if self.secondary == Some(self.primary) || !matches!(self.ctx, 32768 | 65536 | 131072) {
             return Err(ApiError::Invalid(
                 "Vérifiez les cartes et le contexte du banc QEngine.".into(),
+            ));
+        }
+        if self.margin_mib.is_some_and(|m| !(256..=4096).contains(&m)) {
+            return Err(ApiError::Invalid(
+                "La marge par carte de QEngine va de 256 à 4096 Mio.".into(),
             ));
         }
         Ok(())
@@ -93,14 +102,33 @@ pub async fn download(
 mod tests {
     use super::Options;
 
-    /// Les versions précédentes refusent un champ inconnu : sans MTP, le
-    /// réglage enregistré doit rester lisible après un retour arrière.
+    /// Les versions précédentes refusent un champ inconnu : sans MTP ni marge,
+    /// le réglage enregistré doit rester lisible après un retour arrière.
     #[test]
-    fn mtp_is_stored_only_when_enabled() {
+    fn newer_fields_are_stored_only_when_set() {
         let mut o = Options::default();
-        assert!(serde_json::to_value(&o).unwrap().get("mtp").is_none());
+        let saved = serde_json::to_value(&o).unwrap();
+        assert!(
+            saved.get("mtp").is_none() && saved.get("margin_mib").is_none(),
+            "{saved}"
+        );
         o.mtp = true;
+        o.margin_mib = Some(512);
         let saved = serde_json::to_string(&o).unwrap();
-        assert!(serde_json::from_str::<Options>(&saved).unwrap().mtp);
+        let back: Options = serde_json::from_str(&saved).unwrap();
+        assert!(back.mtp);
+        assert_eq!(back.margin_mib, Some(512));
+    }
+
+    /// Une marge trop faible ferait échouer le chargement, un quart d'heure plus tard.
+    #[test]
+    fn margin_has_bounds() {
+        for (mib, ok) in [(0, false), (255, false), (256, true), (4096, true), (4097, false)] {
+            let o = Options {
+                margin_mib: Some(mib),
+                ..Options::default()
+            };
+            assert_eq!(o.validate().is_ok(), ok, "{mib}");
+        }
     }
 }

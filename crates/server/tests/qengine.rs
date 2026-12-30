@@ -104,3 +104,216 @@ async fn codex_config_announces_the_qengine_context() {
     let toml = r.body["toml"].as_str().expect(&r.text);
     assert!(toml.contains("model_context_window = 131072"), "{toml}");
 }
+
+/// QEngine factice, rangé comme le vrai : son « python » note l'environnement
+/// et les arguments reçus, puis répond aux deux contrôles d'un essai.
+/// `served` : contexte que le moteur annonce, celui demandé par défaut.
+struct Native {
+    e: common::Env,
+    /// Preset llama.cpp en service avant l'essai.
+    before: i64,
+    /// Preset QEngine à essayer.
+    candidate: i64,
+    seen: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn executable(path: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn native(options: serde_json::Value, served: Option<u32>) -> Native {
+    measured(options, served, json!({"content":"Le renard saute."})).await
+}
+
+/// `last` : réponse à la mesure de vitesse, après les deux contrôles.
+async fn measured(options: serde_json::Value, served: Option<u32>, last: serde_json::Value) -> Native {
+    let dir = tempfile::tempdir().unwrap();
+    let smi = dir.path().join("nvidia-smi");
+    executable(
+        &smi,
+        "#!/bin/sh\necho '0, NVIDIA GeForce RTX 5060 Ti, 16311, 500, 40, 620.70.06'\n\
+         echo '1, NVIDIA GeForce RTX 3060, 12288, 300, 45, 620.70.06'\n",
+    );
+    let e = common::env_cfg("", |c| c.nvidia_smi = smi).await;
+    let before = common::make_active_preset(&e).await;
+    sqlx::query("UPDATE models SET meta=json_set(meta,'$.arch','nemochonk')")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let answers = dir.path().join("answers.json");
+    let tool = json!({"name":"get_weather","arguments":"{\"city\":\"Paris\"}"});
+    std::fs::write(
+        &answers,
+        json!([{"content":"42"},{"tool_calls":[tool]},last]).to_string(),
+    )
+    .unwrap();
+    let seen = dir.path().join("seen");
+    let root = e.state.config().engines_dir().join("native/qengine-mistral5-1");
+    executable(
+        &root.join("terminal/python/bin/python3.12"),
+        &format!(
+            "#!/bin/sh\n(env; echo \"argv $*\") > '{seen}'\n\
+             while [ $# -gt 0 ]; do case \"$1\" in --port) port=$2;; --max-ctx) ctx=$2;; esac; shift; done\n\
+             FAKE_CHAT_SCRIPT='{answers}' exec '{fake}' --port \"$port\" -c {served}\n",
+            seen = seen.display(),
+            answers = answers.display(),
+            fake = common::fake_bin().display(),
+            served = served.map_or("\"$ctx\"".into(), |n| n.to_string()),
+        ),
+    );
+    let weights = e.state.config().models_dir.join(".enginex-mistral5-001e8a39/complete");
+    for file in [
+        root.join("complete"),
+        root.join("build_mistral5/libqmistral5.so"),
+        weights,
+    ] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"").unwrap();
+    }
+    let copy = json!({"from":before,"name":"QEngine 65k"});
+    let candidate = e.send("POST", "/api/presets", copy).await.body["id"].as_i64().unwrap();
+    let settings = e.get("/api/presets").await.body[0]["settings"].clone();
+    let edit = json!({"name":"QEngine 65k","settings":settings,"revision":1,"engine":"qengine",
+        "driver_options":{"qengine":options}});
+    let r = e.send("PUT", &format!("/api/presets/{candidate}"), edit).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    Native {
+        e,
+        before,
+        candidate,
+        seen,
+        _dir: dir,
+    }
+}
+
+impl Native {
+    /// Lance l'essai et attend sa fin.
+    async fn trial(&self, body: serde_json::Value) -> serde_json::Value {
+        let path = format!("/api/presets/{}/try", self.candidate);
+        let r = self.e.send("POST", &path, body).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        let all = self
+            .e
+            .until("/api/engine/trials", |v| v[0]["status"] != "running")
+            .await;
+        self.e
+            .until("/api/engine/versions", |v| v["job"]["finished"] == true)
+            .await;
+        all[0].clone()
+    }
+    /// Valeur reçue par le moteur (`QE_MAX_SEQS=1` → `1`).
+    fn var(&self, name: &str) -> Option<String> {
+        let seen = std::fs::read_to_string(&self.seen).unwrap();
+        let line = seen.lines().find_map(|l| l.strip_prefix(&format!("{name}=")));
+        line.map(str::to_string)
+    }
+    fn argv(&self) -> String {
+        let seen = std::fs::read_to_string(&self.seen).unwrap();
+        seen.lines().find_map(|l| l.strip_prefix("argv ")).unwrap().to_string()
+    }
+}
+
+/// Un modèle de 63 Go met un quart d'heure à se charger : un essai réussi peut
+/// le garder en service au lieu de recharger l'ancien puis de nouveau le sien.
+#[tokio::test]
+async fn a_successful_trial_can_stay_loaded() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    let t = n.trial(json!({"keep":true})).await;
+    assert_eq!(t["status"], "done", "{t}");
+    assert_eq!(t["result"]["n_ctx"], 65536);
+    let engine =
+        n.e.until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+            .await;
+    assert_eq!(engine["loaded"]["id"], n.candidate, "{engine}");
+    let presets = n.e.get("/api/presets").await.body;
+    let of = |id: i64| presets.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap();
+    assert_eq!(of(n.candidate)["active"], true);
+    assert_eq!(of(n.candidate)["unavailable"], serde_json::Value::Null);
+    // Les sessions sans choix explicite gardent leur preset.
+    assert_eq!(of(n.before)["default"], true);
+    assert!(n.argv().contains("--max-ctx 65536"), "{}", n.argv());
+    assert!(!n.argv().contains("--mtp-k"), "{}", n.argv());
+}
+
+/// Sans cette demande, l'essai rend le moteur précédent, comme avant.
+#[tokio::test]
+async fn a_trial_gives_the_engine_back_by_default() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536}), None).await;
+    let t = n.trial(json!({})).await;
+    assert_eq!(t["status"], "done", "{t}");
+    let engine =
+        n.e.until("/api/engine", |v| v["trial"] == false && v["loaded"].is_object())
+            .await;
+    assert_eq!(engine["loaded"]["id"], n.before);
+    assert!(n.argv().contains("--mtp-k 0"), "{}", n.argv());
+    // Sans archive, QEngine relit toute la conversation à chaque appel.
+    let archive: f64 = n.var("QE_KV_ARCHIVE_GB").unwrap().parse().unwrap();
+    assert!(archive >= 1.0, "{archive}");
+}
+
+/// QEngine démarre quand même s'il manque de place, avec un contexte plus
+/// court. Un tel essai échoue, même quand on veut garder le modèle.
+#[tokio::test]
+async fn a_shortened_context_fails_the_trial() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536}), Some(40960)).await;
+    let t = n.trial(json!({"keep":true})).await;
+    assert_eq!(t["status"], "failed", "{t}");
+    let why = t["error"].as_str().unwrap();
+    assert!(why.contains("40960") && why.contains("65536"), "{why}");
+    let engine =
+        n.e.until("/api/engine", |v| v["trial"] == false && v["loaded"].is_object())
+            .await;
+    assert_eq!(engine["loaded"]["id"], n.before);
+}
+
+/// La vitesse s'ajoute aux contrôles, pour comparer les presets entre eux.
+#[tokio::test]
+async fn a_trial_reports_the_speed_of_a_local_engine() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    let t = n.trial(json!({})).await;
+    assert_eq!(t["result"]["text_ok"], true, "{t}");
+    for key in ["prompt_per_second", "predicted_per_second"] {
+        assert!(t["result"][key].as_f64().is_some_and(|v| v > 0.0), "{key} : {t}");
+    }
+}
+
+/// Une mesure refusée ne change pas le verdict des contrôles.
+#[tokio::test]
+async fn a_refused_measure_keeps_the_verdict() {
+    let options = json!({"primary":0,"secondary":1,"ctx":65536});
+    let n = measured(options, None, json!({"error":"mesure refusée"})).await;
+    let t = n.trial(json!({})).await;
+    assert_eq!(t["status"], "done", "{t}");
+    assert_eq!(t["result"]["tools_ok"], true);
+    assert_eq!(t["result"]["predicted_per_second"], serde_json::Value::Null);
+}
+
+/// Un moteur mort pendant la mesure n'est ni validé ni gardé.
+#[tokio::test]
+async fn an_engine_that_dies_after_the_checks_is_not_kept() {
+    let options = json!({"primary":0,"secondary":1,"ctx":65536});
+    let n = measured(options, None, json!({"crash":true})).await;
+    let t = n.trial(json!({"keep":true})).await;
+    assert_eq!(t["status"], "failed", "{t}");
+    let engine =
+        n.e.until("/api/engine", |v| v["trial"] == false && v["loaded"].is_object())
+            .await;
+    assert_eq!(engine["loaded"]["id"], n.before);
+}
+
+/// Une carte seule : QEngine calcule lui-même la place des experts.
+#[tokio::test]
+async fn one_card_keeps_the_automatic_plan_and_an_explicit_margin() {
+    let n = native(json!({"primary":1,"secondary":null,"ctx":32768,"margin_mib":512}), None).await;
+    let t = n.trial(json!({})).await;
+    assert_eq!(t["status"], "done", "{t}");
+    assert_eq!(n.var("CUDA_VISIBLE_DEVICES").as_deref(), Some("1"));
+    assert_eq!(n.var("M5_COLD_KEEP_GB"), None);
+    assert_eq!(n.var("M5_KV"), None);
+    // --free-vram compte en milliards d'octets.
+    assert!(n.argv().contains("--free-vram 0.537"), "{}", n.argv());
+}

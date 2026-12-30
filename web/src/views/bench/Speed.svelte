@@ -8,7 +8,7 @@
   let error = $state('');
   let loaded = $state(false);
   let busy = $state(false);
-  const number = (v: number | null) => v == null ? '—' : v.toLocaleString('fr-FR',{maximumFractionDigits:1});
+  const number = (v?: number | null) => v == null ? '—' : v.toLocaleString('fr-FR',{maximumFractionDigits:1});
   async function load() {
     try { rows = await trials(); loaded = true; error = ''; }
     catch (e) { error = message(e); }
@@ -26,7 +26,7 @@
 
 <section>
   <h2>Vitesse des presets</h2>
-  <p>Pour llama.cpp et Maxwell, EngineX mesure le chargement puis la génération de 128 jetons. Pour ik_llama.cpp, Strata et QEngine, il vérifie une réponse courte et un appel d’outil.</p>
+  <p>EngineX mesure le chargement puis la génération de 128 jetons. Pour ik_llama.cpp, Strata et QEngine, il vérifie d’abord une réponse courte et un appel d’outil.</p>
   <Button href="#presets">Choisir un preset à essayer</Button>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if loaded && !rows.length}<p>Aucun essai enregistré. Dans Presets, sélectionnez un modèle puis « Essayer ».</p>{/if}
@@ -50,8 +50,13 @@
           {:else}
           <div><dt>Premier texte</dt><dd>{r.first_text_ms == null ? 'Non mesuré' : number(r.first_text_ms) + ' ms'}</dd></div>
           <div><dt>Requête complète</dt><dd>{number(r.total_ms)} ms</dd></div>
+          {/if}
+          {#if !r.text_ok || r.predicted_per_second != null}
           <div><dt>Lecture</dt><dd>{number(r.prompt_per_second)} j/s</dd></div>
           <div><dt>Génération</dt><dd>{number(r.predicted_per_second)} j/s</dd></div>
+          {/if}
+          {#if r.draft_n}
+          <div><dt>Brouillons acceptés</dt><dd>{Math.round(100 * (r.draft_n_accepted ?? 0) / r.draft_n)} %</dd></div>
           {/if}
         </dl>
         <p>Contexte effectif {number(r.n_ctx ?? null)} · Outils {r.tools_ok == null ? 'non vérifiés' : r.tools_ok ? 'détectés' : 'indisponibles'}

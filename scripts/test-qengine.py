@@ -30,6 +30,11 @@ class Banc(unittest.TestCase):
             self.assertNotIn('-p', args)
             self.assertEqual(args[-4:], ['--max-ctx', '32768', '--think', '0'])
 
+    def test_margin_is_optional(self):
+        args = load(margin_mib=512)['launch_args']('/modele', 'abc', 'image', 64000)
+        self.assertEqual(args[args.index('--free-vram') + 1], '0.537')
+        self.assertNotIn('--free-vram', load()['launch_args']('/modele', 'abc', 'image', 64000))
+
     def test_gpu_context_and_precision_matrix(self):
         for arch in ('nemochonk', 'qwen4exp'):
             for primary, secondary in ((0, None), (1, None), (0, 1), (1, 0)):

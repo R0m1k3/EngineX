@@ -12,6 +12,7 @@
     preset: Preset; arch?: string; dirty: boolean; driver: Driver; options: DriverOptions;
   } = $props();
   const qe = $derived(options.qengine);
+  const contexts = [32768, 65536, 131072];
   let explain = $state('');
   const protectedPreset = $derived(preset.active || preset.default || !!preset.loaded_engine);
   function choose(name: Driver) {
@@ -22,6 +23,10 @@
     } else if (reason && protectedPreset) {
       explain = `Dupliquez ce preset pour préparer les réglages de ${driverName(name)}. Ce moteur ne peut pas encore charger le modèle en session.`;
     } else {
+      // Premier passage à QEngine : garder le contexte du preset, pas les 32 768 d’origine.
+      if (name === 'qengine' && driver !== 'qengine' && preset.engine !== 'qengine') {
+        qe.ctx = contexts.filter(n => n <= preset.settings.ctx).pop() ?? contexts[0];
+      }
       driver = name;
     }
   }
@@ -54,20 +59,21 @@
     <Input label="Carte principale" type="number" min="0" max="255" bind:value={qe.primary} />
     <Input label="Seconde carte" type="number" min="0" max="255" placeholder="Aucune" value={qe.secondary ?? ''}
       oninput={e => qe.secondary = num(e.currentTarget.value)} />
-    <Select label="Contexte" bind:value={qe.ctx} options={[32768, 65536, 131072].map(value => ({value, label: value.toLocaleString('fr-FR') + ' jetons'}))} />
+    <Select label="Contexte" bind:value={qe.ctx} options={contexts.map(value => ({value, label: value.toLocaleString('fr-FR') + ' jetons'}))} />
+    <Input label="Marge par carte" unit="Mio" type="number" min="256" max="4096" placeholder="Auto" value={qe.margin_mib ?? ''} oninput={e => qe.margin_mib = num(e.currentTarget.value) ?? undefined} />
     {#if arch === 'nemochonk'}
       <Switch bind:checked={qe.original}>Projections en BF16</Switch>
     {:else}
       <Switch bind:checked={qe.kv4}>Cache KV sur 4 bits</Switch>
-      {#if preset.qengine_only || arch === 'qwen35'}
-        <Switch checked={!!qe.mtp} onchange={v => qe.mtp = v || undefined}>Brouillon MTP du modèle</Switch>
-      {/if}
+    {/if}
+    {#if preset.qengine_only || arch === 'qwen35' || arch === 'nemochonk'}
+      <Switch checked={!!qe.mtp} onchange={v => qe.mtp = v || undefined}>Brouillon MTP du modèle</Switch>
     {/if}
   </div>
   {#if preset.qengine_only}
-    <p>Agent-Venus utilise directement les poids KF4. Lancez un essai du preset avant la première session.</p>
+    <p>Agent-Venus utilise directement les poids KF4. Au premier chargement, EngineX vérifie le texte et les outils.</p>
   {:else if arch === 'qwen35'}
-    <p>QEngine utilise les poids INT4 de Qwen3.8-27B. Installez-les dans Paramètres → Moteur puis essayez le preset. Votre GGUF reste en place.</p>
+    <p>QEngine utilise les poids INT4 de Qwen3.8-27B. Installez-les dans Paramètres → Moteur puis chargez le preset. Votre GGUF reste en place.</p>
   {:else}
   <p>QEngine utilise des poids distincts du GGUF. Le script ci-dessous permet aussi un essai sur une autre machine.</p>
   {#if dirty}

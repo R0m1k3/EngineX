@@ -364,6 +364,50 @@ mod tests {
         assert_eq!(after(&on, "--mtp-k"), None);
         assert_eq!(after(&on, "--kv-bits"), Some("8"));
     }
+    /// NemoChonk sur deux cartes. QEngine réserve d'office la place de trente-deux
+    /// conversations ; EngineX n'en sert qu'une et rend le reste aux experts.
+    #[test]
+    fn nemochonk_reserves_room_for_one_conversation() {
+        // Contexte que QEngine 2.7.3 sert selon cette réserve (Gio par carte,
+        // brouillons compris), d'après son propre calcul (`m5_run --need`).
+        const FAST: &[(f64, u32)] = &[
+            (1.0, 53248),
+            (1.05, 98304),
+            (1.1, 143360),
+            (1.16, 196608),
+            (1.2, 229376),
+        ];
+        const BF16: &[(f64, u32)] = &[
+            (1.05, 36864),
+            (1.12, 98304),
+            (1.16, 135168),
+            (1.2, 167936),
+            (1.25, 212992),
+        ];
+        for (original, table) in [(false, FAST), (true, BF16)] {
+            for ctx in [32768, 65536, 131072] {
+                let q = crate::qengine::Options {
+                    ctx,
+                    original,
+                    ..Default::default()
+                };
+                let env = runtime::nemo_env(&q);
+                let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+                let keep: f64 = get("M5_COLD_KEEP_GB").expect("réserve").parse().unwrap();
+                let served = table.iter().rev().find(|(k, _)| *k <= keep).map_or(0, |r| r.1);
+                assert!(
+                    served >= ctx + 65536,
+                    "{ctx} : {keep} Gio ne servent que {served} jetons"
+                );
+                // Le calcul automatique garde environ 2 Gio.
+                assert!(keep <= 1.3, "{ctx} : {keep}");
+                // Sans M5_KV, une réserve imposée remet le cache sur les cartes.
+                assert_eq!(get("M5_KV"), Some("ram"));
+                let pool: u32 = get("M5_KV_RAM_TOKENS").unwrap().parse().unwrap();
+                assert!(pool >= ctx + 57344 + 65536, "{pool}");
+            }
+        }
+    }
     #[test]
     fn structured_tool() {
         let mut msg = json!({"tool_calls":[{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]});

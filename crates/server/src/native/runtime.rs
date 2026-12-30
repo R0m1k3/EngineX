@@ -166,6 +166,28 @@ pub(super) fn qwen_args(q: &crate::qengine::Options) -> Vec<String> {
     }
     args.into_iter().map(String::from).collect()
 }
+/// NemoChonk. Sur deux cartes, QEngine garde d'office la place de trente-deux
+/// conversations (environ 2 Gio par carte) ; EngineX n'en sert qu'une et rend le
+/// reste aux experts. Réserve tirée du calcul de QEngine 2.7.3, brouillons
+/// compris : trop petite, le moteur démarre quand même avec un contexte plus
+/// court, ce que l'essai refuse.
+pub(super) fn nemo_env(q: &crate::qengine::Options) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("M5_GDP", if q.original { "bf16" } else { "int8" }.to_string()),
+        ("M5_ROWS", "8".into()),
+        ("M5_OWN_FFN", "0".into()),
+    ];
+    if q.secondary.is_some() {
+        let keep = 1.02 + 1.22e-6 * f64::from(q.ctx) + if q.original { 0.07 } else { 0. };
+        env.extend([
+            // Sans ce choix explicite, une réserve imposée remet le cache sur les cartes.
+            ("M5_KV", "ram".into()),
+            ("M5_KV_RAM_TOKENS", (2 * q.ctx + 131_072).max(262_144).to_string()),
+            ("M5_COLD_KEEP_GB", format!("{keep:.2}")),
+        ]);
+    }
+    env.into_iter().map(|(k, v)| (k.into(), v)).collect()
+}
 pub async fn spec(
     s: &AppState,
     p: &PresetRow,
@@ -274,31 +296,31 @@ pub async fn spec(
             if package == super::venus::PACKAGE {
                 env.push(("FLASH_PAR".into(), "tp".into()));
             }
-            if matches!(package, super::QWEN27 | super::venus::PACKAGE) {
-                args.extend(qwen_args(&q));
-            } else {
-                args.extend(["--mtp-k".into(), "0".into()]);
-                for (key, value) in [
-                    ("M5_GDP", if q.original { "bf16" } else { "int8" }),
-                    // M5_KV imposé désactive le calcul automatique de la marge
-                    // des experts sur deux cartes. Une seule conversation ici.
-                    ("M5_ROWS", "8"),
-                    ("M5_KV_CACHE_ROWS", "4096"),
-                    ("M5_OWN_FFN", "0"),
-                ] {
-                    env.push((key.into(), value.into()))
-                }
+            if let Some(mib) = q.margin_mib {
+                // En milliards d'octets.
+                let free = f64::from(mib) * 1_048_576. / 1e9;
+                args.extend(["--free-vram".into(), format!("{free:.3}")]);
             }
+            // Conversations gardées en mémoire vive (Gio). À zéro, QEngine relit
+            // tout le contexte à chaque appel. Il s'arrête avant la réserve du système.
+            let archive = if matches!(package, super::QWEN27 | super::venus::PACKAGE) {
+                args.extend(qwen_args(&q));
+                "6"
+            } else {
+                if !q.mtp {
+                    args.extend(["--mtp-k".into(), "0".into()]);
+                }
+                env.extend(nemo_env(&q));
+                "3"
+            };
             for (key, value) in [
                 ("QE_FETCH_ASSETS", "0"),
                 ("QE_MAX_SEQS", "1"),
                 ("QE_READ_AHEAD", "0"),
-                ("QE_KV_ARCHIVE_GB", "0"),
+                ("QE_KV_ARCHIVE_GB", archive),
             ] {
                 env.push((key.into(), value.into()))
             }
-            // Le pool contient aussi l’état récurrent. QEngine calcule la
-            // place qui lui revient en plus du contexte demandé à --max-ctx.
             cards(q.primary, q.secondary)
         }
         _ => return Err(ApiError::BadRequest),
