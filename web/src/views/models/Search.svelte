@@ -207,7 +207,13 @@
           </div>
         {/if}
       {:else}
-        <p>Ce profil QEngine utilise les poids natifs et un preset du modèle GGUF correspondant. Vous pouvez installer les poids dans les paramètres du moteur.</p>
+        {#if installed(hit.repo)}
+          <p>Ce modèle est installé. Chargez-le ou changez ses réglages dans <a href="#presets">Presets</a>.</p>
+        {:else if hit.repo.includes('NemoChonk')}
+          <p>Ces poids s’installent dans les paramètres du moteur. EngineX crée alors un preset QEngine, sans télécharger de GGUF.</p>
+        {:else}
+          <p>Ce profil QEngine utilise les poids natifs et un preset du modèle GGUF correspondant. Vous pouvez installer les poids dans les paramètres du moteur.</p>
+        {/if}
         <div><Button href="#settings/engine">Ouvrir les réglages de QEngine</Button></div>
       {/if}
     </section>
@@ -292,7 +298,7 @@
             </span>
             <span class="hmeta num">
               {#if h.kind === 'venus'}QEngine · KF4 · 46,16 Go · {installed(h.repo) ? 'Installé' : 'Installation locale'}
-              {:else if h.kind === 'profile'}QEngine · Poids natifs dans les paramètres
+              {:else if h.kind === 'profile'}QEngine · {installed(h.repo) ? 'Installé' : 'Poids natifs dans les paramètres'}
               {:else}{h.kind === 'external' ? 'Fiche externe' : 'GGUF'}{h.arch ? ' · ' + h.arch : ''} · {int(h.downloads)} téléchargements{#if h.updated}, mis à jour le {date(h.updated)}{/if}{/if}
             </span>
             <span class="chev"><Icon icon={ChevronRight} size={18} /></span>

@@ -306,6 +306,7 @@ impl AppState {
         crate::sandboxes::boot(self).await?;
         crate::engine_api::measure_vram_others(self).await;
         crate::blackbox::open(self).await;
+        crate::models::adopt(self).await;
         crate::engine_api::boot(self).await?;
         crate::models::boot(self).await?;
         crate::crons::spawn(self);

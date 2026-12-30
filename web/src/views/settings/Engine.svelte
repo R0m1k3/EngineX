@@ -34,7 +34,8 @@
   const labBusy = $derived(lab && ['queued', 'running', 'cancelling', 'unknown'].includes(lab.status));
 
   async function installLocal(name: Driver, model?: 'qwen38-27b') {
-    const size = model ? '836 Mo pour le moteur et 19,5 Go pour les poids INT4 de Qwen3.8-27B dans /models' : name === 'qengine' ? '1,2 Go pour le moteur et 63,3 Go pour les poids de NemoChonk dans /models' : name === 'strata' ? '734 Mo' : '1,5 Go';
+    const where = ', sur le disque des téléchargements s’il a la place, sinon dans /models';
+    const size = model ? `836 Mo pour le moteur s’il manque et 19,5 Go pour les poids INT4 de Qwen3.8-27B${where}` : name === 'qengine' ? `1,2 Go pour le moteur s’il manque et 63,3 Go pour les poids de NemoChonk${where}` : name === 'strata' ? '734 Mo' : '1,5 Go';
     if (await confirmDialog(`EngineX téléchargera ${size}. Le modèle en service restera chargé. Un essai du preset sera nécessaire avant la première session.`, {title: `Installer ${driverName(name)}`, confirm: 'Installer'})) {
       await run(() => installDriver(name, model));
     }

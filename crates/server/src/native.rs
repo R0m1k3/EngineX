@@ -31,8 +31,15 @@ struct Artifact {
     size: u64,
     sha: String,
 }
+impl Artifact {
+    /// Nom du fichier de poids, dernier segment de son adresse.
+    fn file_name(&self) -> &str {
+        self.url.rsplit('/').next().expect("fichier")
+    }
+}
 static CATALOG: LazyLock<HashMap<String, Vec<Artifact>>> =
     LazyLock::new(|| serde_json::from_str(include_str!("motors.json")).expect("catalogue des moteurs"));
+pub mod nemo;
 pub mod venus;
 pub const QWEN27: &str = "qengine-qwen38";
 pub fn package(p: &crate::presets::PresetRow) -> &str {
@@ -67,28 +74,70 @@ pub fn root(s: &AppState, name: &str) -> PathBuf {
         .join("native")
         .join(version(name).expect("moteur natif"))
 }
-fn weights(s: &AppState, name: &str) -> PathBuf {
-    if name == QWEN27 {
-        return s.config().models_dir.join(".enginex-Qwen3.8-27B-INT4-23af0959");
+/// Modèle autonome de QEngine : ses poids ne servent à aucun autre moteur.
+pub fn standalone(repo: &str) -> bool {
+    matches!(repo, venus::REPO | nemo::REPO)
+}
+/// Fichier d'un modèle autonome, d'après le manifeste compilé.
+pub fn owns(repo: &str, file: &str) -> bool {
+    match repo {
+        venus::REPO => venus::FILES.iter().any(|f| f.name == file),
+        nemo::REPO => file == nemo::MARKER || nemo::FILES.iter().any(|f| f.name == file),
+        _ => false,
     }
-    s.config().models_dir.join(".enginex-mistral5-001e8a39")
+}
+/// Dossier d'un dépôt sous la racine d'un emplacement.
+pub fn folder(repo: &str) -> &str {
+    if repo == nemo::REPO { nemo::DIR } else { repo }
+}
+fn weights_dir(name: &str) -> &'static str {
+    if name == QWEN27 {
+        ".enginex-Qwen3.8-27B-INT4-23af0959"
+    } else {
+        nemo::DIR
+    }
+}
+/// Poids natifs, dans l'emplacement qui les contient entiers, sinon dans celui
+/// où leur téléchargement a commencé.
+fn weights(s: &AppState, name: &str) -> PathBuf {
+    let dir = weights_dir(name);
+    let dirs: Vec<PathBuf> = stores::list(s.config()).iter().map(|x| x.path.join(dir)).collect();
+    dirs.iter()
+        .find(|d| d.join(nemo::MARKER).is_file())
+        .or_else(|| dirs.iter().find(|d| d.is_dir()))
+        .cloned()
+        .unwrap_or_else(|| s.config().models_dir.join(dir))
+}
+/// Modèle dont un preset QEngine créé sur un GGUF lit les poids.
+pub async fn borrowed(s: &AppState, p: &crate::presets::PresetRow) -> Result<Option<i64>, ApiError> {
+    if package(p) != "qengine" || p.repo == nemo::REPO {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar("SELECT id FROM models WHERE repo=?")
+        .bind(nemo::REPO)
+        .fetch_optional(s.db())
+        .await?)
 }
 pub fn present(s: &AppState, name: &str) -> bool {
-    if version(name).is_none() {
-        return false;
-    }
-    let dir = root(s, name);
+    version(name).is_some()
+        && programs(&root(s, name), name)
+        && (!matches!(name, "qengine" | QWEN27) || weights(s, name).join(nemo::MARKER).is_file())
+}
+/// Moteur installé, sans regarder ses poids.
+fn programs(dir: &Path, name: &str) -> bool {
     dir.join("complete").is_file()
-        && program(&dir, name).is_file()
+        && program(dir, name).is_file()
         && match name {
             venus::PACKAGE => dir.join("build/libqflash_q35.so").is_file(),
-            QWEN27 => dir.join("build/libqengine.so").is_file() && weights(s, name).join("complete").is_file(),
+            QWEN27 => dir.join("build/libqengine.so").is_file(),
             "strata" => dir.join("ncx/strata-nemochonk").is_file(),
-            "qengine" => {
-                dir.join("build_mistral5/libqmistral5.so").is_file() && weights(s, name).join("complete").is_file()
-            }
+            "qengine" => dir.join("build_mistral5/libqmistral5.so").is_file(),
             _ => true,
         }
+}
+/// Fichiers à télécharger : poids seuls si le moteur est déjà là.
+fn missing(files: &[Artifact], installed: bool) -> Vec<&Artifact> {
+    files.iter().filter(|f| !installed || f.kind == "weights").collect()
 }
 fn program(dir: &Path, name: &str) -> PathBuf {
     dir.join(if name == "ik_llama.cpp" {
@@ -255,27 +304,38 @@ async fn prepare(s: &AppState, name: &str, files: &[Artifact], cancel: &Cancella
     fs::create_dir_all(parent).await?;
     stores::check_room(parent, 5 << 30)?;
     let stage = tempfile::Builder::new().prefix("native-").tempdir_in(parent)?;
+    let installed = programs(&dir, name);
+    let files = missing(files, installed);
+    engine_api::set_job(s, |j| j.total_bytes = files.iter().map(|f| f.size).sum());
     let mut offset = 0;
 
-    let model = weights(s, name);
+    let mut model = weights(s, name);
     if matches!(name, "qengine" | QWEN27) {
-        let need = files.iter().filter(|x| x.kind == "weights").map(|x| x.size).sum();
-        stores::check_room(&s.config().models_dir, need)?;
+        let need = files
+            .iter()
+            .filter(|x| x.kind == "weights" && !model.join(x.file_name()).is_file())
+            .map(|x| x.size)
+            .sum();
+        if !model.is_dir() {
+            model = stores::roomy(s, need).await.join(weights_dir(name));
+        }
+        stores::check_room(model.parent().expect("emplacement"), need)?;
         fs::create_dir_all(&model).await?;
         anyhow::ensure!(!model.is_symlink(), "Dossier de poids non valide");
     }
     fs::create_dir_all(stage.path().join("home")).await?;
+    let tested = if installed { dir.as_path() } else { stage.path() }.to_owned();
     let mut checked = false;
     for f in files {
         if f.kind == "weights" && !checked {
-            diagnostic(stage.path(), name).await?;
+            diagnostic(&tested, name).await?;
             checked = true;
         }
         let data = f.kind == "weights";
         let target = if f.kind == "tokenizer" {
             stage.path().join("tekken.json")
         } else if data {
-            model.join(f.url.rsplit('/').next().expect("fichier"))
+            model.join(f.file_name())
         } else {
             stage.path().join("archive")
         };
@@ -316,13 +376,20 @@ async fn prepare(s: &AppState, name: &str, files: &[Artifact], cancel: &Cancella
     }
     engine_api::set_job(s, |j| j.step = "test");
     if !checked {
-        diagnostic(stage.path(), name).await?;
+        diagnostic(&tested, name).await?;
     }
     if matches!(name, "qengine" | QWEN27) {
-        fs::write(model.join("complete"), b"1").await?;
+        fs::write(model.join(nemo::MARKER), b"1").await?;
     }
-    fs::write(stage.path().join("complete"), b"1").await?;
-    fs::rename(stage.path(), dir).await?;
+    if !installed {
+        fs::write(stage.path().join("complete"), b"1").await?;
+        fs::rename(stage.path(), dir).await?;
+    }
+    if name == "qengine"
+        && let Some((id, 0)) = nemo::adopt(s).await?
+    {
+        crate::presets::create_auto(s, id).await?;
+    }
     Ok(())
 }
 
@@ -346,6 +413,15 @@ mod tests {
         assert!(destination("ncx", Path::new("/usr/bin/x")).is_none());
         assert!(destination("ikbin", Path::new("app/llama-server")).is_some());
         assert!(serde_json::from_value::<Request>(json!({"url":"https://example.org"})).is_err());
+    }
+    /// Poids supprimés puis réinstallés : le moteur, resté là, ne se retélécharge pas.
+    #[test]
+    fn an_installed_engine_only_fetches_its_weights() {
+        let files = &CATALOG["qengine"];
+        assert_eq!(missing(files, false).len(), files.len());
+        let rest = missing(files, true);
+        assert_eq!(rest.len(), nemo::FILES.len());
+        assert!(rest.iter().all(|f| f.kind == "weights"));
     }
     /// Valeur qui suit `flag` dans une commande.
     fn after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

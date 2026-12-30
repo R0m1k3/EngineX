@@ -89,11 +89,11 @@ pub fn reason(engine: &str, arch: &str) -> Option<&'static str> {
 
 impl PresetRow {
     pub fn engine_reason(&self, engine: &str) -> Option<&'static str> {
-        if self.repo == crate::native::venus::REPO {
+        if crate::native::standalone(&self.repo) {
             return Some(if engine == "qengine" {
                 "Essayez ce preset QEngine pour vérifier le texte et les outils."
             } else {
-                "Les poids KF4 d’Agent-Venus exigent QEngine."
+                "Ces poids ne servent qu’à QEngine."
             });
         }
         reason(engine, &self.arch)

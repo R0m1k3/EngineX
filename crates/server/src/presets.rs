@@ -199,7 +199,7 @@ async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let meta: GgufMeta = serde_json::from_str(&m.meta)?;
-    if m.repo == crate::native::venus::REPO {
+    if crate::native::standalone(&m.repo) {
         let options = crate::qengine::Options {
             ctx: 65536,
             mtp: true,
@@ -209,22 +209,26 @@ async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>)
             ctx: options.ctx.into(),
             ..Default::default()
         };
-        let inputs = SourceInputs {
-            generation_config: Some((
-                format!(
-                    "https://huggingface.co/{}/blob/{}/generation_config.json",
-                    m.repo,
-                    crate::native::venus::REV
-                ),
-                sampling::from_generation_config(&json!({"temperature":1.0,"top_p":0.95,"top_k":20})),
-            )),
-            ..Default::default()
+        let (label, inputs) = if m.repo == crate::native::nemo::REPO {
+            ("NemoChonk 95B-A7B QEngine", read_sources(state, &m.repo, &meta).await)
+        } else {
+            let source = format!(
+                "https://huggingface.co/{}/blob/{}/generation_config.json",
+                m.repo,
+                crate::native::venus::REV
+            );
+            let values = json!({"temperature":1.0,"top_p":0.95,"top_k":20});
+            let inputs = SourceInputs {
+                generation_config: Some((source, sampling::from_generation_config(&values))),
+                ..Default::default()
+            };
+            ("Agent-Venus 35B-A3B KF4", inputs)
         };
         let merged = sampling::merge(&inputs, true);
         settings.sampling = merged.values.clone();
         let t = now();
         return Ok(sqlx::query_scalar("INSERT INTO presets (name,model_id,settings,sources,created_at,updated_at,external_engine,qengine_options) VALUES(?,?,?,?,?,?,'qengine',?) RETURNING id")
-            .bind(name.unwrap_or_else(||"Agent-Venus 35B-A3B KF4".into())).bind(model_id)
+            .bind(name.unwrap_or_else(||label.into())).bind(model_id)
             .bind(serde_json::to_string(&settings)?).bind(serde_json::to_string(&merged)?).bind(t).bind(t)
             .bind(serde_json::to_string(&options)?).fetch_one(state.db()).await?);
     }
@@ -305,8 +309,8 @@ pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiEr
         "active": Some(p.id) == active,"engine":p.engine,"bench_harness":p.bench_harness,"revision":p.revision,
         "driver_options":serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?,
         "unavailable":p.engine_reason(&p.engine),
-        "qengine_only":p.repo==crate::native::venus::REPO,
-        "qengine_supported":crate::qengine::supported(&p.arch) || crate::native::qwen27(p) || p.repo==crate::native::venus::REPO,
+        "qengine_only":crate::native::standalone(&p.repo),
+        "qengine_supported":crate::qengine::supported(&p.arch) || crate::native::qwen27(p) || crate::native::standalone(&p.repo),
         "drivers":crate::drivers::ENGINES.map(|name|json!({"name":name,"reason":p.engine_reason(name)})),
     }))
 }
@@ -414,7 +418,7 @@ async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Res
             let did = s.spec.draft_model_id.ok_or(ApiError::BadRequest)?;
             if did == model_id
                 || !models::model(state, did).await.is_ok_and(|d| {
-                    d.repo != crate::native::venus::REPO && !enginex_hub::hf::is_mtp_file(&d.repo, &d.file)
+                    !crate::native::standalone(&d.repo) && !enginex_hub::hf::is_mtp_file(&d.repo, &d.file)
                 })
             {
                 return Err(ApiError::BadRequest);
@@ -471,14 +475,11 @@ pub async fn update(
         next.driver_options = serde_json::to_string(&opts)?;
     }
     let external = next.engine == "qengine";
-    if next.repo == crate::native::venus::REPO && !external {
-        return Err(ApiError::Invalid("Agent-Venus KF4 exige QEngine.".into()));
+    let standalone = crate::native::standalone(&next.repo);
+    if standalone && !external {
+        return Err(ApiError::Invalid("Ces poids ne servent qu’à QEngine.".into()));
     }
-    if external
-        && next.repo != crate::native::venus::REPO
-        && !crate::qengine::supported(&next.arch)
-        && !crate::native::qwen27(&next)
-    {
+    if external && !standalone && !crate::qengine::supported(&next.arch) && !crate::native::qwen27(&next) {
         return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
     }
     if let Err(reason) = next.usable() {

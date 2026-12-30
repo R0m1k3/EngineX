@@ -70,7 +70,9 @@
       <Switch checked={!!qe.mtp} onchange={v => qe.mtp = v || undefined}>Brouillon MTP du modèle</Switch>
     {/if}
   </div>
-  {#if preset.qengine_only}
+  {#if preset.qengine_only && arch === 'nemochonk'}
+    <p>QEngine lit directement les poids d’origine de NemoChonk. Pour les charger plus vite, placez-les sur le disque le plus rapide dans <a href="#models/local">Modèles → Locaux</a>.</p>
+  {:else if preset.qengine_only}
     <p>Agent-Venus utilise directement les poids KF4. Au premier chargement, EngineX vérifie le texte et les outils.</p>
   {:else if arch === 'qwen35'}
     <p>QEngine utilise les poids INT4 de Qwen3.8-27B. Installez-les dans Paramètres → Moteur puis chargez le preset. Votre GGUF reste en place.</p>

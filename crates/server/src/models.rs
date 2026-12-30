@@ -53,11 +53,10 @@ pub fn valid_file(name: &str) -> bool {
 
 /// Chemin local d'un fichier d'un dépôt, vérifié sous `models_dir`.
 pub fn model_path(models_dir: &Path, repo: &str, file: &str) -> Result<PathBuf, ApiError> {
-    if !valid_repo(repo) || !(valid_file(file) || (repo == venus::REPO && venus::FILES.iter().any(|f| f.name == file)))
-    {
+    if !valid_repo(repo) || !(valid_file(file) || crate::native::owns(repo, file)) {
         return Err(ApiError::BadRequest);
     }
-    let p = models_dir.join(repo).join(file);
+    let p = models_dir.join(crate::native::folder(repo)).join(file);
     if !p.starts_with(models_dir) {
         return Err(ApiError::BadRequest);
     }
@@ -514,6 +513,15 @@ async fn remove_parts(state: &AppState, id: i64) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Inscrit les poids natifs déjà installés. À faire avant de relancer le
+/// moteur : le preset en service peut changer de modèle. Un échec n'empêche
+/// pas l'appli de démarrer, il sera retenté au prochain lancement.
+pub async fn adopt(state: &AppState) {
+    if let Err(e) = crate::native::nemo::adopt(state).await {
+        tracing::warn!("inscription des poids de NemoChonk : {e:#}");
+    }
+}
+
 /// Au lancement : `running` → `queued`, `.part` orphelins supprimés, boucle.
 pub async fn boot(state: &AppState) -> anyhow::Result<()> {
     sqlx::query("UPDATE downloads SET state = 'queued' WHERE state = 'running'")
@@ -564,7 +572,7 @@ async fn refresh_meta(state: &AppState) {
             .await
             .unwrap_or_default();
     for (id, repo, shards, old, store) in rows {
-        if repo == venus::REPO {
+        if crate::native::standalone(&repo) {
             continue;
         }
         let Ok(dir) = stores::root(state.config(), store.as_deref()) else {
@@ -828,6 +836,15 @@ impl ModelRow {
     /// Racine de l'emplacement du modèle ; refus clair si le disque manque.
     pub fn root(&self, state: &AppState) -> Result<PathBuf, ApiError> {
         stores::root(state.config(), self.store.as_deref())
+    }
+
+    /// Nom à montrer : le fichier, ou le dépôt pour des poids en plusieurs morceaux.
+    pub fn label(&self) -> &str {
+        if crate::native::standalone(&self.repo) {
+            self.repo.rsplit('/').next().unwrap_or(&self.repo)
+        } else {
+            &self.file
+        }
     }
 
     /// Fichiers du modèle : tranches puis mmproj.

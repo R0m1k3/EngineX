@@ -22,9 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::{ApiError, ApiJson},
     models::{self, ModelRow, model_path},
+    presets::{self, PresetRow},
     state::AppState,
     stores::{self, Job},
-    system::setting,
 };
 
 #[derive(Deserialize)]
@@ -32,34 +32,32 @@ pub struct MoveBody {
     store: String,
 }
 
-/// Modèle utilisé par le preset actif (principal ou brouillon) ?
+/// Le preset lit-il ce modèle : poids principaux, brouillon ou poids natifs ?
+async fn reads(state: &AppState, p: &PresetRow, id: i64) -> Result<bool, ApiError> {
+    let opts: Value = serde_json::from_str(&p.settings)?;
+    Ok(p.model_id == id
+        || opts.pointer("/spec/draft_model_id").and_then(Value::as_i64) == Some(id)
+        || crate::native::borrowed(state, p).await? == Some(id))
+}
+
+/// Modèle utilisé par le preset chargé ou actif ?
 pub(crate) async fn in_use(state: &AppState, id: i64) -> Result<bool, ApiError> {
     if state.0.trial.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(true);
     }
-    if let Some(p) = crate::presets::running(state) {
-        let opts: Value = serde_json::from_str(&p.settings)?;
-        if p.model_id == id || opts.pointer("/spec/draft_model_id").and_then(Value::as_i64) == Some(id) {
-            return Ok(true);
-        }
+    if let Some(p) = presets::running(state)
+        && reads(state, &p, id).await?
+    {
+        return Ok(true);
     }
-    let Some(active) = setting(state, "preset.active")
-        .await?
-        .and_then(|v| v.parse::<i64>().ok())
-    else {
+    let Some(active) = presets::active_id(state).await? else {
         return Ok(false);
     };
-    let row: Option<(i64, String)> = sqlx::query_as("SELECT model_id, settings FROM presets WHERE id = ?")
-        .bind(active)
-        .fetch_optional(&state.0.db)
-        .await?;
-    let Some((model_id, settings)) = row else {
-        return Ok(false);
-    };
-    let draft = serde_json::from_str::<Value>(&settings)
-        .ok()
-        .and_then(|v| v.pointer("/spec/draft_model_id").and_then(Value::as_i64));
-    Ok(model_id == id || draft == Some(id))
+    match presets::preset(state, active).await {
+        Ok(p) => reads(state, &p, id).await,
+        Err(ApiError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn start(
@@ -115,15 +113,15 @@ pub async fn start(
         s.0.stores.end();
         drop(reservation);
         let note = match res {
-            Ok(()) => crate::feed::Note::new("download", "success", format!("Modèle déplacé : {}", m.file))
+            Ok(()) => crate::feed::Note::new("download", "success", format!("Modèle déplacé : {}", m.label()))
                 .body(format!("Vers {}", dst.display())),
             Err(e) if token.is_cancelled() => {
                 tracing::info!("déplacement de {} annulé : {e}", m.file);
-                crate::feed::Note::new("download", "info", format!("Déplacement annulé : {}", m.file))
+                crate::feed::Note::new("download", "info", format!("Déplacement annulé : {}", m.label()))
             }
             Err(e) => {
                 tracing::warn!("déplacement de {} : {e:#}", m.file);
-                crate::feed::Note::new("download", "error", format!("Déplacement en échec : {}", m.file))
+                crate::feed::Note::new("download", "error", format!("Déplacement en échec : {}", m.label()))
                     .body(format!("{e:#}"))
             }
         };

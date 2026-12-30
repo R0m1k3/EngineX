@@ -218,6 +218,17 @@ pub fn check_room(dir: &Path, need: u64) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Emplacement des téléchargements s'il a la place, sinon `/models`.
+pub async fn roomy(state: &AppState, need: u64) -> PathBuf {
+    let chosen = default_store(state)
+        .await
+        .and_then(|id| root(state.config(), id.as_deref()));
+    match chosen {
+        Ok(dir) if check_room(&dir, need).is_ok() => dir,
+        _ => state.config().models_dir.clone(),
+    }
+}
+
 // ---- Nature du disque ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

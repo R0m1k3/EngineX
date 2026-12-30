@@ -186,8 +186,9 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
     let s: PresetSettings = serde_json::from_str(&p.settings)?;
     let epoch = *state.0.stop_epoch.borrow();
     let m = models::model(state, p.model_id).await?;
-    if state.0.stores.moving(m.id) {
-        return Err(ApiError::Invalid(format!("{} est en cours de déplacement.", m.file)));
+    let borrowed = crate::native::borrowed(state, &p).await?;
+    if state.0.stores.moving(m.id) || borrowed.is_some_and(|id| state.0.stores.moving(id)) {
+        return Err(ApiError::Invalid(format!("{} est en cours de déplacement.", m.label())));
     }
     let dir = m.root(state)?;
     let model = model_path(&dir, &m.repo, &m.file)?;

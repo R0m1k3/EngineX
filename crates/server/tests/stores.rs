@@ -5,6 +5,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{Env, REPO, env};
+use enginex_server::stores;
 use serde_json::{Value, json};
 
 fn ssd(e: &Env) -> std::path::PathBuf {
@@ -44,6 +45,9 @@ async fn download_to_store_launch_and_move() {
     let r = e.send("PUT", "/api/stores/default", json!({"store": ssd_id})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(e.get("/api/stores").await.body["stores"][1]["default"], true);
+    // Poids de QEngine : sur ce disque, sauf s'ils n'y tiennent pas.
+    assert_eq!(stores::roomy(&e.state, 1).await, ssd(&e));
+    assert_eq!(stores::roomy(&e.state, u64::MAX / 4).await, e.state.config().models_dir);
 
     download(&e, json!({"repo": REPO, "quant": "Q8_0"})).await;
     let m = model(&e).await;

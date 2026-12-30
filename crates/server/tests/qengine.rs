@@ -105,6 +105,19 @@ async fn codex_config_announces_the_qengine_context() {
     assert!(toml.contains("model_context_window = 131072"), "{toml}");
 }
 
+const NEMO: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+const NEMO_DIR: &str = ".enginex-mistral5-001e8a39";
+const NEMO_FILES: [&str; 8] = [
+    "consolidated-00001-of-00004.safetensors",
+    "consolidated-00002-of-00004.safetensors",
+    "consolidated-00003-of-00004.safetensors",
+    "consolidated-00004-of-00004.safetensors",
+    "consolidated.safetensors.index.json",
+    "params.json",
+    "tekken.json",
+    "complete",
+];
+
 /// QEngine factice, rangé comme le vrai : son « python » note l'environnement
 /// et les arguments reçus, puis répond aux deux contrôles d'un essai.
 /// `served` : contexte que le moteur annonce, celui demandé par défaut.
@@ -165,14 +178,12 @@ async fn measured(options: serde_json::Value, served: Option<u32>, last: serde_j
             served = served.map_or("\"$ctx\"".into(), |n| n.to_string()),
         ),
     );
-    let weights = e.state.config().models_dir.join(".enginex-mistral5-001e8a39/complete");
-    for file in [
-        root.join("complete"),
-        root.join("build_mistral5/libqmistral5.so"),
-        weights,
-    ] {
+    let weights = e.state.config().models_dir.join(NEMO_DIR);
+    let mut files = vec![root.join("complete"), root.join("build_mistral5/libqmistral5.so")];
+    files.extend(NEMO_FILES.map(|f| weights.join(f)));
+    for file in files {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(file, b"").unwrap();
+        std::fs::write(&file, file.file_name().unwrap().as_encoded_bytes()).unwrap();
     }
     let copy = json!({"from":before,"name":"QEngine 65k"});
     let candidate = e.send("POST", "/api/presets", copy).await.body["id"].as_i64().unwrap();
@@ -346,4 +357,172 @@ async fn one_card_keeps_the_automatic_plan_and_an_explicit_margin() {
     assert_eq!(n.var("M5_KV"), None);
     // --free-vram compte en milliards d'octets.
     assert!(n.argv().contains("--free-vram 0.537"), "{}", n.argv());
+}
+
+impl Native {
+    async fn model(&self, repo: &str) -> Option<serde_json::Value> {
+        let all = self.e.get("/api/models").await.body;
+        all.as_array().unwrap().iter().find(|m| m["repo"] == repo).cloned()
+    }
+    async fn preset(&self, id: i64) -> Option<serde_json::Value> {
+        let all = self.e.get("/api/presets").await.body;
+        all.as_array().unwrap().iter().find(|p| p["id"] == id).cloned()
+    }
+    async fn load(&self, id: i64) {
+        let r = self.e.send("POST", &format!("/api/presets/{id}/load"), json!({})).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        self.e
+            .until("/api/engine/versions", |v| v["job"]["finished"] == true)
+            .await;
+        self.e
+            .until("/api/engine", |v| {
+                v["loaded"]["id"] == id && v["state"]["state"] == "ready"
+            })
+            .await;
+    }
+    /// Poids inscrits parmi les modèles, avec des empreintes que les fichiers
+    /// factices ne peuvent pas avoir : elles sont retirées.
+    async fn adopted(&self) -> i64 {
+        enginex_server::models::adopt(&self.e.state).await;
+        sqlx::query("UPDATE models SET sha256='{}' WHERE repo=?")
+            .bind(NEMO)
+            .execute(self.e.state.db())
+            .await
+            .unwrap();
+        self.model(NEMO).await.unwrap()["id"].as_i64().unwrap()
+    }
+}
+
+/// NemoChonk a ses propres poids dans QEngine : son preset n'a plus besoin du
+/// GGUF qui avait servi à le créer, et son essai reste bon.
+#[tokio::test]
+async fn nemochonk_weights_become_a_model_that_outlives_the_gguf() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    assert_eq!(n.trial(json!({})).await["status"], "done");
+    let gguf = n.preset(n.before).await.unwrap()["model_id"].as_i64().unwrap();
+    assert_eq!(n.preset(n.candidate).await.unwrap()["model_id"], gguf);
+
+    // Premier démarrage avec cette version, puis un autre.
+    for _ in 0..2 {
+        enginex_server::models::adopt(&n.e.state).await;
+    }
+    assert_eq!(n.e.get("/api/models").await.body.as_array().unwrap().len(), 2);
+    let m = n.model(NEMO).await.unwrap();
+    assert_eq!(m["available"], true, "{m}");
+    assert_eq!(m["presets"], json!([n.candidate]));
+    assert_eq!(m["size_bytes"], 63_329_284_335_u64);
+    let p = n.preset(n.candidate).await.unwrap();
+    assert_eq!(p["model_id"], m["id"]);
+    assert_eq!(p["qengine_only"], true);
+    assert_eq!(p["unavailable"], serde_json::Value::Null, "essai perdu");
+    assert_eq!(n.preset(n.before).await.unwrap()["model_id"], gguf);
+
+    n.load(n.candidate).await;
+    let r = n.e.send("DELETE", &format!("/api/models/{gguf}"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(n.preset(n.before).await.is_none());
+    n.load(n.candidate).await;
+    let dir = n.e.state.config().models_dir.join(NEMO_DIR);
+    assert!(
+        n.argv().contains(&format!("--model {} ", dir.display())),
+        "{}",
+        n.argv()
+    );
+}
+
+/// Les 63 Go se lisent huit fois plus vite sur le SSD. Le déplacement vérifie
+/// les fichiers : il ne coûte pas un nouvel essai.
+#[tokio::test]
+async fn nemochonk_weights_move_to_another_disk_without_a_new_trial() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    let id = n.adopted().await;
+    assert_eq!(n.trial(json!({})).await["status"], "done");
+    let ssd = n.e.dir.path().join("stores/ssd");
+    std::fs::create_dir_all(&ssd).unwrap();
+    let to = async |store: &std::path::Path| {
+        let body = json!({"store": store.to_string_lossy()});
+        n.e.send("POST", &format!("/api/models/{id}/move"), body).await
+    };
+    let r = to(&ssd).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    n.e.until("/api/stores", |v| v["job"].is_null()).await;
+    let m = n.model(NEMO).await.unwrap();
+    assert_eq!(m["store"], json!(ssd.to_string_lossy()), "{m}");
+    assert_eq!(m["available"], true);
+    for f in NEMO_FILES {
+        assert_eq!(std::fs::read(ssd.join(NEMO_DIR).join(f)).unwrap(), f.as_bytes());
+    }
+    let note = n.e.get("/api/feed").await.text;
+    assert!(
+        note.contains("Modèle déplacé : NemoChonk-Nano-95B-A7B-Preview"),
+        "{note}"
+    );
+    let main = n.e.state.config().models_dir.clone();
+    assert!(!main.join(NEMO_DIR).exists(), "ancien dossier resté");
+
+    let p = n.preset(n.candidate).await.unwrap();
+    assert_eq!(p["unavailable"], serde_json::Value::Null, "essai perdu");
+    n.load(n.candidate).await;
+    let dir = ssd.join(NEMO_DIR);
+    assert!(
+        n.argv().contains(&format!("--model {} ", dir.display())),
+        "{}",
+        n.argv()
+    );
+    // En service : ni déplacement ni suppression.
+    assert_eq!(to(&main).await.status, 409);
+    let r = n.e.send("DELETE", &format!("/api/models/{id}"), json!({})).await;
+    assert_eq!(r.status, 409, "{}", r.text);
+
+    n.load(n.before).await;
+    let r = n.e.send("DELETE", &format!("/api/models/{id}"), json!({})).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(!dir.exists());
+    enginex_server::models::adopt(&n.e.state).await;
+    assert!(n.model(NEMO).await.is_none(), "modèle supprimé revenu");
+    let engines = n.e.get("/api/engines").await.body;
+    assert_eq!(engines["engines"][4]["qengine_weights"]["nemochonk"], false);
+}
+
+/// Un preset QEngine créé sur le GGUF lit les mêmes poids : ils ne bougent pas
+/// tant qu'il est en service.
+#[tokio::test]
+async fn weights_read_through_a_gguf_preset_stay_in_place() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536}), None).await;
+    let id = n.adopted().await;
+    let gguf = n.preset(n.before).await.unwrap()["model_id"].clone();
+    sqlx::query("UPDATE presets SET model_id=? WHERE id=?")
+        .bind(gguf.as_i64())
+        .bind(n.candidate)
+        .execute(n.e.state.db())
+        .await
+        .unwrap();
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    let ssd = n.e.dir.path().join("stores/ssd");
+    std::fs::create_dir_all(&ssd).unwrap();
+    let body = json!({"store": ssd.to_string_lossy()});
+    let r = n.e.send("POST", &format!("/api/models/{id}/move"), body).await;
+    assert_eq!(r.status, 409, "{}", r.text);
+}
+
+/// Un preset créé sur ces poids part des réglages mesurés, avec QEngine seul.
+#[tokio::test]
+async fn a_new_preset_on_nemochonk_weights_uses_qengine() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":32768}), None).await;
+    let id = n.adopted().await;
+    let body = json!({"model_id":id,"name":"NemoChonk 2"});
+    let r = n.e.send("POST", "/api/presets", body).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let new = r.body["id"].as_i64().unwrap();
+    let p = n.preset(new).await.unwrap();
+    assert_eq!(p["engine"], "qengine");
+    assert_eq!(p["qengine_only"], true);
+    assert_eq!(p["trial_ready"], true, "{p}");
+    let q = &p["driver_options"]["qengine"];
+    assert_eq!((&q["ctx"], &q["mtp"]), (&json!(65536), &json!(true)));
+    for engine in ["llama.cpp", "strata", "ik_llama.cpp"] {
+        let body = json!({"name":"X","revision":p["revision"],"engine":engine,"settings":p["settings"]});
+        let r = n.e.send("PUT", &format!("/api/presets/{new}"), body).await;
+        assert_eq!(r.status, 400, "{engine} : {}", r.text);
+    }
 }

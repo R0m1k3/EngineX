@@ -93,13 +93,13 @@ pub fn trial_ready(s: &AppState, p: &PresetRow) -> bool {
         && present(s, super::package(p))
 }
 /// Un essai réussi vaut pour les réglages exacts du moteur, quels que soient
-/// le nom du preset et sa révision.
+/// le nom du preset, sa révision et le disque : un déplacement vérifie les fichiers.
 pub async fn qualified(s: &AppState, p: &PresetRow) -> Result<bool, ApiError> {
     if !trial_ready(s, p) {
         return Ok(false);
     }
     let config = crate::trials::configuration(s, p).await?.to_string();
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_trials WHERE json_remove(configuration,'$.name','$.id','$.revision')=json_remove(?,'$.name','$.id','$.revision') AND status='done' AND json_extract(result,'$.text_ok')=1 AND json_extract(result,'$.tools_ok')=1)").bind(config).fetch_one(s.db()).await?)
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_trials WHERE json_remove(configuration,'$.name','$.id','$.revision','$.store')=json_remove(?,'$.name','$.id','$.revision','$.store') AND status='done' AND json_extract(result,'$.text_ok')=1 AND json_extract(result,'$.tools_ok')=1)").bind(config).fetch_one(s.db()).await?)
 }
 pub async fn allowed(s: &AppState, p: &PresetRow) -> Result<(), ApiError> {
     if qualified(s, p).await? {
@@ -279,7 +279,7 @@ pub async fn spec(
             let q = opt.qengine;
             args.extend([
                 "--model".into(),
-                if package == super::venus::PACKAGE {
+                if super::standalone(&p.repo) {
                     model.parent().ok_or(ApiError::BadRequest)?.display().to_string()
                 } else {
                     weights(s, package).display().to_string()

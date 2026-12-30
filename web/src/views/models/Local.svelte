@@ -37,8 +37,12 @@
     }
   }
 
+  // Les poids de QEngine tiennent en plusieurs fichiers : leur dépôt les nomme mieux que le premier.
+  const native = (m: LocalModel) => !/\.gguf$/i.test(m.file);
+  const title = (m: LocalModel) => (native(m) && m.repo.split('/').pop()) || m.file;
+
   async function create(m: LocalModel) {
-    const name = await promptDialog('Nom du preset', {title:'Nouveau preset', value:m.file.split('/').pop()?.replace(/\.gguf$/i,'') ?? '', confirm:'Créer', maxlength:120});
+    const name = await promptDialog('Nom du preset', {title:'Nouveau preset', value:title(m).split('/').pop()?.replace(/\.gguf$/i,'') ?? '', confirm:'Créer', maxlength:120});
     if (!name) return;
     try {
       const result = await newPreset(m.id,name);
@@ -48,7 +52,7 @@
 
   async function remove(m: LocalModel) {
     const n = m.presets.length;
-    const ok = await confirmDialog(`Supprimer ${m.file} ?${n ? ` Supprime aussi ${n} preset${n > 1 ? 's' : ''}.` : ''}`, {
+    const ok = await confirmDialog(`Supprimer ${title(m)} ?${n ? ` Supprime aussi ${n} preset${n > 1 ? 's' : ''}.` : ''}`, {
       title: 'Supprimer le modèle',
       confirm: 'Supprimer',
       danger: true,
@@ -56,7 +60,7 @@
     if (!ok) return;
     try {
       await deleteModel(m.id);
-      toast(`${m.file} supprimé.`, 'ok');
+      toast(`${title(m)} supprimé.`, 'ok');
       await load();
     } catch (e) {
       error = message(e);
@@ -79,7 +83,7 @@
 
   async function move(m: LocalModel, to: string) {
     const ok = await confirmDialog(
-      `Copier ${m.file} (${octets(m.size_bytes)}) vers ${storeName(to)} ? La copie est vérifiée (sha256), puis l’original est supprimé.`,
+      `Copier ${title(m)} (${octets(m.size_bytes)}) vers ${storeName(to)} ? La copie est vérifiée (sha256), puis l’original est supprimé.`,
       { title: 'Déplacer le modèle', confirm: 'Déplacer' },
     );
     if (!ok) return;
@@ -122,7 +126,7 @@
               <div class="name">
                 <strong>{m.repo}</strong>
                 {#if m.mtp_file}<span><Badge>Brouillon MTP</Badge></span>{/if}
-                <span class="file">{m.presets.length} preset{m.presets.length > 1 ? 's' : ''} · {#if m.file === 'base.safetensors'}QEngine KF4 ({m.shards.length} fichiers){:else}{m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}{/if}</span>
+                <span class="file">{m.presets.length} preset{m.presets.length > 1 ? 's' : ''} · {#if m.file === 'base.safetensors'}QEngine KF4 ({m.shards.length} fichiers){:else if native(m)}QEngine, poids d’origine{:else}{m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}{/if}</span>
               </div>
             </td>
             <td data-l="Emplacement">
@@ -137,10 +141,10 @@
                 <Button disabled={m.moving || !m.available} onclick={() => create(m)}>Nouveau preset</Button>
               {/if}
               {#if (info?.stores.length ?? 0) > 1}
-                <Button variant="ghost" icon={FolderInput} label="Déplacer {m.file}" disabled={m.moving || !m.available || !!info?.job}
+                <Button variant="ghost" icon={FolderInput} label="Déplacer {title(m)}" disabled={m.moving || !m.available || !!info?.job}
                   onclick={(ev) => openMove(m, ev)} />
               {/if}
-              <Button variant="ghost" icon={Trash2} label="Supprimer {m.file}" disabled={m.moving} onclick={() => remove(m)} />
+              <Button variant="ghost" icon={Trash2} label="Supprimer {title(m)}" disabled={m.moving} onclick={() => remove(m)} />
             </td>
           </tr>
         {/each}
