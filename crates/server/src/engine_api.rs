@@ -953,8 +953,15 @@ pub(crate) async fn switch_to(
         .await
         .map_err(|e| failed(e.to_string()))?;
     let old_tools = tools_ok(state);
+    let _guard = state.0.auto.activation.lock().await;
+    if origin == SwitchOrigin::Auto && !crate::autoupdate::enabled(state).await {
+        return Ok(format!(
+            "{tag} téléchargé. Mise à jour automatique désactivée, moteur inchangé."
+        ));
+    }
     let was_fallback = state.0.fallback.swap(false, Ordering::SeqCst);
     set_settings(state, tag, Some(&old_active)).await.map_err(failed)?;
+    drop(_guard);
     reset_cache(state).await;
     if let Some(id) = presets::active_id(state).await.map_err(|e| failed(e.to_string()))? {
         set_job(state, |j| j.step = "loading");

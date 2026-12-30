@@ -266,3 +266,24 @@ async fn missing_gpus_at_test_is_not_skipped() {
     assert!(msg.starts_with("gpus_missing") && msg.contains("exit "), "{v}");
     assert!(v["pending"].is_null());
 }
+
+#[tokio::test]
+async fn disabling_during_download_keeps_current_engine() {
+    let e = env().await;
+    publish(&e.reg, "b13511", "; sleep 0.25; export FAKE_BUILD=13511;");
+    let state = e.state.clone();
+    let task = tokio::spawn(async move { tick(&state).await });
+    e.until("/api/engine/versions", |v| {
+        v["job"]["kind"] == "auto_update" && v["job"]["finished"] == false
+    })
+    .await;
+    let r = e.send("PUT", "/api/engine/auto-update", json!({"on":false})).await;
+    assert_eq!(r.body, json!({"on":false}));
+    task.await.unwrap();
+    let v = versions(&e).await;
+    assert_eq!(v["active"], "image");
+    assert_eq!(v["job"]["error"], Value::Null);
+    assert!(installed(&e, "server-cuda-b13511"));
+    tick(&e.state).await;
+    assert_eq!(versions(&e).await["active"], "image");
+}

@@ -36,6 +36,8 @@ pub struct Pending {
 #[derive(Default)]
 pub struct AutoState {
     next_check: Mutex<Option<Instant>>,
+    // Sérialise le dernier contrôle et le changement de version avec le réglage utilisateur.
+    pub(crate) activation: tokio::sync::Mutex<()>,
 }
 
 fn build_num(b: &str) -> u64 {
@@ -150,7 +152,10 @@ pub async fn tick(state: &AppState) {
     if due {
         check(state).await;
     }
-    activate_pending(state).await;
+    // Le téléchargement peut durer plusieurs minutes.
+    if enabled(state).await {
+        activate_pending(state).await;
+    }
 }
 
 async fn check(state: &AppState) {
@@ -261,6 +266,7 @@ pub async fn set_auto(State(state): State<AppState>, ApiJson(b): ApiJson<AutoBod
     if state.config().llama_bin.is_some() {
         return Err(ApiError::EnvOverride);
     }
+    let _guard = state.0.auto.activation.lock().await;
     set_setting(&state, "engine.auto_update", Some(if b.on { "on" } else { "off" })).await?;
     if b.on {
         // Contrôle au prochain tick.
