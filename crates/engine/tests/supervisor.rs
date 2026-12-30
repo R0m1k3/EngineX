@@ -229,6 +229,58 @@ async fn waits_for_previous_listener_before_launch() {
     assert!(s.stop(false).await);
 }
 
+/// Deux fausses cartes dont l'occupation se lit dans un fichier.
+fn cards(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let (smi, used) = (dir.join("nvidia-smi"), dir.join("used"));
+    std::fs::write(&used, "4").unwrap();
+    let script = format!(
+        "#!/bin/sh\nu=$(cat {})\necho \"0, RTX 5060 Ti, 16311, $u, 40, 620.70\"\necho \"1, RTX 3060, 12288, $u, 40, 620.70\"\n",
+        used.display()
+    );
+    std::fs::write(&smi, script).unwrap();
+    std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (smi, used)
+}
+
+#[tokio::test]
+async fn the_next_engine_waits_until_the_cards_are_free_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let (smi, used) = cards(dir.path());
+    let s = Supervisor::new(SupervisorConfig {
+        nvidia_smi: smi,
+        port,
+        log_path: dir.path().join("log"),
+        ready_timeout: Duration::from_secs(10),
+        load_limit: Duration::from_secs(60),
+    });
+    s.start(spec(common::fake_bin(), port)).await.unwrap();
+    until(&s, |st| matches!(st, EngineState::Ready { .. })).await;
+    // Le pilote rend la mémoire bien après la sortie du processus.
+    std::fs::write(&used, "9000").unwrap();
+    let file = used.clone();
+    let released = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        std::fs::write(&file, "120").unwrap();
+        std::time::Instant::now()
+    });
+    s.start(spec(common::fake_bin(), port)).await.unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        started >= released.await.unwrap(),
+        "relancé sur des cartes encore pleines"
+    );
+    until(&s, |st| matches!(st, EngineState::Ready { .. })).await;
+
+    // Un autre programme a pris la place entre-temps : l'attente reste bornée.
+    std::fs::write(&used, "3000").unwrap();
+    let t = std::time::Instant::now();
+    s.start(spec(common::fake_bin(), port)).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(9), "{:?}", t.elapsed());
+    assert!(s.stop(false).await);
+}
+
 #[tokio::test]
 async fn stop_during_port_wait_prevents_restart() {
     let dir = tempfile::tempdir().unwrap();

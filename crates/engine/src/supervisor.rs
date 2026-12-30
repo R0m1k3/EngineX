@@ -34,6 +34,10 @@ const EXIT_WAIT: Duration = Duration::from_secs(10);
 const PORT_WAIT: Duration = Duration::from_secs(75);
 pub const PORT_BUSY: &str = "Le port HTTP du moteur est encore occupé.";
 const VRAM_WAIT: Duration = Duration::from_secs(15);
+/// Écart toléré avec l'occupation d'avant le lancement (Mio par carte).
+const VRAM_SLACK: i64 = 256;
+/// Occupation inchangée depuis ce délai : le reste appartient à d'autres programmes.
+const VRAM_STEADY: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
@@ -132,6 +136,8 @@ pub fn spec_failure(lines: &[String]) -> Option<String> {
 struct Running {
     pid: u32,
     child: tokio::process::Child,
+    /// Occupation des cartes juste avant le lancement (Mio), si elle est lisible.
+    vram: Option<Vec<i64>>,
 }
 
 struct Inner {
@@ -242,7 +248,7 @@ impl Supervisor {
         if let Some(err) = child.stderr.take() {
             self.pump(err);
         }
-        Ok(Running { pid, child })
+        Ok(Running { pid, child, vram: None })
     }
 
     /// Lance llama-server (après avoir arrêté le précédent). Rend la main dès
@@ -310,9 +316,10 @@ impl Supervisor {
             fell_back = Some((spec.preset_id, why));
         }
         *self.0.fell_back.lock().expect("repli") = fell_back;
+        let vram = self.vram().await;
         let r = self.spawn_child(&spec)?;
         let pid = r.pid;
-        *running = Some(r);
+        *running = Some(Running { vram, ..r });
         self.0.state.send_replace(EngineState::Starting {
             preset_id: spec.preset_id,
             progress: 0,
@@ -339,27 +346,38 @@ impl Supervisor {
             self.log_line("[enginex] sortie du processus non confirmée".into());
             return false;
         }
-        *running = None;
+        let before = running.take().and_then(|r| r.vram);
         if wait_vram {
-            self.wait_vram_settled().await;
+            self.wait_vram_released(before).await;
         }
         self.log_line("[enginex] arrêté".into());
         self.0.state.send_replace(EngineState::Stopped);
         true
     }
 
-    async fn wait_vram_settled(&self) {
-        let end = Instant::now() + VRAM_WAIT;
-        let mut last: Option<Vec<i64>> = None;
-        while Instant::now() < end {
-            let used = match probe::read_gpus(&self.0.cfg.nvidia_smi).await {
-                Ok(g) => g.iter().map(|g| g.used_mib).collect::<Vec<_>>(),
-                Err(_) => return,
-            };
-            if last.as_ref() == Some(&used) {
+    async fn vram(&self) -> Option<Vec<i64>> {
+        let gpus = probe::read_gpus(&self.0.cfg.nvidia_smi).await.ok()?;
+        Some(gpus.iter().map(|g| g.used_mib).collect())
+    }
+
+    /// Attend que les cartes retrouvent leur occupation d'avant le lancement.
+    /// Le pilote rend la mémoire une à deux secondes après la sortie du
+    /// processus. Partir plus tôt fausse la répartition des couches, calculée
+    /// par llama.cpp sur la place libre à cet instant.
+    async fn wait_vram_released(&self, before: Option<Vec<i64>>) {
+        let start = Instant::now();
+        let (mut last, mut since) = (Vec::new(), start);
+        while start.elapsed() < VRAM_WAIT {
+            let Some(used) = self.vram().await else { return };
+            let back = |b: &Vec<i64>| used.iter().zip(b).all(|(u, b)| *u <= b + VRAM_SLACK);
+            if before.as_ref().is_some_and(back) {
                 return;
             }
-            last = Some(used);
+            if used != last {
+                (last, since) = (used, Instant::now());
+            } else if since.elapsed() >= VRAM_STEADY {
+                return;
+            }
             tokio::time::sleep(POLL).await;
         }
     }
@@ -392,6 +410,10 @@ impl Supervisor {
             if exited {
                 // Laisse le temps aux dernières lignes d'arriver.
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                if !ready && spec.fallback_argv.is_some() {
+                    let before = self.0.running.lock().await.as_ref().and_then(|r| r.vram.clone());
+                    self.wait_vram_released(before).await;
+                }
                 if !self.current(generation) {
                     return;
                 }
@@ -399,7 +421,7 @@ impl Supervisor {
                 if !self.current(generation) {
                     return;
                 }
-                running.take();
+                let vram = running.take().and_then(|r| r.vram);
                 // Une trace CUDA peut dépasser les 20 lignes affichées dans l’interface.
                 let diagnostic = self.logs(200);
                 let last_lines = diagnostic[diagnostic.len().saturating_sub(20)..].to_vec();
@@ -417,7 +439,7 @@ impl Supervisor {
                     match self.spawn_child(&spec) {
                         Ok(r) => {
                             pid = r.pid;
-                            *running = Some(r);
+                            *running = Some(Running { vram, ..r });
                             started = Instant::now();
                             moved = started;
                             mark = (0, 0);
