@@ -39,6 +39,7 @@ impl Artifact {
 }
 static CATALOG: LazyLock<HashMap<String, Vec<Artifact>>> =
     LazyLock::new(|| serde_json::from_str(include_str!("motors.json")).expect("catalogue des moteurs"));
+pub mod copy;
 pub mod nemo;
 pub mod venus;
 pub const QWEN27: &str = "qengine-qwen38";
@@ -68,11 +69,16 @@ pub fn version(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-pub fn root(s: &AppState, name: &str) -> PathBuf {
+/// Dossier d'installation d'un moteur, avec les données d'EngineX.
+fn home(s: &AppState, name: &str) -> PathBuf {
     s.config()
         .engines_dir()
         .join("native")
         .join(version(name).expect("moteur natif"))
+}
+/// Dossier d'où lancer un moteur : sa copie sur un disque de modèles, sinon son installation.
+pub fn root(s: &AppState, name: &str) -> PathBuf {
+    copy::find(s, name).unwrap_or_else(|| home(s, name))
 }
 /// Modèle autonome de QEngine : ses poids ne servent à aucun autre moteur.
 pub fn standalone(repo: &str) -> bool {
@@ -299,7 +305,7 @@ pub async fn prepare_venus(s: &AppState, cancel: &CancellationToken) -> anyhow::
 }
 async fn prepare(s: &AppState, name: &str, files: &[Artifact], cancel: &CancellationToken) -> anyhow::Result<()> {
     use tokio::fs;
-    let dir = root(s, name);
+    let dir = home(s, name);
     let parent = dir.parent().expect("dossier moteur");
     fs::create_dir_all(parent).await?;
     stores::check_room(parent, 5 << 30)?;

@@ -316,7 +316,9 @@ pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiEr
 }
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let rows: Vec<PresetRow> = sqlx::query_as(&format!("{SELECT} ORDER BY p.name,p.id"))
+    // QEngine d'abord : c'est le moteur le plus rapide sur ces cartes.
+    let order = "ORDER BY p.external_engine IS NOT 'qengine',p.name,p.id";
+    let rows: Vec<PresetRow> = sqlx::query_as(&format!("{SELECT} {order}"))
         .fetch_all(&state.0.db)
         .await?;
     let loaded = running(&state).filter(|_| {

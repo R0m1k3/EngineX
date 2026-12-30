@@ -432,6 +432,10 @@ fn watch_engine(state: &AppState) {
                         build,
                         effort_levels,
                     });
+                    if let Some(p) = presets::running(&s) {
+                        let s = s.clone();
+                        tokio::spawn(async move { crate::native::copy::make(&s, crate::native::package(&p)).await });
+                    }
                 }
                 EngineState::Stopped => measure_vram_others(&s).await,
                 EngineState::Failed { cause, .. } => crate::feed::emit(

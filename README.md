@@ -101,6 +101,8 @@ Codex reçoit alors le contexte réellement chargé, pas celui du preset.
 ### Strata, ik_llama.cpp et QEngine
 
 **Paramètres → Moteur** installe ces trois moteurs dans `/data/engines/native/`. Le moteur se choisit ensuite dans le preset.
+Quand l'emplacement par défaut des modèles est un autre disque, EngineX y copie le programme du moteur après son premier
+démarrage réussi, dans `.enginex-native/`. Le moteur part ensuite de cette copie, bien plus rapide à ouvrir sur un SSD.
 Avant de servir une session, un preset passe par **Essayer** : EngineX charge le modèle, contrôle une réponse et un appel
 d’outil, puis autorise les sessions, le Tester et **Charger**. L’essai vaut pour des réglages identiques. Renommer le
 preset ou le copier ne demande pas de nouvel essai ; changer le contexte, les cartes ou une option en demande un.

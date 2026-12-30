@@ -169,7 +169,8 @@ async fn measured(options: serde_json::Value, served: Option<u32>, last: serde_j
     executable(
         &root.join("terminal/python/bin/python3.12"),
         &format!(
-            "#!/bin/sh\n(env; echo \"argv $*\") > '{seen}'\n\
+            "#!/bin/sh\ncase \"$*\" in *--help) exit 0;; esac\n\
+             (env; echo \"argv $*\") > '{seen}'\n\
              while [ $# -gt 0 ]; do case \"$1\" in --port) port=$2;; --max-ctx) ctx=$2;; esac; shift; done\n\
              FAKE_CHAT_SCRIPT='{answers}' exec '{fake}' --port \"$port\" -c {served}\n",
             seen = seen.display(),
@@ -226,6 +227,25 @@ impl Native {
         let seen = std::fs::read_to_string(&self.seen).unwrap();
         seen.lines().find_map(|l| l.strip_prefix("argv ")).unwrap().to_string()
     }
+}
+
+/// Le moteur le plus rapide ici : ses presets ouvrent chaque liste.
+#[tokio::test]
+async fn qengine_presets_come_first() {
+    let n = native(json!({}), None).await;
+    sqlx::query("UPDATE presets SET name='A' WHERE id=?")
+        .bind(n.before)
+        .execute(n.e.state.db())
+        .await
+        .unwrap();
+    let all = n.e.get("/api/presets").await.body;
+    let ids: Vec<i64> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [n.candidate, n.before]);
 }
 
 /// Un modèle de 63 Go met un quart d'heure à se charger : un essai réussi peut
@@ -391,6 +411,50 @@ impl Native {
             .unwrap();
         self.model(NEMO).await.unwrap()["id"].as_i64().unwrap()
     }
+}
+
+/// Le programme de QEngine ouvre des centaines de petits fichiers à chaque
+/// lancement. Après un premier chargement il est copié à côté des modèles du
+/// SSD, d'où il part ensuite ; l'installation reste, au cas où.
+#[tokio::test]
+async fn the_program_is_copied_next_to_the_models_on_the_fast_disk() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536}), None).await;
+    let used = || std::path::PathBuf::from(n.var("LD_LIBRARY_PATH").unwrap());
+    let installed = n.e.state.config().engines_dir().join("native/qengine-mistral5-1");
+    let ssd = n.e.dir.path().join("stores/ssd");
+    let copies = ssd.join(".enginex-native");
+    let old = copies.join("qengine-ancien/complete");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, "1").unwrap();
+
+    // Téléchargements sur `/models` : rien à gagner, rien de copié.
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    assert_eq!(used(), installed);
+    n.load(n.before).await;
+    assert!(!copies.join("qengine-mistral5-1").exists());
+
+    let body = json!({"store": ssd.to_string_lossy()});
+    assert_eq!(n.e.send("PUT", "/api/stores/default", body).await.status, 200);
+    n.load(n.candidate).await;
+    assert_eq!(used(), installed);
+    let copy = copies.join("qengine-mistral5-1");
+    for _ in 0..200 {
+        if copy.join("complete").is_file() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    n.load(n.before).await;
+    n.load(n.candidate).await;
+    assert_eq!(used(), copy);
+    assert!(!old.exists(), "copie d'une ancienne version gardée");
+    let left: Vec<_> = std::fs::read_dir(&copies).unwrap().flatten().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+
+    std::fs::remove_dir_all(&copies).unwrap();
+    n.load(n.before).await;
+    n.load(n.candidate).await;
+    assert_eq!(used(), installed);
 }
 
 /// NemoChonk a ses propres poids dans QEngine : son preset n'a plus besoin du
