@@ -30,7 +30,8 @@
     "I've got the full picture. Rewriting the four broken modules.",
     "Je corrige.\n\n```js\nexport const MOONS = [];\n```",
     "Je lance le test.\n<tool_call>\n{\"name\": \"exec_command\"}",
-    "[TOOL_CALLS]exec_command[ARGS]{\"cmd\":\"ls\"}"
+    "[TOOL_CALLS]exec_command[ARGS]{\"cmd\":\"ls\"}",
+    "Le dossier est vide.\n\nJ`e crée le fichier essai.txt."
   ],
   "finies": [
     "Bonjour ! Comment puis-je vous aider aujourd’hui ?",
@@ -58,6 +59,7 @@
     "Le jeu est prêt.\n\n**Testing**: 29/29 automated tests passed, verifying game state API, direction changes, u-turn prevention, food placement, and score updates.",
     "Le calendrier est en place.\n\nVérifications automatiques dans `.enginex/verify.toml` (syntaxe JS via `node --check` + structure HTML) : OK.",
     "All 10 requests answer as specified.\n\n### How to Run\n\n```bash\nPORT=8080 python3 server.py\n```",
-    "Bilan de la session.\n- Le rendu est corrigé.\n- Les tests passent.\n- La documentation est à jour dans le README, avec les raccourcis du clavier, la liste des planètes et des lunes, les réglages de vitesse, le mode sombre, la recherche et la fiche détaillée de chaque astre.\n- Le serveur local tourne sur le port 8000 et sert les fichiers sans cache, ce qui évite de voir une ancienne version après une modification.\n- Les images des planètes sont dessinées par le programme : aucune ressource externe n'est chargée, l'application marche donc hors ligne.\n- La ceinture d'astéroïdes est calculée une fois au démarrage, puis redessinée à chaque image sans nouveau calcul.\n\nPour la prochaine étape, je commence par les comètes."
+    "Bilan de la session.\n- Le rendu est corrigé.\n- Les tests passent.\n- La documentation est à jour dans le README, avec les raccourcis du clavier, la liste des planètes et des lunes, les réglages de vitesse, le mode sombre, la recherche et la fiche détaillée de chaque astre.\n- Le serveur local tourne sur le port 8000 et sert les fichiers sans cache, ce qui évite de voir une ancienne version après une modification.\n- Les images des planètes sont dessinées par le programme : aucune ressource externe n'est chargée, l'application marche donc hors ligne.\n- La ceinture d'astéroïdes est calculée une fois au démarrage, puis redessinée à chaque image sans nouveau calcul.\n\nPour la prochaine étape, je commence par les comètes.",
+    "Le fichier `config.js` est à jour, `npm test` passe."
   ]
 }

@@ -58,7 +58,8 @@ pub fn unfinished(text: &str) -> bool {
     if text.ends_with(':') || heading {
         return true;
     }
-    let prose = CODE.replace_all(text, " ");
+    // Un petit modèle glisse parfois un accent grave dans un mot (« J`e crée »).
+    let prose = CODE.replace_all(text, " ").replace('`', "");
     let Some(last) = prose.lines().map(str::trim).rfind(|l| !l.is_empty()) else {
         return false;
     };
