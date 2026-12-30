@@ -251,3 +251,37 @@ async fn stop_during_port_wait_prevents_restart() {
         enginex_engine::supervisor::PORT_BUSY
     );
 }
+
+#[tokio::test]
+async fn ik_waits_even_when_the_previous_socket_allows_address_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let addr = (std::net::Ipv4Addr::LOCALHOST, port);
+    let previous = tokio::net::TcpSocket::new_v4().unwrap();
+    previous.set_reuseaddr(true).unwrap();
+    previous.bind(addr.into()).unwrap();
+    // L'ancienne sonde aurait autorisé le lancement.
+    drop(tokio::net::TcpListener::bind(addr).await.unwrap());
+    let bin = dir.path().join("llama-server");
+    std::os::unix::fs::symlink(common::fake_bin(), &bin).unwrap();
+    let mut launch_spec = spec(bin, port);
+    launch_spec.isolated_dir = Some(dir.path().to_owned());
+    let s = sup(dir.path(), port, Duration::from_secs(10));
+    let launch = s.start(launch_spec);
+    tokio::pin!(launch);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut launch)
+            .await
+            .is_err()
+    );
+    drop(previous);
+    launch.await.unwrap();
+    until(&s, |st| matches!(st, EngineState::Ready { .. })).await;
+    assert!(s.stop(false).await);
+    assert_eq!(
+        enginex_engine::supervisor::failure_cause(&[
+            "couldn't bind to server socket: hostname=127.0.0.1 port=8081".into()
+        ]),
+        enginex_engine::supervisor::PORT_BUSY
+    );
+}

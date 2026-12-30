@@ -177,6 +177,10 @@ async fn native_install_rejects_untrusted_inputs_and_unconfirmed_weights() {
     let e = env().await;
     for (name, body) in [
         ("qengine", json!({})),
+        ("qengine", json!({"model":"qwen38-27b"})),
+        ("qengine", json!({"weights":true,"model":"../test"})),
+        ("qengine-qwen38", json!({"weights":true})),
+        ("strata", json!({"model":"qwen38-27b"})),
         ("strata", json!({"weights":true})),
         ("llama.cpp", json!({})),
         ("ik_llama.cpp", json!({"path":"/tmp/test"})),
@@ -228,4 +232,70 @@ async fn native_session_needs_both_checks_for_this_exact_revision() {
         .await
         .unwrap();
     assert_eq!(check().await.status, 400);
+}
+
+#[tokio::test]
+async fn qengine_qwen_weights_have_a_separate_identity_and_require_the_correct_model() {
+    let e = env().await;
+    let id = candidate(&e).await;
+    sqlx::query("UPDATE models SET meta=json_set(meta,'$.arch','qwen35'),repo='unsloth/Qwen3.8-27B-GGUF'")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let settings = e.get("/api/presets").await.body[0]["settings"].clone();
+    let r = e
+        .send(
+            "PUT",
+            &format!("/api/presets/{id}"),
+            json!({"name":"Qwen","revision":2,"engine":"qengine","settings":settings}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let trial = format!("/api/presets/{id}/try");
+    assert_eq!(e.send("POST", &trial, json!({})).await.status, 400);
+    let dir = e
+        .state
+        .config()
+        .engines_dir()
+        .join("native/qengine-qwen38-27b-23af0959");
+    for path in [
+        dir.join("complete"),
+        dir.join("terminal/python/bin/python3.12"),
+        dir.join("build/libqengine.so"),
+        e.state
+            .config()
+            .models_dir
+            .join(".enginex-Qwen3.8-27B-INT4-23af0959/complete"),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+    }
+    let inventory = e.get("/api/engines").await.body;
+    let qe = &inventory["engines"][4];
+    assert_eq!(qe["installed"], true);
+    assert_eq!(qe["qengine_weights"], json!({"nemochonk":false,"qwen38_27b":true}));
+    assert_eq!(qe["sessions"], false);
+    assert_eq!(
+        e.send(
+            "POST",
+            "/api/engines/qengine/install",
+            json!({"weights":true,"model":"qwen38-27b"})
+        )
+        .await
+        .body["installed"],
+        true
+    );
+    let ready = |v: Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == id && p["trial_ready"] == true)
+    };
+    assert!(ready(e.get("/api/presets").await.body));
+    sqlx::query("UPDATE models SET repo='autre/qwen35'")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    assert!(!ready(e.get("/api/presets").await.body));
+    assert_eq!(e.send("POST", &trial, json!({})).await.status, 400);
 }

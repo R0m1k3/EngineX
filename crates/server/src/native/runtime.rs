@@ -87,7 +87,7 @@ pub fn compatible(name: &str, arch: &str) -> bool {
     }
 }
 pub fn trial_ready(s: &AppState, p: &PresetRow) -> bool {
-    compatible(&p.engine, &p.arch) && present(s, &p.engine)
+    (compatible(&p.engine, &p.arch) || (p.engine == "qengine" && super::qwen27(p))) && present(s, super::package(p))
 }
 pub async fn qualified(s: &AppState, p: &PresetRow) -> Result<bool, ApiError> {
     if !trial_ready(s, p) {
@@ -161,7 +161,8 @@ pub async fn spec(
     settings: &PresetSettings,
 ) -> Result<LaunchSpec, ApiError> {
     let name = p.engine.as_str();
-    let dir = root(s, name);
+    let package = super::package(p);
+    let dir = root(s, package);
     let opt: Options = serde_json::from_str(&p.driver_options)?;
     opt.validate()?;
     let port = s.config().llama_port;
@@ -241,7 +242,7 @@ pub async fn spec(
             let q = opt.qengine;
             args.extend([
                 "--model".into(),
-                weights(s).display().to_string(),
+                weights(s, package).display().to_string(),
                 "--max-ctx".into(),
                 q.ctx.to_string(),
                 "--vision".into(),
@@ -255,13 +256,26 @@ pub async fn spec(
                 "--devices".into(),
                 if q.secondary.is_some() { "0,1" } else { "0" }.into(),
             ]);
+            if package == super::QWEN27 {
+                args.extend([
+                    "--drafts".into(),
+                    "off".into(),
+                    "--kv-bits".into(),
+                    if q.kv4 { "4" } else { "8" }.into(),
+                ]);
+            } else {
+                for (key, value) in [
+                    ("M5_GDP", if q.original { "bf16" } else { "int8" }),
+                    // M5_KV imposé désactive le calcul automatique de la marge
+                    // des experts sur deux cartes. Une seule conversation ici.
+                    ("M5_ROWS", "8"),
+                    ("M5_KV_CACHE_ROWS", "4096"),
+                    ("M5_OWN_FFN", "0"),
+                ] {
+                    env.push((key.into(), value.into()))
+                }
+            }
             for (key, value) in [
-                ("M5_GDP", if q.original { "bf16" } else { "int8" }),
-                // M5_KV imposé désactive le calcul automatique de la marge
-                // des experts sur deux cartes. Une seule conversation ici.
-                ("M5_ROWS", "8"),
-                ("M5_KV_CACHE_ROWS", "4096"),
-                ("M5_OWN_FFN", "0"),
                 ("QE_FETCH_ASSETS", "0"),
                 ("QE_MAX_SEQS", "1"),
                 ("QE_READ_AHEAD", "0"),
@@ -288,7 +302,7 @@ pub async fn spec(
         isolated_dir: Some(dir),
         argv: args,
         model_bytes: if name == "qengine" {
-            super::CATALOG[name]
+            super::CATALOG[package]
                 .iter()
                 .filter(|a| a.kind == "weights")
                 .map(|a| a.size)

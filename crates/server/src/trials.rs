@@ -29,7 +29,7 @@ pub(crate) async fn configuration(state: &AppState, p: &PresetRow) -> Result<Val
             .bind(p.model_id)
             .fetch_one(state.db())
             .await?;
-    let tag = if let Some(v) = crate::native::version(&p.engine) {
+    let tag = if let Some(v) = crate::native::version(crate::native::package(p)) {
         v.to_string()
     } else if p.engine == "maxwell" {
         "maxwell".to_string()

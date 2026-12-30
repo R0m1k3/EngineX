@@ -573,7 +573,10 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
     let build = match driver {
         "maxwell" => probe.as_ref().and_then(|p| p.build.clone()),
         "llama.cpp" => build,
-        _ => crate::native::version(driver).map(str::to_owned),
+        _ => loaded
+            .as_ref()
+            .and_then(|p| crate::native::version(crate::native::package(p)))
+            .map(str::to_owned),
     };
     let has_fit = help.as_deref().is_some_and(probe::has_fit);
     let others = if matches!(st, EngineState::Stopped | EngineState::Failed { .. }) && !gpus.is_empty() {

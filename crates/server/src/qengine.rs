@@ -52,6 +52,7 @@ pub fn reason(arch: &str) -> &'static str {
         "qwen4exp" => {
             "Le banc QEngine utilise Qwen4-35B-A3B au format KF4 DenseINT8 (46 Go). Votre GGUF reste en place. Les sessions restent désactivées en attendant la validation GPU."
         }
+        "qwen35" => "Le profil local QEngine exige le modèle Qwen3.8-27B et les poids INT4 installés dans Paramètres.",
         _ => "Le banc QEngine accepte uniquement les profils NemoChonk et Qwen4-35B-A3B.",
     }
 }

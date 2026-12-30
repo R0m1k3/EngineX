@@ -94,7 +94,10 @@ impl EngineState {
 /// Cause lisible d'un échec, tirée des dernières lignes de log.
 pub fn failure_cause(lines: &[String]) -> String {
     let all = lines.join("\n").to_ascii_lowercase();
-    if all.contains("couldn't bind http server socket") || all.contains("address already in use") {
+    if all.contains("couldn't bind http server socket")
+        || all.contains("couldn't bind to server socket")
+        || all.contains("address already in use")
+    {
         PORT_BUSY.into()
     } else if all.contains("cudamalloc failed") || all.contains("out of memory") {
         "VRAM insuffisante".into()
@@ -258,6 +261,16 @@ impl Supervisor {
             return Err("Arrêt du processus précédent non confirmé".into());
         }
         let generation = self.0.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // ik_llama.cpp utilise SO_REUSEPORT sans SO_REUSEADDR. Le bind
+        // par défaut de Tokio réussirait trop tôt après un arrêt de llama.cpp.
+        let strict = spec.isolated_dir.is_some() && spec.bin.ends_with("llama-server");
+        let probe_port = || -> std::io::Result<()> {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.set_reuseaddr(!strict)?;
+            socket.bind((std::net::Ipv4Addr::LOCALHOST, self.port()).into())?;
+            socket.listen(1)?;
+            Ok(())
+        };
         let until = Instant::now() + PORT_WAIT;
         let mut warned = false;
         loop {
@@ -265,7 +278,7 @@ impl Supervisor {
                 return Err("Arrêt demandé".into());
             }
             // Tester l'écoute réelle sur loopback sans contacter un éventuel serveur tiers.
-            match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.port())).await {
+            match probe_port() {
                 Ok(_) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                     if Instant::now() >= until {

@@ -448,6 +448,7 @@ export interface LabProfile {
   preset_id: number; revision: number; installed: boolean; can_install: boolean;
 }
 export interface DriverState {
+  qengine_weights?: { nemochonk: boolean; qwen38_27b: boolean } | null;
   name: Driver; status: 'ready' | 'installed' | 'missing' | 'lab_offline' | 'lab_connected';
   installed: boolean | null; installable?: boolean; sessions: boolean; in_use: boolean; profiles: LabProfile[];
 }
@@ -458,7 +459,7 @@ export interface LabJob {
   result?: {code: number; elapsed_ms: number; tools_ok?: boolean; text_ok?: boolean} | null;
 }
 export const engineInventory = () => request<{engines: DriverState[]; versions: Versions; lab_jobs: LabJob[]}>('GET', '/api/engines');
-export const installDriver = (name: Driver) => request('POST', `/api/engines/${name}/install`, {weights: name === 'qengine'});
+export const installDriver = (name: Driver, model?: 'qwen38-27b') => request('POST', `/api/engines/${name}/install`, {weights: name === 'qengine', model});
 export const checkDriver = (name: Driver) => request<TestResult & {build?: string}>('POST', `/api/engines/${name}/check`, {});
 export const labJob = (p: LabProfile, action: LabJob['action']) =>
   request('POST', '/api/engine/lab/jobs', {preset_id: p.preset_id, revision: p.revision, action});

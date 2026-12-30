@@ -33,11 +33,27 @@ struct Artifact {
 }
 static CATALOG: LazyLock<HashMap<String, Vec<Artifact>>> =
     LazyLock::new(|| serde_json::from_str(include_str!("motors.json")).expect("catalogue des moteurs"));
+pub const QWEN27: &str = "qengine-qwen38";
+pub fn package(p: &crate::presets::PresetRow) -> &str {
+    if p.engine == "qengine" && p.arch == "qwen35" {
+        QWEN27
+    } else {
+        &p.engine
+    }
+}
+pub fn qwen27(p: &crate::presets::PresetRow) -> bool {
+    p.arch == "qwen35"
+        && matches!(
+            p.repo.to_ascii_lowercase().as_str(),
+            "unsloth/qwen3.8-27b-gguf" | "qwen/qwen3.8-27b-gguf"
+        )
+}
 pub fn version(name: &str) -> Option<&'static str> {
     match name {
         "ik_llama.cpp" => Some("ik-04cf7a94"),
         "strata" => Some("strata-0.2.46-ncx-0.1.97"),
         "qengine" => Some("qengine-mistral5-1"),
+        QWEN27 => Some("qengine-qwen38-27b-23af0959"),
         _ => None,
     }
 }
@@ -47,7 +63,10 @@ pub fn root(s: &AppState, name: &str) -> PathBuf {
         .join("native")
         .join(version(name).expect("moteur natif"))
 }
-fn weights(s: &AppState) -> PathBuf {
+fn weights(s: &AppState, name: &str) -> PathBuf {
+    if name == QWEN27 {
+        return s.config().models_dir.join(".enginex-Qwen3.8-27B-INT4-23af0959");
+    }
     s.config().models_dir.join(".enginex-mistral5-001e8a39")
 }
 pub fn present(s: &AppState, name: &str) -> bool {
@@ -58,8 +77,11 @@ pub fn present(s: &AppState, name: &str) -> bool {
     dir.join("complete").is_file()
         && program(&dir, name).is_file()
         && match name {
+            QWEN27 => dir.join("build/libqengine.so").is_file() && weights(s, name).join("complete").is_file(),
             "strata" => dir.join("ncx/strata-nemochonk").is_file(),
-            "qengine" => dir.join("build_mistral5/libqmistral5.so").is_file() && weights(s).join("complete").is_file(),
+            "qengine" => {
+                dir.join("build_mistral5/libqmistral5.so").is_file() && weights(s, name).join("complete").is_file()
+            }
             _ => true,
         }
 }
@@ -75,19 +97,27 @@ fn program(dir: &Path, name: &str) -> PathBuf {
 pub struct Request {
     #[serde(default)]
     weights: bool,
+    model: Option<String>,
 }
 pub async fn install(
     State(s): State<AppState>,
     Param(name): Param<String>,
     ApiJson(body): ApiJson<Request>,
 ) -> Result<Json<Value>, ApiError> {
-    let files = CATALOG.get(&name).ok_or(ApiError::BadRequest)?;
+    let package = match (name.as_str(), body.model.as_deref()) {
+        ("qengine", Some("qwen38-27b")) => QWEN27,
+        ("qengine", None | Some("nemochonk")) => "qengine",
+        ("strata", None) => "strata",
+        ("ik_llama.cpp", None) => "ik_llama.cpp",
+        _ => return Err(ApiError::BadRequest),
+    };
+    let files = CATALOG.get(package).ok_or(ApiError::BadRequest)?;
     if (name == "qengine") != body.weights {
         return Err(ApiError::Invalid(
-            "QEngine demande la confirmation du téléchargement de ses poids natifs (63,3 Go).".into(),
+            "Confirmez le téléchargement des poids natifs du modèle choisi pour QEngine.".into(),
         ));
     }
-    if present(&s, &name) {
+    if present(&s, package) {
         return Ok(Json(json!({"installed":true})));
     }
     let job = engine_api::begin_job(&s, "install_native", &name)?;
@@ -98,7 +128,7 @@ pub async fn install(
     });
     tokio::spawn(async move {
         let _job = job;
-        let res = prepare(&s, &name, files)
+        let res = prepare(&s, package, files)
             .await
             .map(|()| format!("{name} installé"))
             .map_err(|e| format!("{e:#}"));
@@ -123,6 +153,7 @@ fn destination(kind: &str, path: &Path) -> Option<PathBuf> {
         "terminal" => Path::new("terminal").join(path.strip_prefix("opt/strata/terminal").ok()?),
         "ncx" => Path::new("ncx").join(path),
         "packages" => Path::new("packages").join(path.strip_prefix("opt/venv/lib/python3.12/site-packages").ok()?),
+        "qwen27" if text == "app/build/libqengine.so" => PathBuf::from("build/libqengine.so"),
         "mistral" if text == "app/build_mistral5/libqmistral5.so" => PathBuf::from("build_mistral5/libqmistral5.so"),
         "server" => Path::new("server").join(path.strip_prefix("app/server").ok()?),
         _ => return None,
@@ -192,8 +223,8 @@ async fn prepare(s: &AppState, name: &str, files: &[Artifact]) -> anyhow::Result
     let stage = tempfile::Builder::new().prefix("native-").tempdir_in(parent)?;
     let mut offset = 0;
     let cancel = CancellationToken::new();
-    let model = weights(s);
-    if name == "qengine" {
+    let model = weights(s, name);
+    if matches!(name, "qengine" | QWEN27) {
         let need = files.iter().filter(|x| x.kind == "weights").map(|x| x.size).sum();
         stores::check_room(&s.config().models_dir, need)?;
         fs::create_dir_all(&model).await?;
@@ -253,7 +284,7 @@ async fn prepare(s: &AppState, name: &str, files: &[Artifact]) -> anyhow::Result
     if !checked {
         diagnostic(stage.path(), name).await?;
     }
-    if name == "qengine" {
+    if matches!(name, "qengine" | QWEN27) {
         fs::write(model.join("complete"), b"1").await?;
     }
     fs::write(stage.path().join("complete"), b"1").await?;
@@ -269,7 +300,7 @@ mod tests {
     use runtime::valid_call;
     #[test]
     fn catalogue() {
-        assert_eq!(CATALOG.len(), 3);
+        assert_eq!(CATALOG.len(), 4);
         for (name, files) in CATALOG.iter() {
             assert!(version(name).is_some());
             for f in files {

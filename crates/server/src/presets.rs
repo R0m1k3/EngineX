@@ -26,7 +26,7 @@ use crate::{
 const BASE_DEPTH: usize = 2;
 const NAME_MAX: usize = 120;
 
-pub(crate) const SELECT:&str="SELECT p.id,p.name,p.model_id,p.settings,p.sources,p.updated_at,p.revision,p.bench_harness,
+pub(crate) const SELECT:&str="SELECT p.id,p.name,p.model_id,m.repo,p.settings,p.sources,p.updated_at,p.revision,p.bench_harness,
     json_set(p.driver_options,'$.qengine',json(p.qengine_options)) driver_options,
     coalesce(json_extract(m.meta,'$.arch'),'') arch,coalesce(p.external_engine,p.engine,case json_extract(m.meta,'$.arch') when 'maxwell-moe' then 'maxwell' else 'llama.cpp' end) engine
     FROM presets p JOIN models m ON m.id=p.model_id";
@@ -36,6 +36,7 @@ pub struct PresetRow {
     pub engine: String,
     pub bench_harness: String,
     pub arch: String,
+    pub repo: String,
     pub revision: i64,
     pub driver_options: String,
     pub id: i64,
@@ -254,7 +255,7 @@ pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiEr
         "active": Some(p.id) == active,"engine":p.engine,"bench_harness":p.bench_harness,"revision":p.revision,
         "driver_options":serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?,
         "unavailable":crate::drivers::reason(&p.engine,&p.arch),
-        "qengine_supported":crate::qengine::supported(&p.arch),
+        "qengine_supported":crate::qengine::supported(&p.arch) || crate::native::qwen27(p),
         "drivers":crate::drivers::ENGINES.map(|name|json!({"name":name,"reason":crate::drivers::reason(name,&p.arch)})),
     }))
 }
@@ -419,7 +420,7 @@ pub async fn update(
         next.driver_options = serde_json::to_string(&opts)?;
     }
     let external = next.engine == "qengine";
-    if external && !crate::qengine::supported(&next.arch) {
+    if external && !crate::qengine::supported(&next.arch) && !crate::native::qwen27(&next) {
         return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
     }
     if let Err(reason) = next.usable() {

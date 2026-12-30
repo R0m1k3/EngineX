@@ -20,6 +20,8 @@ pub async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let loaded = presets::running(&s);
     let agent = crate::lab::available(&s).await?;
     let mut entries = Vec::new();
+    let qwen27 = crate::native::present(&s, crate::native::QWEN27);
+    let nemo = crate::native::present(&s, "qengine");
     let rows: Vec<presets::PresetRow> = sqlx::query_as(presets::SELECT).fetch_all(s.db()).await?;
     for name in drivers::ENGINES {
         let local = match name {
@@ -30,7 +32,7 @@ pub async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         let profiles = agent.iter().filter(|p| p.engine == name).collect::<Vec<_>>();
         let installed = local
             .map(|p| p.is_file())
-            .or_else(|| crate::native::present(&s, name).then_some(true));
+            .or_else(|| (crate::native::present(&s, name) || (name == "qengine" && qwen27)).then_some(true));
         let mut sessions = local.is_some() && installed == Some(true);
         if local.is_none() && installed == Some(true) {
             for p in rows.iter().filter(|p| p.engine == name) {
@@ -54,6 +56,7 @@ pub async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         };
         entries.push(
             json!({"name":name,"status":status,"installed":installed,"in_use":running,
+            "qengine_weights":(name=="qengine").then_some(json!({"nemochonk":nemo,"qwen38_27b":qwen27})),
             "sessions":sessions,"installable":crate::native::version(name).is_some(),"profiles":profiles,
             "check":installed.map(|_|format!("/api/engines/{name}/check")),
             "lab":local.is_none().then_some("/api/engine/lab/jobs")}),
@@ -79,6 +82,14 @@ pub async fn check(
     Path(driver): Path<String>,
     ApiJson(body): ApiJson<Check>,
 ) -> Result<Json<Value>, ApiError> {
+    if !drivers::ENGINES.contains(&driver.as_str()) {
+        return Err(ApiError::BadRequest);
+    }
+    let package = match (driver.as_str(), body.tag.as_deref()) {
+        ("qengine", Some("qwen38-27b")) => crate::native::QWEN27,
+        ("qengine", None) if !crate::native::present(&s, "qengine") => crate::native::QWEN27,
+        _ => driver.as_str(),
+    };
     let (bin, expected) = match (driver.as_str(), body.tag.as_deref()) {
         ("llama.cpp", None) => (system::current_bin(&s).await?.0, None),
         ("llama.cpp", Some(tag)) if engine_api::valid_tag(tag) => {
@@ -90,7 +101,9 @@ pub async fn check(
             (engine_api::bin_of(&s, tag), Some(build))
         }
         ("maxwell", None) => (s.config().maxwell_bin.clone(), None),
-        (name, None) if crate::native::present(&s, name) => (crate::native::root(&s, name).join("complete"), None),
+        ("qengine", Some("qwen38-27b")) | (_, None) if crate::native::present(&s, package) => {
+            (crate::native::root(&s, package).join("complete"), None)
+        }
         ("strata" | "ik_llama.cpp" | "qengine", None) => {
             return Err(ApiError::Invalid(
                 "Utilisez le banc isolé avec un preset enregistré.".into(),
@@ -114,8 +127,8 @@ pub async fn check(
         return Err(ApiError::Busy);
     }
     let gpus = engine_api::sample_gpus(&s).await.len();
-    if let Some(build) = crate::native::version(&driver) {
-        let res = crate::native::diagnostic(&crate::native::root(&s, &driver), &driver).await;
+    if let Some(build) = crate::native::version(package) {
+        let res = crate::native::diagnostic(&crate::native::root(&s, package), package).await;
         return Ok(Json(
             json!({"engine":driver,"build":build,"ok":res.is_ok(),"message":res.err().map(|e|e.to_string()),"expected_gpus":gpus}),
         ));

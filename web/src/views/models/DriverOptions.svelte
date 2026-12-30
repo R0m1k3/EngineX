@@ -61,11 +61,15 @@
       <Switch bind:checked={qe.kv4}>Cache KV sur 4 bits</Switch>
     {/if}
   </div>
-  <p>NemoChonk nécessite des poids QEngine distincts du GGUF. Le script ci-dessous permet aussi un essai sur une autre machine.</p>
+  {#if arch === 'qwen35'}
+    <p>QEngine utilise les poids INT4 de Qwen3.8-27B. Installez-les dans Paramètres → Moteur puis essayez le preset. Votre GGUF reste en place.</p>
+  {:else}
+  <p>QEngine utilise des poids distincts du GGUF. Le script ci-dessous permet aussi un essai sur une autre machine.</p>
   {#if dirty}
     <p>Enregistrez le preset pour télécharger le script du banc.</p>
   {:else}
     <p><a href={`/api/presets/${preset.id}/qengine/${preset.revision}`} download>Télécharger le script du banc QEngine</a></p>
+  {/if}
   {/if}
 {:else if driver === 'strata'}
   <div class="fields">

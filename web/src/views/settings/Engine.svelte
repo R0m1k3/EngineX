@@ -33,10 +33,10 @@
   const actions = { check: 'Contrôle', test: 'Essai', install: 'Installation' };
   const labBusy = $derived(lab && ['queued', 'running', 'cancelling', 'unknown'].includes(lab.status));
 
-  async function installLocal(name: Driver) {
-    const size = name === 'qengine' ? '1,2 Go pour le moteur et 63,3 Go pour les poids de NemoChonk dans /models' : name === 'strata' ? '734 Mo' : '1,5 Go';
+  async function installLocal(name: Driver, model?: 'qwen38-27b') {
+    const size = model ? '836 Mo pour le moteur et 19,5 Go pour les poids INT4 de Qwen3.8-27B dans /models' : name === 'qengine' ? '1,2 Go pour le moteur et 63,3 Go pour les poids de NemoChonk dans /models' : name === 'strata' ? '734 Mo' : '1,5 Go';
     if (await confirmDialog(`EngineX téléchargera ${size}. Le modèle en service restera chargé. Un essai du preset sera nécessaire avant la première session.`, {title: `Installer ${driverName(name)}`, confirm: 'Installer'})) {
-      await run(() => installDriver(name));
+      await run(() => installDriver(name, model));
     }
   }
   async function diagnose(name: Driver) {
@@ -126,7 +126,21 @@
           {#if d.name === 'maxwell'}<p class="hint">Réservé aux modèles maxwell-moe.</p>{/if}
           {#if diagnostics[d.name]}<p class="hint" role="status">{diagnostics[d.name]}</p>{/if}
         </div>
-        {#if d.installable && !d.installed}
+        {#if d.name === 'qengine' && d.qengine_weights}
+          <div class="acts">
+            {#if !d.qengine_weights.nemochonk}
+              <Button size="sm" icon={Download} disabled={running || !!testing} onclick={() => installLocal(d.name)}>Installer NemoChonk</Button>
+            {:else}
+              <span class="hint">NemoChonk installé</span>
+            {/if}
+            {#if !d.qengine_weights.qwen38_27b}
+              <Button size="sm" icon={Download} disabled={running || !!testing} onclick={() => installLocal(d.name, 'qwen38-27b')}>Installer Qwen3.8-27B</Button>
+            {:else}
+              <span class="hint">Qwen3.8-27B installé</span>
+            {/if}
+          </div>
+        {/if}
+        {#if d.installable && !d.installed && !d.qengine_weights}
           <Button size="sm" icon={Download} disabled={running || !!testing} onclick={() => installLocal(d.name)}>Installer</Button>
         {:else if d.installed}
           <Button size="sm" variant="ghost" disabled={running || !!testing} onclick={() => diagnose(d.name)}>
