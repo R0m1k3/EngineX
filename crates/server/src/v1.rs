@@ -348,29 +348,50 @@ pub(crate) fn chat_url(state: &AppState) -> String {
 
 pub(crate) fn chat_request(state: &AppState, body: &Value) -> reqwest::RequestBuilder {
     let request = state.0.http.post(chat_url(state));
-    match presets::running(state).as_ref().map(|p| p.engine.as_str()) {
-        Some(name @ ("qengine" | "strata")) => {
-            let mut adapted = body.clone();
-            adapted["model"] = json!(if name == "qengine" {
-                "mistral-5-nano-qengine"
-            } else {
-                "nemochonk"
-            });
-            if let Some(obj) = adapted.as_object_mut() {
-                for key in [
-                    "ignore_eos",
-                    "cache_prompt",
-                    "reasoning_budget_tokens",
-                    "id_slot",
-                    "chat_template_kwargs",
-                ] {
-                    obj.remove(key);
-                }
-            }
-            request.json(&adapted)
-        }
-        _ => request.json(body),
+    if let Some(p) = presets::running(state)
+        && let Some(adapted) = native_body(crate::native::package(&p), &p.arch, body)
+    {
+        return request.json(&adapted);
     }
+    request.json(body)
+}
+
+/// Traduction finale commune aux sessions, à l'API Chat et aux essais.
+fn native_body(package: &str, arch: &str, body: &Value) -> Option<Value> {
+    if package == "ik_llama.cpp" && arch == "nemochonk" {
+        // Le gabarit NemoChonk d'ik refuse « none », y compris lors du
+        // compactage. Le niveau le plus court qu'il accepte est « low ».
+        let effort = body.get("reasoning_effort")?.as_str()?;
+        let level = match effort {
+            "none" | "minimal" => "low",
+            "medium" => "high",
+            "xhigh" | "ultra" => "max",
+            _ => return None,
+        };
+        let mut adapted = body.clone();
+        adapted["reasoning_effort"] = json!(level);
+        return Some(adapted);
+    }
+    let model = match package {
+        "qengine" => "mistral-5-nano-qengine",
+        crate::native::QWEN27 => "qwen3.8-27b-qengine",
+        crate::native::venus::PACKAGE => "qwen4-35b-a3b-qengine",
+        "strata" => "nemochonk",
+        _ => return None,
+    };
+    let mut adapted = body.clone();
+    let obj = adapted.as_object_mut()?;
+    obj.insert("model".into(), json!(model));
+    for key in [
+        "ignore_eos",
+        "cache_prompt",
+        "reasoning_budget_tokens",
+        "id_slot",
+        "chat_template_kwargs",
+    ] {
+        obj.remove(key);
+    }
+    Some(adapted)
 }
 
 // ---- /v1/responses ----
@@ -1178,6 +1199,42 @@ pub async fn list_models(State(state): State<AppState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ik_nemochonk_uses_only_supported_efforts() {
+        for (requested, expected) in [
+            ("none", "low"),
+            ("minimal", "low"),
+            ("medium", "high"),
+            ("xhigh", "max"),
+            ("ultra", "max"),
+        ] {
+            let input = json!({"reasoning_effort":requested,"stream":true,"tools":[{"type":"function"}]});
+            let out = native_body("ik_llama.cpp", "nemochonk", &input).unwrap();
+            assert_eq!(out["reasoning_effort"], expected);
+            assert_eq!(out["tools"], input["tools"]);
+            assert_eq!(out["stream"], true);
+            assert!(native_body("ik_llama.cpp", "qwen4exp", &input).is_none());
+            assert!(native_body("llama.cpp", "nemochonk", &input).is_none());
+        }
+        for level in ["low", "high", "max"] {
+            assert!(native_body("ik_llama.cpp", "nemochonk", &json!({"reasoning_effort":level})).is_none());
+        }
+        assert!(native_body("ik_llama.cpp", "nemochonk", &json!({})).is_none());
+    }
+
+    #[test]
+    fn qengine_uses_the_served_name_of_each_profile() {
+        let input = json!({"model":"mon preset","cache_prompt":true,"messages":[]});
+        for (package, model) in [
+            ("qengine", "mistral-5-nano-qengine"),
+            (crate::native::QWEN27, "qwen3.8-27b-qengine"),
+            (crate::native::venus::PACKAGE, "qwen4-35b-a3b-qengine"),
+        ] {
+            let out = native_body(package, "", &input).unwrap();
+            assert_eq!(out, json!({"model":model,"messages":[]}));
+        }
+    }
 
     #[test]
     fn proc_stat_ticks() {

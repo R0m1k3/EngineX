@@ -30,6 +30,8 @@ EngineX vérifie la taille et la somme SHA-256 de chaque fichier de la révision
 
 Dans Paramètres, ouvrez Moteur puis Installer. Par API, envoyez `POST /api/engines/{nom}/install`. Utilisez `{}` pour `ik_llama.cpp` et `strata`. Pour `qengine`, confirmez avec `{"weights":true}`. Les poids natifs de NemoChonk occupent 63,3 Go sur le stockage principal des modèles. Les deux autres moteurs lisent le GGUF existant. Strata attend un NemoChonk GSQ-RCO.
 
+Avec ik_llama.cpp et NemoChonk, le gabarit accepte uniquement `low`, `high` et `max`. EngineX utilise `low` si vous demandez de couper la réflexion, y compris pour un compactage. Le modèle peut donc encore produire une réflexion courte. Cette conversion ne modifie aucun réglage enregistré.
+
 Pour Qwen3.8-27B, utilisez `POST /api/engines/qengine/install` avec `{"weights":true,"model":"qwen38-27b"}`. Ce profil télécharge séparément 19,5 Go de poids INT4 et 836 Mo de programme. Aucun téléchargement de NemoChonk n’est nécessaire. Dupliquez un preset de Qwen3.8-27B du dépôt GGUF officiel ou Unsloth. Vérifiez le programme avec `POST /api/engines/qengine/check` et `{"tag":"qwen38-27b"}`. Le champ `qengine_weights` de l’inventaire indique les profils installés. L’export du banc externe reste réservé à NemoChonk et Qwen4.
 
 Suivez `job` sur `GET /api/engine/versions`. Le téléchargement vérifie le SHA-256 de chaque fichier du catalogue intégré. Relancer la même installation reprend les poids interrompus. Le modèle chargé reste en service. Le contrôle `POST /api/engines/{nom}/check` avec `{}` vérifie le démarrage du programme. Il ne prouve pas qu’un modèle tient en mémoire.
