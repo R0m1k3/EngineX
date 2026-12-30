@@ -20,8 +20,23 @@ pub struct Local {
     children: Mutex<HashMap<String, tokio::process::Child>>,
 }
 
+/// Port libre, chacun son tour, hors de la plage éphémère (32768 et plus) : un
+/// port rendu par `bind(:0)` puis relâché pouvait être redonné à une autre
+/// sandbox avant que l'app-server ne l'ouvre.
 fn free_port() -> anyhow::Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const FIRST: u32 = 12000;
+    const COUNT: u32 = 8000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..COUNT {
+        // Le pid décale le départ : deux programmes ne suivent pas la même suite.
+        let n = std::process::id().wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let p = (FIRST + n % COUNT) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return Ok(p);
+        }
+    }
+    anyhow::bail!("aucun port libre entre {FIRST} et {}", FIRST + COUNT)
 }
 
 fn alive(pid: i32) -> bool {
@@ -179,4 +194,19 @@ impl Local {
 
 fn read_card(p: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Deux app-servers lancés ensemble ne reçoivent jamais le même port : le
+    /// second ne s'ouvrirait pas et son client tomberait sur le premier (401).
+    #[test]
+    fn a_port_is_never_given_twice_nor_taken_from_the_ephemeral_range() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..300 {
+            let p = super::free_port().unwrap();
+            assert!(p < 32768, "port de la plage éphémère : {p}");
+            assert!(seen.insert(p), "port rendu deux fois : {p}");
+        }
+    }
 }

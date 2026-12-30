@@ -644,6 +644,36 @@ async fn bridge_command() {
     b.check_fixture("command", &sid);
 }
 
+/// Le modèle annonce une commande sans l'appeler : EngineX le relance et Codex
+/// l'exécute dans le même tour, au lieu de s'arrêter sur la phrase.
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_stall() {
+    let b = bridge_env("stall", "", false).await;
+    let sid = new_session(&b.e, "auto").await;
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Lance echo").await;
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    let items = b.items(&sid).await;
+    let seen: Vec<&str> = items
+        .iter()
+        .filter(|i| i["kind"] != "userMessage")
+        .map(|i| i["data"]["text"].as_str().unwrap_or(i["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "Je lance la commande de contrôle.",
+            "commandExecution",
+            "La commande a affiché contrat."
+        ],
+        "{items:?}"
+    );
+    let chat = std::fs::read_to_string(&b.chat_log).unwrap();
+    assert_eq!(chat.lines().count(), 3, "une relance, puis le résultat de la commande");
+}
+
 #[tokio::test]
 #[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
 async fn bridge_approval() {
