@@ -239,6 +239,36 @@ async fn a_successful_trial_can_stay_loaded() {
     assert!(!n.argv().contains("--mtp-k"), "{}", n.argv());
 }
 
+/// Un essai dure un quart d'heure. Il vaut pour des réglages, pas pour un nom :
+/// renommer le preset ou donner les mêmes réglages à un autre ne le perd pas.
+#[tokio::test]
+async fn a_trial_survives_a_rename_and_covers_the_same_settings_elsewhere() {
+    let options = |ctx: u32| json!({"primary":0,"secondary":1,"ctx":ctx,"mtp":true});
+    let n = native(options(65536), None).await;
+    let read = async |id: i64| {
+        let all = n.e.get("/api/presets").await.body;
+        all.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone()
+    };
+    let edit = async |id: i64, name: &str, ctx: u32| {
+        let p = read(id).await;
+        let body = json!({"name":name,"settings":p["settings"],"revision":p["revision"],"engine":"qengine",
+            "driver_options":{"qengine":options(ctx)}});
+        let r = n.e.send("PUT", &format!("/api/presets/{id}"), body).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        read(id).await["unavailable"].clone()
+    };
+    assert!(read(n.candidate).await["unavailable"].is_string());
+    assert_eq!(n.trial(json!({})).await["status"], "done");
+    assert!(edit(n.candidate, "Grand contexte", 65536).await.is_null());
+
+    let copy = json!({"from":n.before,"name":"Autre"});
+    let other = n.e.send("POST", "/api/presets", copy).await.body["id"]
+        .as_i64()
+        .unwrap();
+    assert!(edit(other, "Autre", 65536).await.is_null());
+    assert!(edit(other, "Autre", 131072).await.is_string(), "contexte jamais essayé");
+}
+
 /// Sans cette demande, l'essai rend le moteur précédent, comme avant.
 #[tokio::test]
 async fn a_trial_gives_the_engine_back_by_default() {

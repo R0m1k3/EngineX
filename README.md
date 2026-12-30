@@ -98,9 +98,19 @@ jusqu'au redémarrage. Avec deux GPU en découpe par couches, `CUDA_SCALE_LAUNCH
 le débit de la dernière réponse et la part du brouillon acceptée, et prévient quand `--fit` a réduit le contexte :
 Codex reçoit alors le contexte réellement chargé, pas celui du preset.
 
+### Strata, ik_llama.cpp et QEngine
+
+**Paramètres → Moteur** installe ces trois moteurs dans `/data/engines/native/`. Le moteur se choisit ensuite dans le preset.
+Avant de servir une session, un preset passe par **Essayer** : EngineX charge le modèle, contrôle une réponse et un appel
+d’outil, puis autorise les sessions, le Tester et **Charger**. L’essai vaut pour des réglages identiques. Renommer le
+preset ou le copier ne demande pas de nouvel essai ; changer le contexte, les cartes ou une option en demande un.
+
+Agent-Venus-35BA3B-KF4-QEngine n’existe qu’en poids natifs. **Modèles → Hugging Face** l’installe avec QEngine
+(46,16 Go) et crée son preset, avec 65 536 jetons de contexte et les brouillons MTP.
+
 ### Banc QEngine
 
-Dans **Presets**, dupliquez un preset NemoChonk ou Qwen4-35B-A3B, choisissez **QEngine**, réglez les cartes et le contexte, puis enregistrez. Le lien du banc fournit un script Python autonome pour cette révision. Les sessions, le Tester et le chargement direct restent désactivés pour ce moteur tant que son fonctionnement sur GPU et avec Codex n’a pas été vérifié.
+Dans **Presets**, dupliquez un preset NemoChonk ou Qwen4-35B-A3B, choisissez **QEngine**, réglez les cartes et le contexte, puis enregistrez. Le lien du banc fournit un script Python autonome pour cette révision. Il sert à mesurer le moteur sur une autre machine, sans passer par EngineX.
 
 Le GGUF existant reste sur son disque. Préparez séparément les poids natifs dans un répertoire dédié, sans liens symboliques. Suivez les instructions du projet pour [Mistral 5 Nano, alias NemoChonk](https://github.com/bpx03/QEngine/blob/main/docs/models/mistral-5-nano.md) ou [Qwen4, variante A-KF](https://github.com/bpx03/QEngine/blob/main/docs/models/qwen4-35b-a3b.md). Vérifiez les fichiers auprès du fournisseur. Le script contrôle leur présence, sans vérifier leur empreinte.
 

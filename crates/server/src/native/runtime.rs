@@ -92,12 +92,14 @@ pub fn trial_ready(s: &AppState, p: &PresetRow) -> bool {
             && (super::qwen27(p) || (p.repo == super::venus::REPO && p.arch == super::venus::ARCH))))
         && present(s, super::package(p))
 }
+/// Un essai réussi vaut pour les réglages exacts du moteur, quels que soient
+/// le nom du preset et sa révision.
 pub async fn qualified(s: &AppState, p: &PresetRow) -> Result<bool, ApiError> {
     if !trial_ready(s, p) {
         return Ok(false);
     }
     let config = crate::trials::configuration(s, p).await?.to_string();
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_trials WHERE configuration=? AND status='done' AND json_extract(result,'$.text_ok')=1 AND json_extract(result,'$.tools_ok')=1)").bind(config).fetch_one(s.db()).await?)
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM engine_trials WHERE json_remove(configuration,'$.name','$.id','$.revision')=json_remove(?,'$.name','$.id','$.revision') AND status='done' AND json_extract(result,'$.text_ok')=1 AND json_extract(result,'$.tools_ok')=1)").bind(config).fetch_one(s.db()).await?)
 }
 pub async fn allowed(s: &AppState, p: &PresetRow) -> Result<(), ApiError> {
     if qualified(s, p).await? {

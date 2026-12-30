@@ -197,7 +197,7 @@ async fn native_install_rejects_untrusted_inputs_and_unconfirmed_weights() {
 }
 
 #[tokio::test]
-async fn native_session_needs_both_checks_for_this_exact_revision() {
+async fn native_session_needs_both_checks_for_these_exact_settings() {
     let e = env().await;
     let id = candidate(&e).await;
     sqlx::query("UPDATE models SET meta=json_set(meta,'$.arch','nemochonk')")
@@ -226,12 +226,18 @@ async fn native_session_needs_both_checks_for_this_exact_revision() {
         .await
         .unwrap();
     assert_eq!(check().await.status, 200);
-    sqlx::query("UPDATE presets SET revision=revision+1 WHERE id=?")
-        .bind(id)
-        .execute(e.state.db())
-        .await
-        .unwrap();
-    assert_eq!(check().await.status, 400);
+    // Un nouveau nom change la révision, pas ce que le moteur charge.
+    for (change, status) in [
+        ("name='Autre',revision=revision+1", 200),
+        ("settings=json_set(settings,'$.ctx',8192)", 400),
+    ] {
+        sqlx::query(&format!("UPDATE presets SET {change} WHERE id=?"))
+            .bind(id)
+            .execute(e.state.db())
+            .await
+            .unwrap();
+        assert_eq!(check().await.status, status, "{change}");
+    }
 }
 
 #[tokio::test]

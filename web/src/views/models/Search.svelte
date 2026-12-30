@@ -16,8 +16,8 @@
   import type { Tone } from '../../lib/ui/types';
   import Note from '../settings/Note.svelte';
   import {
-    hfLibraries, hfSearch, hfRepo, hfFit, startDownload, downloadMtp, stores, message, VERDICT,
-    type RepoHit, type RepoInfo, type FitResult, type Verdict,
+    hfLibraries, hfSearch, hfRepo, hfFit, models, startDownload, downloadMtp, stores, message, VERDICT,
+    type LocalModel, type RepoHit, type RepoInfo, type FitResult, type Verdict,
   } from '../../lib/api';
 
   let text = $state('');
@@ -65,6 +65,11 @@
       error = message(err);
     } finally { installing = false; }
   }
+  // Modèles déjà sur le disque : la fiche mène à leurs presets.
+  let locals = $state<LocalModel[]>([]);
+  const readLocals = () => models().then((rows) => (locals = rows)).catch(() => {});
+  void readLocals();
+  const installed = (repo: string, file?: string) => locals.some((m) => m.repo === repo && (!file || m.file === file));
   let hits = $state<RepoHit[]>([]);
   let searched = $state(false);
   let info = $state<RepoInfo | null>(null);
@@ -100,6 +105,7 @@
     const id = ++serial;
     queued = false;
     error = '';
+    void readLocals();
     if (hit.kind === 'venus' || hit.kind === 'profile') { selected = hit; return; }
     const repo = hit.repo;
     fits = {};
@@ -188,11 +194,13 @@
       <h2 class="rname">{hit.repo}</h2>
       <p class="muted"><a href={'https://huggingface.co/' + hit.repo} target="_blank" rel="noreferrer">Fiche sur Hugging Face</a></p>
       {#if hit.kind === 'venus'}
-        <p>QEngine · KF4 · 46,16 Go · 32 768 jetons par défaut</p>
-        <p class="muted">Les poids incluent une table de 20,8 Go en mémoire système. Après installation, lancez « Essayer » dans Presets pour vérifier le texte et les outils sur vos cartes.</p>
-        {#if queued}
+        <p>QEngine · KF4 · 46,16 Go · 65 536 jetons par défaut</p>
+        {#if installed(hit.repo)}
+          <p>Ce modèle est installé. Chargez-le ou changez ses réglages dans <a href="#presets">Presets</a>.</p>
+        {:else if queued}
           <p>Suivre Agent-Venus dans <a href="#models/downloads">Téléchargements</a>.</p>
         {:else}
+          <p class="muted">Les poids incluent une table de 20,8 Go en mémoire système. Après installation, lancez « Essayer » dans Presets pour vérifier le texte et les outils sur vos cartes.</p>
           <div class="opts">
             {#if storeOptions.length > 1}<Select label="Emplacement" bind:value={store} options={storeOptions} />{/if}
             <Button icon={Download} variant="primary" busy={installing} onclick={() => installVenus(hit)}>Installer avec QEngine</Button>
@@ -250,7 +258,8 @@
                 {/if}
               {/if}
             </div>
-            <Button icon={Download} disabled={r.gated} onclick={() => download(g.quant)}>Télécharger</Button>
+            {#if installed(r.repo, g.files[0].name)}<Badge tone="ok">Installé</Badge>
+            {:else}<Button icon={Download} disabled={r.gated} onclick={() => download(g.quant)}>Télécharger</Button>{/if}
           </li>
         {/each}
       </ul>
@@ -282,7 +291,7 @@
               {#if h.gated}<Badge tone="warn"><Icon icon={Lock} size={14} />accès restreint</Badge>{/if}
             </span>
             <span class="hmeta num">
-              {#if h.kind === 'venus'}QEngine · KF4 · 46,16 Go · Installation locale
+              {#if h.kind === 'venus'}QEngine · KF4 · 46,16 Go · {installed(h.repo) ? 'Installé' : 'Installation locale'}
               {:else if h.kind === 'profile'}QEngine · Poids natifs dans les paramètres
               {:else}{h.kind === 'external' ? 'Fiche externe' : 'GGUF'}{h.arch ? ' · ' + h.arch : ''} · {int(h.downloads)} téléchargements{#if h.updated}, mis à jour le {date(h.updated)}{/if}{/if}
             </span>
