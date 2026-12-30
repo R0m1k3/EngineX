@@ -178,6 +178,29 @@ async fn create_for_model(state: &AppState, model_id: i64, name: Option<String>)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let meta: GgufMeta = serde_json::from_str(&m.meta)?;
+    if m.repo == crate::native::venus::REPO {
+        let mut settings = PresetSettings {
+            ctx: 32768,
+            ..Default::default()
+        };
+        let inputs = SourceInputs {
+            generation_config: Some((
+                format!(
+                    "https://huggingface.co/{}/blob/{}/generation_config.json",
+                    m.repo,
+                    crate::native::venus::REV
+                ),
+                sampling::from_generation_config(&json!({"temperature":1.0,"top_p":0.95,"top_k":20})),
+            )),
+            ..Default::default()
+        };
+        let merged = sampling::merge(&inputs, true);
+        settings.sampling = merged.values.clone();
+        let t = now();
+        return Ok(sqlx::query_scalar("INSERT INTO presets (name,model_id,settings,sources,created_at,updated_at,external_engine) VALUES(?,?,?,?,?,?,'qengine') RETURNING id")
+            .bind(name.unwrap_or_else(||"Agent-Venus 35B-A3B KF4".into())).bind(model_id)
+            .bind(serde_json::to_string(&settings)?).bind(serde_json::to_string(&merged)?).bind(t).bind(t).fetch_one(state.db()).await?);
+    }
     let inputs = read_sources(state, &m.repo, &meta).await;
     let merged = sampling::merge(&inputs, true);
     let mut s = PresetSettings::default();
@@ -254,9 +277,10 @@ pub(crate) fn to_json(p: &PresetRow, active: Option<i64>) -> Result<Value, ApiEr
         "sources": serde_json::from_str::<Value>(&p.sources)?,
         "active": Some(p.id) == active,"engine":p.engine,"bench_harness":p.bench_harness,"revision":p.revision,
         "driver_options":serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?,
-        "unavailable":crate::drivers::reason(&p.engine,&p.arch),
-        "qengine_supported":crate::qengine::supported(&p.arch) || crate::native::qwen27(p),
-        "drivers":crate::drivers::ENGINES.map(|name|json!({"name":name,"reason":crate::drivers::reason(name,&p.arch)})),
+        "unavailable":p.engine_reason(&p.engine),
+        "qengine_only":p.repo==crate::native::venus::REPO,
+        "qengine_supported":crate::qengine::supported(&p.arch) || crate::native::qwen27(p) || p.repo==crate::native::venus::REPO,
+        "drivers":crate::drivers::ENGINES.map(|name|json!({"name":name,"reason":p.engine_reason(name)})),
     }))
 }
 
@@ -362,9 +386,9 @@ async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Res
         DraftKind::Model => {
             let did = s.spec.draft_model_id.ok_or(ApiError::BadRequest)?;
             if did == model_id
-                || !models::model(state, did)
-                    .await
-                    .is_ok_and(|d| !enginex_hub::hf::is_mtp_file(&d.repo, &d.file))
+                || !models::model(state, did).await.is_ok_and(|d| {
+                    d.repo != crate::native::venus::REPO && !enginex_hub::hf::is_mtp_file(&d.repo, &d.file)
+                })
             {
                 return Err(ApiError::BadRequest);
             }
@@ -420,7 +444,14 @@ pub async fn update(
         next.driver_options = serde_json::to_string(&opts)?;
     }
     let external = next.engine == "qengine";
-    if external && !crate::qengine::supported(&next.arch) && !crate::native::qwen27(&next) {
+    if next.repo == crate::native::venus::REPO && !external {
+        return Err(ApiError::Invalid("Agent-Venus KF4 exige QEngine.".into()));
+    }
+    if external
+        && next.repo != crate::native::venus::REPO
+        && !crate::qengine::supported(&next.arch)
+        && !crate::native::qwen27(&next)
+    {
         return Err(ApiError::Invalid(crate::qengine::reason(&next.arch).into()));
     }
     if let Err(reason) = next.usable() {
@@ -495,7 +526,7 @@ pub async fn fit(
     }
     let p = preset(&state, id).await?;
     let m: ModelRow = models::model(&state, p.model_id).await?;
-    if let Some(reason) = crate::drivers::reason(b.engine.as_deref().unwrap_or(&p.engine), &p.arch) {
+    if let Some(reason) = p.engine_reason(b.engine.as_deref().unwrap_or(&p.engine)) {
         return Err(ApiError::Invalid(reason.into()));
     }
     Ok(Json(models::local_fit(&state, &m, &b.settings).await?))

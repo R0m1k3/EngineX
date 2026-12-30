@@ -391,7 +391,12 @@ async fn trial_retries_one_transient_oom_while_restoring() {
     let script = format!(
         r#"case " $* " in
  *" --port "*) echo start >> '{0}'
- if [ "$(wc -l < '{0}')" = 3 ]; then echo "cudaMalloc failed: out of memory" >&2; exit 1; fi ;;
+ if [ "$(wc -l < '{0}')" = 3 ]; then
+   echo "CUDA error: out of memory" >&2
+   i=0
+   while [ "$i" -lt 40 ]; do echo "libggml-cuda.so frame $i" >&2; i=$((i+1)); done
+   exit 1
+ fi ;;
  esac;
  "#,
         count.display()
@@ -414,4 +419,36 @@ async fn trial_retries_one_transient_oom_while_restoring() {
     assert_eq!(trials[0]["status"], "done", "{trials}");
     assert_eq!(std::fs::read_to_string(count).unwrap().lines().count(), 4);
     assert_eq!(e.get("/api/engine").await.body["loaded"]["id"], id);
+}
+
+#[tokio::test]
+async fn failed_restoration_keeps_candidate_measurements_without_qualifying() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = dir.path().join("starts");
+    let script = format!(
+        r#"case " $* " in
+ *" --port "*) echo start >> '{0}'
+ if [ "$(wc -l < '{0}')" = 3 ]; then echo "failed to load model" >&2; exit 1; fi ;;
+ esac;
+ "#,
+        count.display()
+    );
+    let e = common::env_with(&script).await;
+    let id = common::make_active_preset(&e).await;
+    let copy = e
+        .send("POST", "/api/presets", json!({"from":id,"name":"copie"}))
+        .await
+        .body["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        e.send("POST", &format!("/api/presets/{copy}/try"), json!({}))
+            .await
+            .status,
+        200
+    );
+    let trials = e.until("/api/engine/trials", |v| v[0]["status"] != "running").await;
+    assert_eq!(trials[0]["status"], "failed", "{trials}");
+    assert!(trials[0]["error"].as_str().unwrap().contains("Impossible de rétablir"));
+    assert!(trials[0]["result"]["load_ms"].is_number());
 }

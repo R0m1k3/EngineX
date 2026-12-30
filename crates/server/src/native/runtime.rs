@@ -87,7 +87,10 @@ pub fn compatible(name: &str, arch: &str) -> bool {
     }
 }
 pub fn trial_ready(s: &AppState, p: &PresetRow) -> bool {
-    (compatible(&p.engine, &p.arch) || (p.engine == "qengine" && super::qwen27(p))) && present(s, super::package(p))
+    (compatible(&p.engine, &p.arch)
+        || (p.engine == "qengine"
+            && (super::qwen27(p) || (p.repo == super::venus::REPO && p.arch == super::venus::ARCH))))
+        && present(s, super::package(p))
 }
 pub async fn qualified(s: &AppState, p: &PresetRow) -> Result<bool, ApiError> {
     if !trial_ready(s, p) {
@@ -242,7 +245,11 @@ pub async fn spec(
             let q = opt.qengine;
             args.extend([
                 "--model".into(),
-                weights(s, package).display().to_string(),
+                if package == super::venus::PACKAGE {
+                    model.parent().ok_or(ApiError::BadRequest)?.display().to_string()
+                } else {
+                    weights(s, package).display().to_string()
+                },
                 "--max-ctx".into(),
                 q.ctx.to_string(),
                 "--vision".into(),
@@ -256,7 +263,10 @@ pub async fn spec(
                 "--devices".into(),
                 if q.secondary.is_some() { "0,1" } else { "0" }.into(),
             ]);
-            if package == super::QWEN27 {
+            if package == super::venus::PACKAGE {
+                env.push(("FLASH_PAR".into(), "tp".into()));
+            }
+            if matches!(package, super::QWEN27 | super::venus::PACKAGE) {
                 args.extend([
                     "--drafts".into(),
                     "off".into(),
@@ -301,7 +311,7 @@ pub async fn spec(
         bin: program(&dir, name),
         isolated_dir: Some(dir),
         argv: args,
-        model_bytes: if name == "qengine" {
+        model_bytes: if name == "qengine" && package != super::venus::PACKAGE {
             super::CATALOG[package]
                 .iter()
                 .filter(|a| a.kind == "weights")

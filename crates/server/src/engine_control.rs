@@ -20,6 +20,7 @@ pub async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
     let loaded = presets::running(&s);
     let agent = crate::lab::available(&s).await?;
     let mut entries = Vec::new();
+    let venus = crate::native::present(&s, crate::native::venus::PACKAGE);
     let qwen27 = crate::native::present(&s, crate::native::QWEN27);
     let nemo = crate::native::present(&s, "qengine");
     let rows: Vec<presets::PresetRow> = sqlx::query_as(presets::SELECT).fetch_all(s.db()).await?;
@@ -32,7 +33,7 @@ pub async fn list(State(s): State<AppState>) -> Result<Json<Value>, ApiError> {
         let profiles = agent.iter().filter(|p| p.engine == name).collect::<Vec<_>>();
         let installed = local
             .map(|p| p.is_file())
-            .or_else(|| (crate::native::present(&s, name) || (name == "qengine" && qwen27)).then_some(true));
+            .or_else(|| (crate::native::present(&s, name) || (name == "qengine" && (qwen27 || venus))).then_some(true));
         let mut sessions = local.is_some() && installed == Some(true);
         if local.is_none() && installed == Some(true) {
             for p in rows.iter().filter(|p| p.engine == name) {
@@ -86,6 +87,12 @@ pub async fn check(
         return Err(ApiError::BadRequest);
     }
     let package = match (driver.as_str(), body.tag.as_deref()) {
+        ("qengine", Some("agent-venus-kf4")) => crate::native::venus::PACKAGE,
+        ("qengine", None)
+            if !crate::native::present(&s, "qengine") && !crate::native::present(&s, crate::native::QWEN27) =>
+        {
+            crate::native::venus::PACKAGE
+        }
         ("qengine", Some("qwen38-27b")) => crate::native::QWEN27,
         ("qengine", None) if !crate::native::present(&s, "qengine") => crate::native::QWEN27,
         _ => driver.as_str(),
@@ -101,7 +108,7 @@ pub async fn check(
             (engine_api::bin_of(&s, tag), Some(build))
         }
         ("maxwell", None) => (s.config().maxwell_bin.clone(), None),
-        ("qengine", Some("qwen38-27b")) | (_, None) if crate::native::present(&s, package) => {
+        ("qengine", Some("qwen38-27b" | "agent-venus-kf4")) | (_, None) if crate::native::present(&s, package) => {
             (crate::native::root(&s, package).join("complete"), None)
         }
         ("strata" | "ik_llama.cpp" | "qengine", None) => {

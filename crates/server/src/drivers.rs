@@ -88,8 +88,18 @@ pub fn reason(engine: &str, arch: &str) -> Option<&'static str> {
 }
 
 impl PresetRow {
+    pub fn engine_reason(&self, engine: &str) -> Option<&'static str> {
+        if self.repo == crate::native::venus::REPO {
+            return Some(if engine == "qengine" {
+                "Essayez ce preset QEngine pour vérifier le texte et les outils."
+            } else {
+                "Les poids KF4 d’Agent-Venus exigent QEngine."
+            });
+        }
+        reason(engine, &self.arch)
+    }
     pub fn usable(&self) -> Result<(), ApiError> {
-        if let Some(reason) = reason(&self.engine, &self.arch) {
+        if let Some(reason) = self.engine_reason(&self.engine) {
             return Err(ApiError::Invalid(reason.into()));
         }
         Ok(())

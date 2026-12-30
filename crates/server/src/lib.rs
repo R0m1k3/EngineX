@@ -110,6 +110,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/auth/password", post(auth::change_password))
         .route("/api/system", get(system::system))
         .route("/api/hf/search", get(models::search))
+        .route("/api/hf/libraries", get(models::libraries))
         .route("/api/hf/repo", get(models::repo))
         .route("/api/hf/fit", get(models::fit_route))
         .route(

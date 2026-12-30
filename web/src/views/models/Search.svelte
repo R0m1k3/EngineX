@@ -11,15 +11,60 @@
   import Badge from '../../lib/ui/Badge.svelte';
   import Icon from '../../lib/ui/Icon.svelte';
   import EmptyState from '../../lib/ui/EmptyState.svelte';
+  import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import { toast } from '../../lib/ui/toast.svelte';
   import type { Tone } from '../../lib/ui/types';
   import Note from '../settings/Note.svelte';
   import {
-    hfSearch, hfRepo, hfFit, startDownload, downloadMtp, stores, message, VERDICT,
+    hfLibraries, hfSearch, hfRepo, hfFit, startDownload, downloadMtp, stores, message, VERDICT,
     type RepoHit, type RepoInfo, type FitResult, type Verdict,
   } from '../../lib/api';
 
   let text = $state('');
+  let engine = $state('all');
+  let selected = $state<RepoHit | null>(null);
+  const local = [
+    ['llama.cpp', 'llama.cpp'], ['maxwell', 'Maxwell'], ['strata', 'Strata'],
+    ['ik_llama.cpp', 'ik_llama.cpp'], ['qengine', 'QEngine'],
+  ];
+  const external = [
+    ['basalt', 'Basalt'], ['exllamav2', 'ExLlamaV2'], ['koboldcpp', 'KoboldCpp'],
+    ['ktransformers', 'KTransformers'], ['llamafile', 'llamafile'], ['lmstudio', 'LM Studio'],
+    ['mistral.rs', 'mistral.rs'], ['ollama', 'Ollama'], ['sglang', 'SGLang'],
+    ['tabbyapi', 'TabbyAPI'], ['tensorrt-llm', 'TensorRT-LLM'], ['tgi', 'Text Generation Inference'],
+    ['vllm', 'vLLM'],
+  ];
+  const formats = [
+    ['exl2', 'EXL2'], ['gguf', 'GGUF'], ['mlx', 'MLX'], ['onnx', 'ONNX'], ['openvino', 'OpenVINO'],
+    ['safetensors', 'Safetensors'], ['transformers', 'Transformers'],
+  ];
+  let libraries = $state(formats);
+  hfLibraries().then(rows => {
+    const choices = new Map(formats.map(([id, label]) => [id, label] as const));
+    const known = new Set([...local, ...external].map(([id]) => id));
+    for (const row of rows) if (!known.has(row.id) && !choices.has(row.id)) choices.set(row.id, row.label);
+    libraries = [...choices].sort((a, b) => a[1].localeCompare(b[1], 'fr'));
+  }).catch(() => {});
+  let serial = 0;
+  let installing = $state(false);
+  let queued = $state(false);
+  function filter(value: string) {
+    engine = value;
+    void search();
+  }
+  async function installVenus(hit: RepoHit) {
+    const destination = store || undefined;
+    if (!await confirmDialog('EngineX téléchargera 46,16 Go de fichiers KF4 et, si nécessaire, 866 Mo pour QEngine. Un preset sera créé sans changer le modèle en service.', {title: 'Installer Agent-Venus avec QEngine', confirm: 'Installer'})) return;
+    installing = true;
+    error = '';
+    try {
+      await startDownload(hit.repo, 'KF4', null, destination);
+      queued = true;
+      toast('Agent-Venus ajouté aux téléchargements.', 'ok');
+    } catch (err) {
+      error = message(err);
+    } finally { installing = false; }
+  }
   let hits = $state<RepoHit[]>([]);
   let searched = $state(false);
   let info = $state<RepoInfo | null>(null);
@@ -30,31 +75,42 @@
   let mmproj = $state<string | null>(null);
   let fits = $state<Record<string, FitResult | string>>({});
 
-  async function search(e: SubmitEvent) {
-    e.preventDefault();
-    if (!text.trim()) return;
+  async function search(e?: SubmitEvent) {
+    e?.preventDefault();
+    const id = ++serial;
+    selected = null;
+    hits = [];
+    searched = false;
     busy = true;
     error = '';
     info = null;
     try {
-      hits = await hfSearch(text.trim());
+      const results = await hfSearch(text.trim(), engine);
+      if (id !== serial) return;
+      hits = results;
       searched = true;
     } catch (err) {
-      error = message(err);
+      if (id === serial) error = message(err);
     } finally {
-      busy = false;
+      if (id === serial) busy = false;
     }
   }
 
-  async function open(repo: string) {
+  async function open(hit: RepoHit) {
+    const id = ++serial;
+    queued = false;
     error = '';
+    if (hit.kind === 'venus' || hit.kind === 'profile') { selected = hit; return; }
+    const repo = hit.repo;
     fits = {};
     try {
-      info = await hfRepo(repo);
+      const details = await hfRepo(repo);
+      if (id !== serial) return;
+      info = details;
       mmproj = info.mmproj[0]?.name ?? null;
       loadFits();
     } catch (err) {
-      error = message(err);
+      if (id === serial) error = message(err);
     }
   }
 
@@ -103,14 +159,51 @@
 </script>
 
 <div class="hf">
-  <form class="bar" onsubmit={search} role="search">
-    <Input icon={SearchIcon} class="q" placeholder="Chercher un modèle GGUF sur Hugging Face (ex. Qwen3 32B)" bind:value={text} aria-label="Chercher sur Hugging Face" />
+  <form class="hf-search" onsubmit={search} role="search">
+    <Select label="Moteur" value={engine} onchange={e => filter(e.currentTarget.value)}>
+      <option value="all">Tous</option>
+      <optgroup label="Moteurs EngineX">
+        {#each local as item}<option value={item[0]}>{item[1]}</option>{/each}
+      </optgroup>
+      <optgroup label="Autres moteurs sur Hugging Face">
+        {#each external as item}<option value={'hf:' + item[0]}>{item[1]}</option>{/each}
+      </optgroup>
+      <optgroup label="Bibliothèques et formats">
+        {#each libraries as item}<option value={'hf:' + item[0]}>{item[1]}</option>{/each}
+      </optgroup>
+    </Select>
+    <Input label="Modèle" icon={SearchIcon} placeholder="Nom ou lien Hugging Face" bind:value={text} aria-label="Chercher sur Hugging Face" />
     <Button type="submit" variant="primary" {busy}>Chercher</Button>
   </form>
-
+  {#if engine.startsWith('hf:')}
+    <p class="muted">Filtre par étiquette Hugging Face. Seuls les modèles compatibles avec un moteur EngineX sont installables ici.</p>
+  {:else if engine === 'qengine'}
+    <p class="muted">Les modèles marqués « Fiche externe » nécessitent un profil que cette version d’EngineX ne propose pas.</p>
+  {/if}
   {#if error}<Note tone="danger">{error}</Note>{/if}
-
-  {#if info}
+  {#if selected}
+    {@const hit = selected}
+    <section class="repo" aria-label={hit.repo}>
+      <button type="button" class="back" onclick={() => { selected = null; error = ''; }}><Icon icon={ArrowLeft} size={16} />Retour aux résultats</button>
+      <h2 class="rname">{hit.repo}</h2>
+      <p class="muted"><a href={'https://huggingface.co/' + hit.repo} target="_blank" rel="noreferrer">Fiche sur Hugging Face</a></p>
+      {#if hit.kind === 'venus'}
+        <p>QEngine · KF4 · 46,16 Go · 32 768 jetons par défaut</p>
+        <p class="muted">Les poids incluent une table de 20,8 Go en mémoire système. Après installation, lancez « Essayer » dans Presets pour vérifier le texte et les outils sur vos cartes.</p>
+        {#if queued}
+          <p>Suivre Agent-Venus dans <a href="#models/downloads">Téléchargements</a>.</p>
+        {:else}
+          <div class="opts">
+            {#if storeOptions.length > 1}<Select label="Emplacement" bind:value={store} options={storeOptions} />{/if}
+            <Button icon={Download} variant="primary" busy={installing} onclick={() => installVenus(hit)}>Installer avec QEngine</Button>
+          </div>
+        {/if}
+      {:else}
+        <p>Ce profil QEngine utilise les poids natifs et un preset du modèle GGUF correspondant. Vous pouvez installer les poids dans les paramètres du moteur.</p>
+        <div><Button href="#settings/engine">Ouvrir les réglages de QEngine</Button></div>
+      {/if}
+    </section>
+  {:else if info}
     {@const r = info}
     <section class="repo" aria-label={r.repo}>
       <button type="button" class="back" onclick={() => (info = null)}><Icon icon={ArrowLeft} size={16} />Retour aux résultats</button>
@@ -183,33 +276,48 @@
     <ul class="hits" aria-label="Résultats">
       {#each hits as h (h.repo)}
         <li>
-          <button type="button" class="hit" onclick={() => open(h.repo)}>
+          {#snippet result()}
             <span class="hname">
-              <span class="ell">{h.repo}</span>
+              <span class="repo-title">{h.repo}</span>
               {#if h.gated}<Badge tone="warn"><Icon icon={Lock} size={14} />accès restreint</Badge>{/if}
             </span>
-            <span class="hmeta num">{int(h.downloads)} téléchargements{#if h.updated}, mis à jour le {date(h.updated)}{/if}</span>
+            <span class="hmeta num">
+              {#if h.kind === 'venus'}QEngine · KF4 · 46,16 Go · Installation locale
+              {:else if h.kind === 'profile'}QEngine · Poids natifs dans les paramètres
+              {:else}{h.kind === 'external' ? 'Fiche externe' : 'GGUF'}{h.arch ? ' · ' + h.arch : ''} · {int(h.downloads)} téléchargements{#if h.updated}, mis à jour le {date(h.updated)}{/if}{/if}
+            </span>
             <span class="chev"><Icon icon={ChevronRight} size={18} /></span>
-          </button>
+          {/snippet}
+          {#if h.kind === 'external'}
+            <a class="hit" href={'https://huggingface.co/' + h.repo} target="_blank" rel="noreferrer">{@render result()}</a>
+          {:else}
+            <button type="button" class="hit" onclick={() => open(h)}>{@render result()}</button>
+          {/if}
         </li>
       {/each}
     </ul>
+  {:else if busy}
+    <p role="status" class="muted">Recherche sur Hugging Face…</p>
   {:else if searched}
-    <EmptyState icon={SearchIcon} title="Aucun dépôt GGUF trouvé" text="Essayez un nom plus court : la famille et la taille suffisent (Qwen3 32B)." />
+    <EmptyState icon={SearchIcon} title="Aucun modèle trouvé" text="Essayez un nom plus court ou sélectionnez Tous dans le filtre Moteur." />
   {:else}
-    <EmptyState icon={SearchIcon} title="Chercher un modèle" text="Les dépôts GGUF de Hugging Face s’affichent ici, avec la place que chaque quantification prendrait sur vos cartes." />
+    <EmptyState icon={SearchIcon} title="Chercher un modèle" text="Choisissez un moteur ou saisissez un nom de modèle. Vous pouvez aussi coller le lien de son dépôt Hugging Face." />
   {/if}
 </div>
 
 <style>
   .mtp-name { overflow-wrap: anywhere; min-width: 0; font-size: var(--fs-sm); }
   .hf { display: flex; flex-direction: column; gap: var(--s4); padding: var(--s6); max-width: 1000px; }
-  .bar { display: flex; gap: var(--s2); align-items: flex-end; }
-  .bar :global(.f) { flex: 1; }
+  .hf-search { display: grid; grid-template-columns: minmax(150px, 0.6fr) minmax(0, 1.5fr) auto; gap: var(--s2); align-items: flex-end; }
+  .hf-search :global(.f) { min-width: 0; }
+  .hf-search :global(select) { width: 100%; }
+  .repo-title { overflow-wrap: anywhere; }
+  a.hit { text-decoration: none; }
   .muted { color: var(--muted); margin: 0; font-size: var(--fs-sm); }
   .hits, .quants { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
   .hits li, .quants li { border-bottom: 1px solid var(--line); }
   .hit {
+    white-space: normal;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 2px var(--s4);
@@ -250,7 +358,7 @@
   }
   .back:hover { color: var(--text); }
   .rname { margin: 0; font-size: var(--fs-xl); font-weight: 600; overflow-wrap: anywhere; }
-  .opts { display: flex; flex-wrap: wrap; gap: var(--s4); }
+  .opts { display: flex; align-items: flex-end; flex-wrap: wrap; gap: var(--s4); }
   .opts > :global(*) { min-width: 140px; }
   .quants li { display: grid; grid-template-columns: 200px minmax(0, 1fr) auto; align-items: center; gap: var(--s4); padding: var(--s3) 0; }
   .qn { display: flex; flex-direction: column; gap: 2px; }
@@ -260,8 +368,10 @@
 
   @media (max-width: 767px) {
     .hf { padding: var(--s4); }
-    .bar :global(.box) { height: var(--touch); }
-    .bar :global(.btn) { height: var(--touch); }
+    .hf-search { grid-template-columns: minmax(0, 1fr) auto; }
+    .hf-search > :global(:first-child) { grid-column: 1 / -1; }
+    .hf-search :global(.box) { height: var(--touch); }
+    .hf-search :global(.btn) { height: var(--touch); }
     .hit { min-height: 60px; }
     .quants li { grid-template-columns: minmax(0, 1fr) auto; }
     .mtp-name, .qfit { grid-column: 1 / -1; grid-row: 2; }

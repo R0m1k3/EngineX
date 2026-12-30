@@ -8,6 +8,24 @@ Les routes ci-dessous nécessitent une session authentifiée ou une clé d’adm
 2. Envoyez `POST /api/engines/llama.cpp/check` avec `{}`, ou avec `{"tag":"server-cuda-b13741"}` si cette version est déjà installée. Pour Maxwell, envoyez `{}` à `POST /api/engines/maxwell/check`. Vérifiez `ok`, `build`, `gpus` et `expected_gpus`. Ce contrôle du binaire préserve le modèle en service. Maxwell demande un modèle d’architecture `maxwell-moe`.
 3. Pour télécharger la dernière version de llama.cpp sans changer immédiatement de binaire, envoyez `{"activate":false}` à `POST /api/engine/versions/install`. Sans ce champ, l’installation lance aussi la bascule. Suivez `job` sur `GET /api/engine/versions` jusqu’à `finished` puis vérifiez `error`. Pour basculer explicitement au repos, utilisez `POST /api/engine/versions/{tag}/use`.
 
+## Rechercher par moteur sur Hugging Face
+
+Dans Modèles → Hugging Face, sélectionnez un moteur ou collez le lien du dépôt. Le filtre accepte aussi une recherche sans nom. Les résultats des moteurs externes dépendent des étiquettes publiées par les auteurs. Une étiquette ne garantit pas que le modèle fonctionnera sur vos cartes.
+
+- `GET /api/hf/search?engine=qengine&q=Agent-Venus` accepte aussi `llama.cpp`, `maxwell`, `strata`, `ik_llama.cpp` et `all`. Sans le paramètre `engine`, fournissez un nom pour la recherche GGUF habituelle ou le dépôt d’Agent-Venus.
+- `GET /api/hf/libraries` renvoie les bibliothèques et formats déclarés par Hugging Face. Pour filtrer sur une étiquette, utilisez par exemple `GET /api/hf/search?engine=hf:vllm`.
+- Le champ `kind` distingue les GGUF (`gguf`), les poids natifs d’Agent-Venus (`venus`), les profils QEngine associés à un GGUF (`profile`) et les fiches à consulter sur Hugging Face (`external`).
+
+### Agent-Venus avec QEngine
+
+Le dépôt [Stableapy/Agent-Venus-35BA3B-KF4-QEngine](https://huggingface.co/Stableapy/Agent-Venus-35BA3B-KF4-QEngine) contient 46,16 Go de fichiers. Le programme QEngine nécessite 866 Mo supplémentaires. Choisissez « Installer avec QEngine » ou envoyez à `POST /api/downloads` le corps suivant. Ajoutez `store` si vous souhaitez choisir le disque.
+
+```json
+{"repo":"Stableapy/Agent-Venus-35BA3B-KF4-QEngine","quant":"KF4"}
+```
+
+EngineX vérifie la taille et la somme SHA-256 de chaque fichier de la révision `2b637f6e`. Suivez le téléchargement dans `GET /api/downloads`. Le preset créé utilise QEngine avec un contexte de 32 768 jetons. Le modèle actif et le modèle par défaut restent inchangés. Pour contrôler le programme, envoyez `{"tag":"agent-venus-kf4"}` à `POST /api/engines/qengine/check`. Lancez ensuite « Essayer » au repos pour valider la génération de texte et un appel d’outil avant la première session. La vision est désactivée pour ce profil.
+
 ## Installer un moteur local
 
 Dans Paramètres, ouvrez Moteur puis Installer. Par API, envoyez `POST /api/engines/{nom}/install`. Utilisez `{}` pour `ik_llama.cpp` et `strata`. Pour `qengine`, confirmez avec `{"weights":true}`. Les poids natifs de NemoChonk occupent 63,3 Go sur le stockage principal des modèles. Les deux autres moteurs lisent le GGUF existant. Strata attend un NemoChonk GSQ-RCO.

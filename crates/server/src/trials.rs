@@ -218,6 +218,9 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
             result=tokio::time::timeout(Duration::from_secs(3000),attempt)=>result.unwrap_or_else(|_|Err("Délai dépassé".into()))
         };
         let _gate = engine_api::take_gate(&state).await;
+        // Conserver les mesures si seul le retour échoue. La qualification
+        // exige toujours un essai terminé avec le statut « done ».
+        let measures = outcome.as_ref().ok().map(Value::to_string);
         if prepared || state.supervisor().state().preset_id() != initial.as_ref().map(|p| p.id) {
             if !state.supervisor().stop(true).await {
                 outcome = Err("Arrêt du candidat non confirmé".into())
@@ -238,7 +241,7 @@ pub async fn start(State(state): State<AppState>, Path(id): Path<i64>) -> Result
         let saved = sqlx::query("UPDATE engine_trials SET status=?,finished_at=?,result=?,error=? WHERE id=?")
             .bind(status)
             .bind(now())
-            .bind(outcome.as_ref().ok().map(Value::to_string))
+            .bind(measures)
             .bind(outcome.as_ref().err())
             .bind(trial)
             .execute(state.db())

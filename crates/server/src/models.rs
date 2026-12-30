@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::native::venus;
 use crate::{
     error::{ApiError, ApiJson},
     state::{AppState, now},
@@ -52,7 +53,8 @@ pub fn valid_file(name: &str) -> bool {
 
 /// Chemin local d'un fichier d'un dépôt, vérifié sous `models_dir`.
 pub fn model_path(models_dir: &Path, repo: &str, file: &str) -> Result<PathBuf, ApiError> {
-    if !valid_repo(repo) || !valid_file(file) {
+    if !valid_repo(repo) || !(valid_file(file) || (repo == venus::REPO && venus::FILES.iter().any(|f| f.name == file)))
+    {
         return Err(ApiError::BadRequest);
     }
     let p = models_dir.join(repo).join(file);
@@ -84,6 +86,9 @@ fn cache_put(state: &AppState, key: String, v: Value) {
 }
 
 pub async fn repo_info(state: &AppState, repo: &str) -> Result<RepoInfo, ApiError> {
+    if repo == venus::REPO {
+        return Ok(venus::info());
+    }
     let key = format!("repo:{repo}");
     if let Some(v) = cache_get(state, &key, REPO_TTL) {
         return Ok(serde_json::from_value(v)?);
@@ -105,24 +110,8 @@ async fn header(state: &AppState, repo: &str, file: &str) -> Result<GgufMeta, Ap
 
 // ---- Routes Hugging Face ----
 
-#[derive(Deserialize)]
-pub struct SearchQuery {
-    q: String,
-}
-
-pub async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> Result<Json<Value>, ApiError> {
-    let text = q.q.trim();
-    if text.is_empty() || text.len() > 200 {
-        return Err(ApiError::BadRequest);
-    }
-    let key = format!("search:{text}");
-    if let Some(v) = cache_get(&state, &key, SEARCH_TTL) {
-        return Ok(Json(v));
-    }
-    let v = serde_json::to_value(state.0.hf.search(text).await?)?;
-    cache_put(&state, key, v.clone());
-    Ok(Json(v))
-}
+mod discovery;
+pub use discovery::{libraries, search};
 
 #[derive(Deserialize)]
 pub struct RepoQuery {
@@ -344,7 +333,11 @@ pub async fn create_download(
                 .clone(),
         );
     }
-    if files.is_empty() || files.iter().any(|f| !valid_file(&f.name)) {
+    if files.is_empty()
+        || files
+            .iter()
+            .any(|f| model_path(Path::new("/"), &b.repo, &f.name).is_err())
+    {
         return Err(ApiError::BadRequest);
     }
     let _repo = state.0.downloads.reserve(&b.repo).await;
@@ -567,6 +560,9 @@ async fn refresh_meta(state: &AppState) {
             .await
             .unwrap_or_default();
     for (id, repo, shards, old, store) in rows {
+        if repo == venus::REPO {
+            continue;
+        }
         let Ok(dir) = stores::root(state.config(), store.as_deref()) else {
             continue;
         };
@@ -637,6 +633,7 @@ fn error_code(e: &DownloadError) -> String {
         DownloadError::Network(_) => "network".into(),
         DownloadError::Io(m) if m == "disk_full" => "disk_full".into(),
         DownloadError::Io(m) if m == "store_missing" => "store_missing".into(),
+        DownloadError::Io(m) if m == "qengine_install" => "qengine_install".into(),
         DownloadError::Io(_) => "io".into(),
     }
 }
@@ -706,6 +703,20 @@ async fn download_files(state: &AppState, row: &DownloadRow, token: &Cancellatio
     let files: Vec<FileSpec> = serde_json::from_str(&row.files).map_err(|e| DownloadError::Io(e.to_string()))?;
     let dir =
         &stores::root(state.config(), row.store.as_deref()).map_err(|_| DownloadError::Io("store_missing".into()))?;
+    if row.repo == venus::REPO {
+        if files != *venus::FILES {
+            return Err(DownloadError::Io(
+                "Manifeste Agent-Venus différent de la version prévue.".into(),
+            ));
+        }
+        if let Err(e) = crate::native::prepare_venus(state, token).await {
+            if token.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            tracing::warn!("Installation de QEngine pour Agent-Venus : {e:#}");
+            return Err(DownloadError::Io("qengine_install".into()));
+        }
+    }
     let mut done: u64 = 0;
     for f in &files {
         let dest =
@@ -728,7 +739,11 @@ async fn download_files(state: &AppState, row: &DownloadRow, token: &Cancellatio
         }
         let q = &state.0.downloads;
         let base = done;
-        let url = state.0.hf.file_url(&row.repo, &f.name);
+        let url = if row.repo == venus::REPO {
+            state.0.hf.revision_url(&row.repo, venus::REV, &f.name)
+        } else {
+            state.0.hf.file_url(&row.repo, &f.name)
+        };
         download::fetch(&state.0.http, &url, &part, f, token, &|n| q.progress(row.id, base + n)).await?;
         tokio::fs::rename(&part, &dest).await?;
         done += f.size;
@@ -758,7 +773,11 @@ async fn finish(state: &AppState, row: &DownloadRow) -> anyhow::Result<()> {
         .map(|f| model_path(&dir, &row.repo, &f.name))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let meta = tokio::task::spawn_blocking(move || gguf::read_shards(&paths)).await??;
+    let meta = if row.repo == venus::REPO {
+        venus::meta()
+    } else {
+        tokio::task::spawn_blocking(move || gguf::read_shards(&paths)).await??
+    };
     let sha: HashMap<&str, &str> = files.iter().map(|f| (f.name.as_str(), f.sha256.as_str())).collect();
     let names: Vec<&str> = shards.iter().map(|f| f.name.as_str()).collect();
     let size: u64 = shards.iter().map(|f| f.size).sum();

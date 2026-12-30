@@ -400,12 +400,14 @@ impl Supervisor {
                     return;
                 }
                 running.take();
-                let last_lines = self.logs(20);
+                // Une trace CUDA peut dépasser les 20 lignes affichées dans l’interface.
+                let diagnostic = self.logs(200);
+                let last_lines = diagnostic[diagnostic.len().saturating_sub(20)..].to_vec();
                 // Repli « sans spéculatif » seulement si le moteur n'a jamais
                 // été prêt : un plantage en service (CUDA, mémoire) n'accuse
                 // pas le spéculatif et ne relance rien en silence.
                 if !ready && let Some(fb) = spec.fallback_argv.take() {
-                    let why = spec_failure(&self.logs(200)).unwrap_or_else(|| failure_cause(&last_lines));
+                    let why = spec_failure(&diagnostic).unwrap_or_else(|| failure_cause(&diagnostic));
                     self.log_line(format!(
                         "[enginex] échec avec décodage spéculatif ({why}) : relance sans"
                     ));
@@ -426,7 +428,7 @@ impl Supervisor {
                 }
                 self.0.state.send_replace(EngineState::Failed {
                     preset_id: spec.preset_id,
-                    cause: failure_cause(&last_lines),
+                    cause: failure_cause(&diagnostic),
                     last_lines,
                 });
                 return;

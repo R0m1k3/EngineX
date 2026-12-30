@@ -69,7 +69,7 @@
   const isMoe = $derived(!!model?.meta.expert_count);
   // Brouillon possible : un autre modèle local, plus petit, de la même architecture.
   const drafts = $derived(
-    models.filter((m) => !m.mtp_file && m.id !== model?.id && m.size_bytes < (model?.size_bytes ?? 0) && m.meta.arch === model?.meta.arch),
+    models.filter((m) => !m.mtp_file && m.file.toLowerCase().endsWith('.gguf') && m.id !== model?.id && m.size_bytes < (model?.size_bytes ?? 0) && m.meta.arch === model?.meta.arch),
   );
   const optNum = (v: string) => (v.trim() === '' ? null : Number(v));
 

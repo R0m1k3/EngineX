@@ -92,6 +92,10 @@ export const system = (refresh = false) => request<SystemInfo>('GET', refresh ? 
 // ---- Modèles, presets, moteur ----
 
 export interface RepoHit {
+  kind?: 'gguf' | 'venus' | 'profile' | 'external';
+  arch?: string;
+  bytes?: number;
+  program_bytes?: number;
   repo: string;
   downloads: number;
   likes: number;
@@ -309,6 +313,7 @@ export interface Preset {
   drivers: {name: Driver; reason: string | null}[];
   unavailable: string | null;
   trial_ready?: boolean;
+  qengine_only: boolean;
   qengine_supported: boolean;
   driver_options: DriverOptions;
   loaded_engine?: Driver;
@@ -395,7 +400,8 @@ export interface Versions {
 }
 
 const q = encodeURIComponent;
-export const hfSearch = (text: string) => request<RepoHit[]>('GET', `/api/hf/search?q=${q(text)}`);
+export const hfLibraries = () => request<{id: string; label: string}[]>('GET', '/api/hf/libraries');
+export const hfSearch = (text: string, engine = '') => request<RepoHit[]>('GET', `/api/hf/search?q=${q(text)}&engine=${q(engine)}`);
 export const hfRepo = (repo: string) => request<RepoInfo>('GET', `/api/hf/repo?repo=${q(repo)}`);
 export const hfFit = (repo: string, file: string, ctx: number, kv: string, mmproj?: string) =>
   request<FitResult>(
@@ -573,6 +579,7 @@ export function jobError(code: string | null): string {
     store_missing: 'Emplacement absent (disque non monté).',
     network: 'Réseau coupé après plusieurs essais.',
     io: 'Erreur disque.',
+    qengine_install: 'Installation de QEngine interrompue. Vérifiez le moteur dans Paramètres, puis reprenez le téléchargement.',
     register_failed: 'Fichier reçu mais illisible.',
     version_not_found: 'Version introuvable sur ghcr.',
     digest_mismatch: 'Couche corrompue (digest différent).',

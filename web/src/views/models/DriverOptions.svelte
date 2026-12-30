@@ -34,7 +34,7 @@
 
 <h3>Moteur de ce preset</h3>
 <div class="drivers">
-  {#each preset.drivers.filter(d => d.name !== 'maxwell' || !d.reason || driver === 'maxwell') as d (d.name)}
+  {#each preset.drivers.filter(d => preset.qengine_only ? d.name === 'qengine' : d.name !== 'maxwell' || !d.reason || driver === 'maxwell') as d (d.name)}
     <button type="button" aria-pressed={driver === d.name} onclick={() => choose(d.name)}>
       <Icon icon={d.name === 'qengine' ? CircuitBoard : d.name === 'strata' ? Layers : d.name === 'ik_llama.cpp' ? Boxes : Cpu} size={20} />
       <span>{driverName(d.name)}<small>{preset.loaded_engine === d.name ? 'En service' : d.name === 'qengine' && !preset.qengine_supported ? 'Incompatible' : d.reason ? (d.name === 'llama.cpp' || d.name === 'maxwell' ? 'Incompatible' : 'À valider') : 'Compatible'}</small></span>
@@ -61,7 +61,9 @@
       <Switch bind:checked={qe.kv4}>Cache KV sur 4 bits</Switch>
     {/if}
   </div>
-  {#if arch === 'qwen35'}
+  {#if preset.qengine_only}
+    <p>Agent-Venus utilise directement les poids KF4. Lancez un essai du preset avant la première session.</p>
+  {:else if arch === 'qwen35'}
     <p>QEngine utilise les poids INT4 de Qwen3.8-27B. Installez-les dans Paramètres → Moteur puis essayez le preset. Votre GGUF reste en place.</p>
   {:else}
   <p>QEngine utilise des poids distincts du GGUF. Le script ci-dessous permet aussi un essai sur une autre machine.</p>

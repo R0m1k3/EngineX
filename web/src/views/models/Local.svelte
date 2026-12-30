@@ -105,7 +105,7 @@
   {#if error}<Note tone="danger">{error}</Note>{/if}
   {#if info}<Stores {info} models={list} reload={load} />{/if}
   {#if loaded && list.length === 0}
-    <EmptyState icon={HardDrive} title="Aucun modèle local" text="Les fichiers GGUF téléchargés depuis Hugging Face apparaissent ici.">
+    <EmptyState icon={HardDrive} title="Aucun modèle local" text="Les modèles téléchargés depuis Hugging Face apparaissent ici.">
       {#snippet action()}<Button href="#models/search">Chercher un modèle</Button>{/snippet}
     </EmptyState>
   {/if}
@@ -122,7 +122,7 @@
               <div class="name">
                 <strong>{m.repo}</strong>
                 {#if m.mtp_file}<span><Badge>Brouillon MTP</Badge></span>{/if}
-                <span class="file">{m.presets.length} preset{m.presets.length > 1 ? 's' : ''} · {m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}</span>
+                <span class="file">{m.presets.length} preset{m.presets.length > 1 ? 's' : ''} · {#if m.file === 'base.safetensors'}QEngine KF4 ({m.shards.length} fichiers){:else}{m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}{/if}</span>
               </div>
             </td>
             <td data-l="Emplacement">

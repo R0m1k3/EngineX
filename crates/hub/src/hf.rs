@@ -58,6 +58,10 @@ pub struct RepoInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoHit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub gguf: bool,
     pub repo: String,
     pub downloads: u64,
     pub likes: u64,
@@ -190,6 +194,20 @@ impl Hf {
         format!("{}/{repo}/resolve/main/{file}", self.base)
     }
 
+    pub fn revision_url(&self, repo: &str, revision: &str, file: &str) -> String {
+        format!("{}/{repo}/resolve/{revision}/{file}", self.base)
+    }
+
+    pub async fn libraries(&self) -> Result<Vec<(String, String)>, HubError> {
+        let v = self.json(&format!("{}/api/models-tags-by-type", self.base)).await?;
+        Ok(v["library"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| Some((x["id"].as_str()?.into(), x["label"].as_str()?.into())))
+            .collect())
+    }
+
     pub fn raw_url(&self, repo: &str, file: &str) -> String {
         format!("{}/{repo}/raw/main/{file}", self.base)
     }
@@ -203,17 +221,22 @@ impl Hf {
     }
 
     pub async fn search(&self, q: &str) -> Result<Vec<RepoHit>, HubError> {
+        self.search_tag(q, "gguf").await
+    }
+
+    pub async fn search_tag(&self, q: &str, tag: &str) -> Result<Vec<RepoHit>, HubError> {
         let url = format!(
-            "{}/api/models?filter=gguf&sort=downloads&direction=-1&limit=30&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=gated",
+            "{}/api/models?sort=downloads&direction=-1&limit=60&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=gated&expand[]=gguf",
             self.base
         );
-        let res = self
-            .client
-            .get(url)
-            .query(&[("search", q)])
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await?;
+        let mut req = self.client.get(url);
+        if !q.is_empty() {
+            req = req.query(&[("search", q)]);
+        }
+        if !tag.is_empty() {
+            req = req.query(&[("filter", tag)]);
+        }
+        let res = req.timeout(Duration::from_secs(30)).send().await?;
         if !res.status().is_success() {
             return Err(HubError::Status(res.status().as_u16()));
         }
@@ -221,6 +244,11 @@ impl Hf {
         Ok(v.iter()
             .filter_map(|m| {
                 Some(RepoHit {
+                    arch: m
+                        .pointer("/gguf/architecture")
+                        .and_then(|a| a.as_str())
+                        .map(str::to_owned),
+                    gguf: tag == "gguf" || m.get("gguf").is_some_and(|v| v.is_object()),
                     repo: m.get("id")?.as_str()?.to_string(),
                     downloads: m.get("downloads").and_then(|x| x.as_u64()).unwrap_or(0),
                     likes: m.get("likes").and_then(|x| x.as_u64()).unwrap_or(0),

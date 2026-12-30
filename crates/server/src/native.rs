@@ -33,9 +33,12 @@ struct Artifact {
 }
 static CATALOG: LazyLock<HashMap<String, Vec<Artifact>>> =
     LazyLock::new(|| serde_json::from_str(include_str!("motors.json")).expect("catalogue des moteurs"));
+pub mod venus;
 pub const QWEN27: &str = "qengine-qwen38";
 pub fn package(p: &crate::presets::PresetRow) -> &str {
-    if p.engine == "qengine" && p.arch == "qwen35" {
+    if p.engine == "qengine" && p.repo == venus::REPO {
+        venus::PACKAGE
+    } else if p.engine == "qengine" && p.arch == "qwen35" {
         QWEN27
     } else {
         &p.engine
@@ -53,6 +56,7 @@ pub fn version(name: &str) -> Option<&'static str> {
         "ik_llama.cpp" => Some("ik-04cf7a94"),
         "strata" => Some("strata-0.2.46-ncx-0.1.97"),
         "qengine" => Some("qengine-mistral5-1"),
+        venus::PACKAGE => Some("qengine-venus-kf4-2b637f6e"),
         QWEN27 => Some("qengine-qwen38-27b-23af0959"),
         _ => None,
     }
@@ -77,6 +81,7 @@ pub fn present(s: &AppState, name: &str) -> bool {
     dir.join("complete").is_file()
         && program(&dir, name).is_file()
         && match name {
+            venus::PACKAGE => dir.join("build/libqflash_q35.so").is_file(),
             QWEN27 => dir.join("build/libqengine.so").is_file() && weights(s, name).join("complete").is_file(),
             "strata" => dir.join("ncx/strata-nemochonk").is_file(),
             "qengine" => {
@@ -128,7 +133,7 @@ pub async fn install(
     });
     tokio::spawn(async move {
         let _job = job;
-        let res = prepare(&s, package, files)
+        let res = prepare(&s, package, files, &CancellationToken::new())
             .await
             .map(|()| format!("{name} installé"))
             .map_err(|e| format!("{e:#}"));
@@ -153,6 +158,7 @@ fn destination(kind: &str, path: &Path) -> Option<PathBuf> {
         "terminal" => Path::new("terminal").join(path.strip_prefix("opt/strata/terminal").ok()?),
         "ncx" => Path::new("ncx").join(path),
         "packages" => Path::new("packages").join(path.strip_prefix("opt/venv/lib/python3.12/site-packages").ok()?),
+        "q35" if text == "app/build/libqflash_q35.so" => PathBuf::from("build/libqflash_q35.so"),
         "qwen27" if text == "app/build/libqengine.so" => PathBuf::from("build/libqengine.so"),
         "mistral" if text == "app/build_mistral5/libqmistral5.so" => PathBuf::from("build_mistral5/libqmistral5.so"),
         "server" => Path::new("server").join(path.strip_prefix("app/server").ok()?),
@@ -214,7 +220,25 @@ async fn client_for(f: &Artifact) -> anyhow::Result<(reqwest::Client, String)> {
         .build()?;
     Ok((http, url))
 }
-async fn prepare(s: &AppState, name: &str, files: &[Artifact]) -> anyhow::Result<()> {
+pub async fn prepare_venus(s: &AppState, cancel: &CancellationToken) -> anyhow::Result<()> {
+    if present(s, venus::PACKAGE) {
+        return Ok(());
+    }
+    let _job = engine_api::begin_job(s, "install_native", venus::PACKAGE).map_err(|e| anyhow::anyhow!("{e}"))?;
+    engine_api::set_job(s, |j| {
+        j.total_bytes = venus::program_bytes();
+        j.step = "download";
+    });
+    let res = prepare(s, venus::PACKAGE, &CATALOG[venus::PACKAGE], cancel).await;
+    engine_api::end_job(
+        s,
+        res.as_ref()
+            .map(|_| "QEngine pour Agent-Venus installé".into())
+            .map_err(|e| format!("{e:#}")),
+    );
+    res
+}
+async fn prepare(s: &AppState, name: &str, files: &[Artifact], cancel: &CancellationToken) -> anyhow::Result<()> {
     use tokio::fs;
     let dir = root(s, name);
     let parent = dir.parent().expect("dossier moteur");
@@ -222,7 +246,7 @@ async fn prepare(s: &AppState, name: &str, files: &[Artifact]) -> anyhow::Result
     stores::check_room(parent, 5 << 30)?;
     let stage = tempfile::Builder::new().prefix("native-").tempdir_in(parent)?;
     let mut offset = 0;
-    let cancel = CancellationToken::new();
+
     let model = weights(s, name);
     if matches!(name, "qengine" | QWEN27) {
         let need = files.iter().filter(|x| x.kind == "weights").map(|x| x.size).sum();
@@ -252,10 +276,10 @@ async fn prepare(s: &AppState, name: &str, files: &[Artifact]) -> anyhow::Result
             size: f.size,
             sha256: f.sha.clone(),
         };
-        if !target.is_file() || !download::matches_file(&target, &spec, &cancel).await? {
+        if !target.is_file() || !download::matches_file(&target, &spec, cancel).await? {
             let (client, url) = client_for(f).await?;
             let progress = |n| engine_api::set_job(s, |j| j.done_bytes = offset + n);
-            let fetch = download::fetch(&client, &url, &part, &spec, &cancel, &progress).await;
+            let fetch = download::fetch(&client, &url, &part, &spec, cancel, &progress).await;
             if matches!(fetch, Err(download::DownloadError::Sha256Mismatch)) {
                 fs::remove_file(&part).await?;
             }
@@ -300,7 +324,7 @@ mod tests {
     use runtime::valid_call;
     #[test]
     fn catalogue() {
-        assert_eq!(CATALOG.len(), 4);
+        assert_eq!(CATALOG.len(), 5);
         for (name, files) in CATALOG.iter() {
             assert!(version(name).is_some());
             for f in files {

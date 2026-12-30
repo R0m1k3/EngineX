@@ -234,5 +234,43 @@
       "size": 6722759,
       "sha": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
     }
+  ],
+  "qengine-venus": [
+    {
+      "repo": "niko1221/strata",
+      "kind": "terminal",
+      "size": 102543701,
+      "sha": "9e293f207761b5bb263c45538b3924295c71dbb3a70b0801dc75241e544dbbec"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "packages",
+      "size": 102621768,
+      "sha": "0cd230a908d0db2f14b3044dbbf3dc3ec7ee3ced8ae564e22d1502722c78c512"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "server",
+      "size": 477566,
+      "sha": "83bbc474db7a71208e61ee0c80edb1d9ea036e49ed9ff963184eb2249a856c7e"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "q35",
+      "size": 110698489,
+      "sha": "8d7c8922c65ba160d838fa5b93c2fe1f7b281954af8ec44769b2f65b47afb3bf"
+    },
+    {
+      "repo": "bpx03/qengine",
+      "kind": "blas",
+      "size": 401649712,
+      "sha": "2826ae5a2c45c88ab394b39fcf7b39a0c41c19113021272e74e578f452fed7cd"
+    },
+    {
+      "repo": "ikawrakow/ik-llama-cpp",
+      "kind": "cuda",
+      "size": 148277847,
+      "sha": "2461f341662cdfe9c286bfdc0c697d1ef3e31b196ef3d95990494c27902e537a"
+    }
   ]
 }
