@@ -42,7 +42,8 @@ pub async fn diagnostic(dir: &Path, name: &str) -> anyhow::Result<()> {
     let mut programs = vec![(
         program(dir, name),
         if name == "ik_llama.cpp" {
-            vec!["--help".into()]
+            // ik 5562 affiche son aide puis quitte avec le code 1.
+            vec!["--version".into()]
         } else {
             vec!["-s".into(), script(dir, name), "--help".into()]
         },
