@@ -219,7 +219,7 @@
         bind:value={s.ctx} hint={model?.meta.context_length ? `${int(model.meta.context_length)} au maximum` : undefined} />
       {#if native}<Select label="Cache KV" bind:value={s.kv_type} options={[
         { value: 'q8_0', label: 'q8_0' }, { value: 'f16', label: 'f16' }, { value: 'q4_0', label: 'q4_0' },
-      ]} />
+      ]} hint={model?.meta.arch === 'maxwell-moe' ? 'f16 : bien plus rapide sur un long contexte, deux fois plus de place' : undefined} />
       {/if}<Input label="Requêtes en parallèle" type="number" min="1" max="8" bind:value={s.parallel} />
     </div>
     {#if native}<div class="switches">

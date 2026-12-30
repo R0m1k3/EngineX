@@ -432,6 +432,14 @@ impl<'a> Builder<'a> {
             .collect();
         bounds.dedup();
         bounds.push(self.msgs.len());
+        let outputs: HashMap<&str, &str> = self
+            .msgs
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Tool { call_id, content } => Some((call_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
         let mut notes: HashMap<String, String> = HashMap::new();
         for w in bounds.windows(2) {
             let turn_calls: Vec<(String, String)> = self.msgs[w[0]..w[1]]
@@ -447,9 +455,9 @@ impl<'a> Builder<'a> {
                     (id, args.to_string())
                 })
                 .collect();
-            notes.extend(history::turn_notes(
-                turn_calls.iter().map(|(a, b)| (a.as_str(), b.as_str())),
-            ));
+            notes.extend(history::turn_notes(turn_calls.iter().map(|(a, b)| {
+                (a.as_str(), b.as_str(), outputs.get(a.as_str()).copied().unwrap_or(""))
+            })));
         }
         // Les deux dernières séries de résultats restent intactes, appels
         // parallèles compris. Ne pas tronquer de JSON structuré ni d'image.

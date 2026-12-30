@@ -9,14 +9,16 @@
 //! - un appel qui écrit un gros heredoc est remplacé par un résumé
 //!   (`enginex_resume` : la commande sans le contenu, et le nombre de lignes) ;
 //! - dans le tour en cours, une note s'ajoute au résultat de la 3e écriture
-//!   complète d'un même fichier, et aux paliers de 72, 144, 216… appels
-//!   (repris de `budget_nudge` de Loki, mode Code).
+//!   complète d'un même fichier, aux paliers de 72, 144, 216… appels (repris
+//!   de `budget_nudge` de Loki, mode Code), et quand le modèle relance des
+//!   actions déjà faites sans que rien n'ait changé.
 //!
 //! Tout est déterministe et ne dépend que de l'historique : une même étape
 //! donne toujours les mêmes octets, le cache de prompt sert d'une requête à
 //! l'autre (seule l'étape qui cesse d'être la dernière est relue).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::{Value, json};
 
@@ -26,6 +28,8 @@ pub const SHRINK_MIN_LINES: usize = 30;
 pub const SHRINK_MIN_CHARS: usize = 2000;
 /// Écritures complètes d'un même fichier dans un tour avant la note.
 pub const REWRITE_NOTE_AT: usize = 3;
+/// Actions déjà vues qui se suivent, avec le même résultat, avant la note.
+pub const REPEAT_NOTE_AT: usize = 2;
 /// Palier d'appels d'outils d'un tour (Loki : 24 × 3 en mode Code).
 pub const CALL_BUDGET: usize = 72;
 
@@ -278,13 +282,41 @@ pub fn rewrite_note(path: &str, n: usize) -> Option<String> {
     })
 }
 
+/// Empreinte d'une action et de son résultat, sans l'en-tête de Codex qui
+/// change à chaque appel (identifiant, durée).
+fn outcome(args: &str, output: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    args.hash(&mut h);
+    for l in output
+        .lines()
+        .filter(|l| !l.starts_with("Chunk ID: ") && !l.starts_with("Wall time: "))
+    {
+        l.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Notes du tour en cours : `call_id` → texte à ajouter au résultat.
-/// `calls` : (call_id, arguments) dans l'ordre du tour.
-pub fn turn_notes<'a>(calls: impl IntoIterator<Item = (&'a str, &'a str)>) -> HashMap<String, String> {
+/// `calls` : (call_id, arguments, résultat) dans l'ordre du tour.
+pub fn turn_notes<'a>(calls: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> HashMap<String, String> {
     let mut notes: HashMap<String, String> = HashMap::new();
     let mut writes: HashMap<String, usize> = HashMap::new();
-    for (n, (id, args)) in calls.into_iter().enumerate() {
+    let (mut seen, mut repeats) = (HashSet::new(), 0);
+    for (n, (id, args, output)) in calls.into_iter().enumerate() {
         let mut parts = Vec::new();
+        repeats = if seen.insert(outcome(args, output)) {
+            0
+        } else {
+            repeats + 1
+        };
+        if repeats >= REPEAT_NOTE_AT {
+            parts.push(
+                "[EngineX] Cette action a déjà donné ce même résultat dans ce tour et rien n'a changé depuis. La \
+                 relancer n'apportera rien : lis ce résultat, change d'approche, ou termine en disant ce qui bloque. \
+                 Pour attendre un programme, attends plus longtemps en une seule commande."
+                    .to_string(),
+            );
+        }
         for p in full_writes(args) {
             let c = writes.entry(p.clone()).or_insert(0);
             *c += 1;
@@ -415,22 +447,65 @@ mod tests {
     #[test]
     fn notes_for_rewrites_and_budget() {
         let w = cmd("cat > app.js <<'EOF'\nx\nEOF");
-        let other = cmd("ls");
-        let mut calls: Vec<(String, String)> = Vec::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
         for i in 0..3 {
-            calls.push((format!("w{i}"), w.clone()));
-            calls.push((format!("o{i}"), other.clone()));
+            calls.push((format!("w{i}"), w.clone(), format!("écrit {i}")));
+            calls.push((format!("o{i}"), cmd("ls"), format!("sortie {i}")));
         }
-        let notes = turn_notes(calls.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+        let notes = turn_notes(calls.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())));
         assert_eq!(notes.len(), 1);
         assert!(notes["w2"].contains("app.js vient d'être réécrit en entier pour la 3e fois"));
 
-        let many: Vec<(String, String)> = (0..150).map(|i| (format!("c{i}"), other.clone())).collect();
-        let notes = turn_notes(many.iter().map(|(a, b)| (a.as_str(), b.as_str())));
+        let many: Vec<(String, String, String)> = (0..150)
+            .map(|i| (format!("c{i}"), cmd("ls"), format!("sortie {i}")))
+            .collect();
+        let notes = turn_notes(many.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())));
         assert_eq!(notes.len(), 2);
         assert!(notes["c71"].contains("72 appels"));
         assert!(notes["c143"].contains("tournes en rond"));
         assert!(budget_note(216).unwrap().contains("Arrête-toi"));
         assert_eq!(budget_note(73), None);
+    }
+
+    fn repeats(steps: &[(&str, &str)]) -> Vec<usize> {
+        let calls: Vec<(String, String, String)> = steps
+            .iter()
+            .enumerate()
+            .map(|(i, (c, out))| {
+                let head = format!("Chunk ID: a{i}\nWall time: 0.0{i} seconds\nProcess exited with code 0\nOutput:");
+                (format!("c{i}"), cmd(c), format!("{head}\n{out}"))
+            })
+            .collect();
+        let notes = turn_notes(calls.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())));
+        let mut at: Vec<usize> = notes
+            .iter()
+            .filter(|(_, n)| n.contains("déjà donné"))
+            .map(|(id, _)| id[1..].parse().unwrap())
+            .collect();
+        at.sort_unstable();
+        at
+    }
+
+    #[test]
+    fn repeated_actions_without_anything_new_get_a_note() {
+        // Même commande, même résultat, malgré l'identifiant et la durée.
+        assert_eq!(repeats(&[("ls", "a"), ("ls", "a"), ("ls", "a"), ("ls", "a")]), [2, 3]);
+        // Deux modifications qui se défont l'une l'autre.
+        assert_eq!(repeats(&[("x", "ok"), ("y", "ok"), ("x", "ok"), ("y", "ok")]), [3]);
+        // Relancer les tests après chaque correction est normal.
+        assert!(
+            repeats(&[
+                ("t", "ok"),
+                ("e1", ""),
+                ("t", "ok"),
+                ("e2", ""),
+                ("t", "ok"),
+                ("e3", ""),
+                ("t", "ok")
+            ])
+            .is_empty()
+        );
+        // Un journal qui avance n'est pas une répétition.
+        assert!(repeats(&[("tail", "1"), ("tail", "2"), ("tail", "3"), ("tail", "4")]).is_empty());
     }
 }

@@ -1135,8 +1135,8 @@ impl Hub {
         self.emit("notice", json!({ "item": item }));
     }
 
-    async fn stop_compaction_loop(self: &Arc<Self>, state: &AppState, tid: &str) {
-        use compaction::STALLED_LIMIT;
+    async fn stop_stuck_turn(self: &Arc<Self>, state: &AppState, tid: &str, why: compaction::Stuck) {
+        use compaction::{REPEAT_LIMIT, STALLED_LIMIT, Stuck};
         let target = {
             let st = self.st.lock().expect("verrou");
             if st.turn.as_ref().and_then(|t| t.id.as_deref()) != Some(tid) {
@@ -1145,10 +1145,15 @@ impl Hub {
             st.conn.as_ref().map(|c| (c.client.clone(), c.thread_id.clone()))
         };
         let Some((client, thread)) = target else { return };
-        tracing::warn!(
-            "session {} : {STALLED_LIMIT} résumés consécutifs sans nouvelle action réussie",
-            self.id
-        );
+        let text = match why {
+            Stuck::Summaries => format!(
+                "Tour interrompu après un contexte résumé {STALLED_LIMIT} fois de suite sans nouvelle commande, modification ou action d’outil réussie. Les fichiers sont conservés."
+            ),
+            Stuck::Repeats => format!(
+                "Tour interrompu : le modèle a refait {REPEAT_LIMIT} actions de suite déjà faites, avec les mêmes résultats. Les fichiers sont conservés. Précisez la demande ou essayez un autre modèle."
+            ),
+        };
+        tracing::warn!("session {} : tour bloqué ({why:?})", self.id);
         // Ne jamais interrompre le tour suivant si l'accusé arrive en retard.
         let turn = tid.to_owned();
         let hub = self.clone();
@@ -1160,7 +1165,7 @@ impl Hub {
                 tracing::warn!("session {} : turn/interrupt : {e}", hub.id);
             }
         });
-        self.notice(state, &format!("Tour interrompu après un contexte résumé {STALLED_LIMIT} fois de suite sans nouvelle commande, modification ou action d’outil réussie. Les fichiers sont conservés.")).await;
+        self.notice(state, &text).await;
     }
 
     pub async fn interrupt(&self) -> Result<(), ApiError> {
@@ -1593,21 +1598,19 @@ impl Hub {
                     }
                 }
                 if method == "item/completed" {
-                    let (sha, blocked) = {
+                    let (sha, stuck) = {
                         let mut st = self.st.lock().expect("verrou");
-                        let blocked = st
-                            .turn
-                            .as_mut()
-                            .is_some_and(|t| tid.is_some() && t.id == tid && t.compactions.completed(&item));
-                        (st.conn_memory_sha.clone(), blocked)
+                        let turn = st.turn.as_mut().filter(|t| tid.is_some() && t.id == tid);
+                        let stuck = turn.and_then(|t| t.compactions.completed(&item));
+                        (st.conn_memory_sha.clone(), stuck)
                     };
                     if item["type"] == "contextCompaction"
                         && let Some(sha) = sha
                     {
                         let _ = sessions::set_session_field(state, &self.id, "memory_seen", Some(&sha)).await;
                     }
-                    if blocked && let Some(id) = tid.as_deref() {
-                        self.stop_compaction_loop(state, id).await;
+                    if let (Some(why), Some(id)) = (stuck, tid.as_deref()) {
+                        self.stop_stuck_turn(state, id, why).await;
                     }
 
                     let kind = item["type"].as_str().unwrap_or("unknown").to_string();

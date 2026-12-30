@@ -78,6 +78,9 @@ modèles vont dans `/models/<auteur>/<dépôt>/`.
 modèle de base, puis dans `generation_config.json`, puis dans le GGUF. La fiche du preset montre d'où vient chaque
 valeur (avec l'extrait de la page) et propose un choix quand la page en donne plusieurs. L'échantillonnage s'applique
 à chaque requête sans recharger le modèle ; changer le contexte, le KV ou le placement recharge le modèle.
+Un KV `f16` prend deux fois plus de place. Il vaut la peine pour Maxwell, qui ralentit fortement en `q8_0` quand le
+contexte se remplit : à 33 000 jetons, 49 jetons/s au lieu de 31 sur une RTX 5060 Ti et une RTX 3060. Pour Qwen4,
+Muse et NemoChonk, l'écart mesuré reste sous 7 %.
 
 La section **Accélération** du preset règle le décodage spéculatif et les MoE :
 - *Brouillon* : aucun, **MTP** du modèle (proposé et actif d'office quand le GGUF contient les couches NextN, vérifié
@@ -193,6 +196,11 @@ en arrière-plan.
 Les images, les clés du coffre, les outils MCP et le mode prudent sont réservés aux sessions Codex.
 Les agents et les planifications conservent Codex. Si la devbox installée ne contient pas les deux SDK,
 mettez-la à jour dans **Paramètres → Sessions** avant de créer votre session.
+
+Un petit modèle peut tourner en rond. Quand il relance une action déjà faite et obtient le même résultat, Codex et
+mini-SWE-agent le lui signalent à partir de la troisième fois. Au bout de douze actions répétées de suite, EngineX
+interrompt le tour, garde les fichiers et le dit dans le fil. Une action de plus de cinq secondes passe pour une
+attente et ne compte pas.
 
 ### Sandbox et historique
 

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from importlib.metadata import version
 
 events = []
@@ -16,11 +17,13 @@ def emit(event):
         events.append(event)
 
 
-def command(text, code, output=""):
+def command(text, code, output="", start=None):
     if text:
         event = {"command": text[:4096], "exitCode": code}
         if live:
             event["output"] = str(output or "")[-6000:]
+            if start is not None:
+                event["ms"] = round((time.monotonic() - start) * 1000)
         emit(event)
 
 
@@ -35,6 +38,10 @@ OBSERVATION = """{% if output.exception_info %}<exception>{{output.exception_inf
 {% if output.output | length <= 10000 %}{{output.output}}{% else %}{{output.output[:5000]}}
 [... {{output.output | length - 10000}} characters removed here: print only the part you need ...]
 {{output.output[-5000:]}}{% endif %}</output>"""
+REPEATED = """
+[EngineX] This command already gave this exact result during this turn and nothing has changed since. Running it again
+is useless: read this result, change your approach, or finish by saying what blocks you. To wait for a program, wait
+longer in a single command."""
 LIVE_TASK = """{{task}}
 
 Reply to the last user message above. Use the bash tool to work in this session's directory when needed. Each
@@ -56,9 +63,17 @@ def mini(key, url, ctx, task, compact=None):
     from minisweagent.models.litellm_model import LitellmModel
 
     class Terminal(LocalEnvironment):
+        seen, repeats = set(), 0
+
         def execute(self, action, *args, **kwargs):
+            start = time.monotonic()
             result = super().execute(action, *args, **kwargs)
-            command(action.get("command"), result["returncode"], result.get("output"))
+            outcome = (action.get("command"), result["returncode"], result.get("output"))
+            command(*outcome, start)
+            self.repeats = self.repeats + 1 if outcome in self.seen else 0
+            self.seen.add(outcome)
+            if live and self.repeats >= 2:
+                result["output"] = (result.get("output") or "") + REPEATED
             return result
 
     class Model(LitellmModel):
@@ -107,18 +122,20 @@ def hands(key, url, ctx, task, compact=None):
     from openhands.tools.terminal import TerminalTool
     from openhands.tools.file_editor import FileEditorTool
 
-    answer = ""
+    answer, start = "", None
 
     def observe(event):
-        nonlocal answer
-        if getattr(event, "tool_name", "") == "finish" and getattr(event, "action", None):
-            answer = event.action.message
+        nonlocal answer, start
+        if getattr(event, "action", None):
+            start = time.monotonic()
+            if getattr(event, "tool_name", "") == "finish":
+                answer = event.action.message
         msg = getattr(event, "llm_message", None)
         if msg is not None and msg.role == "assistant":
             answer = "".join(getattr(c, "text", "") for c in msg.content) or answer
         obs = getattr(event, "observation", None)
         if getattr(obs, "command", None) and hasattr(obs, "exit_code"):
-            command(obs.command, obs.exit_code, getattr(obs, "text", ""))
+            command(obs.command, obs.exit_code, getattr(obs, "text", ""), start)
         elif getattr(obs, "command", None) in ("create", "str_replace", "insert", "undo_edit"):
             emit({"edit": True, "path": str(getattr(obs, "path", ""))[:1000]})
 

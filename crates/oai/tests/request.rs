@@ -491,7 +491,7 @@ fn old_terminal_output_is_bounded_without_losing_recent_parallel_calls() {
     let mut input = vec![json!({"type":"message","role":"user","content":"test"})];
     for id in 0..3 {
         for name in ["exec_command", "custom"] {
-            input.push(json!({"type":"function_call","name":name,"call_id":format!("{id}{name}"),"arguments":"{}"}));
+            input.push(json!({"type":"function_call","name":name,"call_id":format!("{id}{name}"),"arguments":json!({"n": id}).to_string()}));
         }
         for name in ["exec_command", "custom"] {
             input.push(json!({"type":"function_call_output","call_id":format!("{id}{name}"),"output":long}));

@@ -278,18 +278,33 @@ fn tool_item(event: &Value) -> Result<Value, &'static str> {
             "changes": [{"path": event["path"].as_str().ok_or(BAD)?, "kind":{"type":"update"}, "diff":""}]
         }));
     }
-    Ok(json!({
+    let mut item = json!({
         "type": "commandExecution",
         "command": event["command"].as_str().ok_or(BAD)?,
         "exitCode": event["exitCode"].as_i64(),
         "aggregatedOutput": event["output"].as_str().unwrap_or_default(),
         "status": if event["exitCode"] == 0 {"completed"} else {"failed"}
-    }))
+    });
+    if let Some(ms) = event["ms"].as_u64() {
+        item["durationMs"] = json!(ms);
+    }
+    Ok(item)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_duration_of_an_action_is_kept_when_known() {
+        let item = tool_item(&json!({"command":"ls","exitCode":0,"output":"a","ms":1200})).unwrap();
+        assert_eq!(
+            (&item["durationMs"], &item["status"]),
+            (&json!(1200), &json!("completed"))
+        );
+        let item = tool_item(&json!({"command":"ls","exitCode":2})).unwrap();
+        assert!(item.get("durationMs").is_none() && item["status"] == "failed", "{item}");
+    }
 
     fn numbered(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("{i:09}")).collect()

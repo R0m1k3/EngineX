@@ -179,6 +179,12 @@ def check_session(python):
     result = seen[1]["messages"][-1]["content"]
     assert events[0]["exitCode"] == 0 and len(result) < 12000, len(result)
     assert "début x" in result and "x fin" in result and "50" in result, result[:200]
+    # Relancer une commande qui ne change plus rien est signalé, sauf si une autre action a eu lieu.
+    steps = ["echo a", "echo a", "echo a", "echo b", "echo a", "echo a"]
+    events, done, seen = converse(python, [*map(bash, steps), dict(text="Fini.")])
+    notes = ["[EngineX]" in r["messages"][-1]["content"] for r in seen[1:]]
+    assert notes == [False, False, True, False, False, True], notes
+    assert all(e["ms"] >= 0 and "EngineX" not in e["output"] for e in events), events
     # Le résumé part au seuil donné par EngineX, avant que le contexte soit plein.
     events, done, seen = converse(python, [bash("echo un", total=41000), dict(text="Résumé du travail."),
                                            dict(text="Fini.")], compact=40000)
@@ -198,6 +204,7 @@ def check_hands(python):
     events, done, seen = converse(python, [*big, dict(tool="finish", args={"message": "Fini."})],
                                   "openhands", compact=9000)
     assert done["ok"] and done["answer"] == "Fini." and len(events) == 8, done
+    assert all(e["ms"] >= 0 for e in events), events
     at = next((i for i, r in enumerate(seen) if not r.get("tools")), None)
     assert at, "aucun résumé demandé"
     assert "Résumé du travail." in json.dumps(seen[at + 1]["messages"], ensure_ascii=False)

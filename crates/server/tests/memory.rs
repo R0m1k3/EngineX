@@ -955,6 +955,34 @@ async fn compaction_loop_interrupts_the_turn() {
 }
 
 #[tokio::test]
+async fn repeating_the_same_command_interrupts_the_turn() {
+    let mut script = first_segment();
+    let mut t = interruptible_turn(2);
+    for k in 0..13 {
+        t.insert(
+            2,
+            json!({"send": {"method": "item/completed", "params": {"threadId": "$thread", "turnId": "$turn:2",
+                   "item": {"type": "commandExecution", "id": format!("$item:2{k}"), "command": "sed -i s/a/b/ x.py",
+                            "cwd": "/workspace", "exitCode": 0, "aggregatedOutput": "", "durationMs": k}}}}),
+        );
+    }
+    script.extend(t);
+    let (e, fake) = env_sessions_cfg(&script, "", |_| {}).await;
+    make_active_preset(&e).await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "un").await;
+    ev.until("turn_stored", |_| true).await;
+    turn(&e, &sid, "deux").await;
+    let n = ev.until("notice", |_| true).await;
+    assert!(n["item"]["text"].as_str().unwrap().contains("refait 12 actions"), "{n}");
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "interrupted");
+    assert_eq!(fake.received("turn/interrupt").len(), 1);
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
+#[tokio::test]
 async fn productive_turn_survives_more_than_three_summaries() {
     let mut script = first_segment();
     let mut t = turn_steps("text", 2);
