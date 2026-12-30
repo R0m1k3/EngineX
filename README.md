@@ -229,8 +229,14 @@ dossier du topic, monté sur `/workspace`. Ouvrir ou relire une session ne déma
 Au message suivant, une nouvelle sandbox démarre avec les fichiers conservés. Codex reprend son fil natif. Les deux autres harnais reprennent les échanges récents enregistrés par EngineX.
 
 L'image devbox pèse plusieurs Go. Le premier message la télécharge, avec la progression affichée dans la session ;
-EngineX la met ensuite à jour en fond toutes les 24 h. Quand EngineX redémarre (une mise à jour Watchtower par
+EngineX la met ensuite à jour en fond toutes les heures. Quand EngineX redémarre (une mise à jour Watchtower par
 exemple), il supprime les sandboxes et le tour en cours est perdu, mais le code et le fil sont gardés.
+
+**Codex se met à jour seul.** Toutes les 3 heures, la CI regarde si une nouvelle version est sortie. Elle l'essaie avec
+EngineX (vrai Codex, vraie sandbox), puis publie la devbox si tout passe. Un essai raté est refait 3 heures plus tard, et
+la version précédente reste en place d'ici là. Une notification annonce chaque changement ; une session ouverte reçoit la
+nouvelle version au prochain démarrage de sa sandbox. **Paramètres → Sessions** montre la version installée, dit si c'est
+la dernière sortie, et **Vérifier maintenant** cherche tout de suite.
 
 En mode d'approbation *Automatique*, Codex lance ses commandes sans demander. En mode *Prudent*, il demande votre
 accord dans le fil avant chaque commande ou modification. Vous pouvez joindre, coller ou glisser des images quand le
@@ -540,6 +546,7 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | `ENGINEX_CODEX_BIN` | `codex` | binaire Codex du mode `local` |
 | `ENGINEX_SEARXNG_URL` | `http://searxng:8080` | SearXNG de la stack (outil `web_search`) |
 | `ENGINEX_GITHUB_API` | `https://api.github.com` | API GitHub des pull requests (tests) |
+| `ENGINEX_NPM_REGISTRY` | `https://registry.npmjs.org` | registre npm où lire la dernière version de Codex (tests) |
 | `ENGINEX_PREVIEW_BIND` | `0.0.0.0:8091` | écoute de l'aperçu des apps ; `off` le désactive |
 | `ENGINEX_PREVIEW_PUBLIC_PORT` | `8091` | port de l'aperçu dans les liens (même hôte que l'interface) |
 | `ENGINEX_PREVIEW_URL` | absent | adresse publique de l'aperçu (sous-domaine derrière un reverse proxy) |

@@ -16,6 +16,7 @@ pub mod browser;
 pub mod build_info;
 pub mod client_ip;
 pub mod codex_config;
+pub mod codex_version;
 pub mod config;
 pub mod copies;
 pub mod crons;

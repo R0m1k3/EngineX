@@ -558,6 +558,8 @@ async fn pull_loop(state: AppState, every: std::time::Duration) {
 pub async fn pull_now(state: &AppState) {
     let Ok(b) = state.0.sandboxes.backend() else { return };
     let Backend::Docker(d) = &*b else { return };
+    crate::codex_version::look(state).await;
+    let before = d.codex_version().await;
     let started = Instant::now();
     let res = d.pull(&|_| {}).await;
     let t = crate::state::now().to_string();
@@ -566,6 +568,10 @@ pub async fn pull_now(state: &AppState) {
         Ok(()) => {
             tracing::info!("image devbox à jour ({} s)", started.elapsed().as_secs());
             let _ = set_setting(state, "devbox.last_pull_error", None).await;
+            let after = d.codex_version().await;
+            if let Some(n) = crate::codex_version::note(before.as_deref(), after.as_deref()) {
+                crate::feed::emit(state, n);
+            }
         }
         Err(e) => {
             tracing::warn!("tirage de la devbox : {e}");
@@ -620,12 +626,13 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .await?
         .and_then(|v| v.parse().ok());
     let last_err = setting(&state, "devbox.last_pull_error").await?;
+    let latest = setting(&state, crate::codex_version::LATEST).await?;
     Ok(Json(json!({
         "backend": cfg.backend,
         "available": sb.backend().is_ok(),
         "docker": docker,
         "host_data": {"path": host_path, "error": host_error},
-        "image": {"name": cfg.devbox_image, "present": image_present, "codex": codex,
+        "image": {"name": cfg.devbox_image, "present": image_present, "codex": codex, "latest": latest,
                   "last_pull_at": last_at, "last_pull_error": last_err},
         "live": sb.live.lock().expect("verrou").len(),
     })))

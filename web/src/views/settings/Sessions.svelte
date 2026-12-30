@@ -79,10 +79,13 @@
   let pulling = $state(false);
   async function pullNow() {
     pulling = true;
+    const before = status?.image.codex;
     try {
       status = await sandboxPull();
-      if (status.image.last_pull_error) toast(`Échec de la mise à jour : ${status.image.last_pull_error}`, 'error');
-      else toast('Image à jour : les prochaines sandboxes l’utilisent.', 'ok');
+      const { codex, last_pull_error } = status.image;
+      if (last_pull_error) toast(`Échec de la mise à jour : ${last_pull_error}`, 'error');
+      else if (codex && codex !== before) toast(`Codex ${codex} installé. Les prochaines sandboxes l’utilisent.`, 'ok');
+      else toast(codex ? `Codex ${codex} est déjà installé, rien de plus récent à télécharger.` : 'Image à jour.', 'ok');
     } catch (e) {
       toast(message(e), 'error');
     } finally {
@@ -167,9 +170,17 @@
             <StatusDot kind={status.image.present ? 'ok' : 'off'} />
             {status.image.present ? 'présente' : 'pas encore téléchargée (au premier message)'}
           </span>
-          {#if status.image.codex}<div class="sub">Version de Codex <span class="mono">{status.image.codex}</span></div>{/if}
-          <div class="sub">Dernière mise à jour : {date(status.image.last_pull_at)} · vérifiée toutes les 6 h, EX testé et republié chaque jour</div>
-          <Button size="sm" variant="secondary" disabled={pulling} onclick={pullNow}>{pulling ? 'Mise à jour…' : 'Mettre à jour maintenant'}</Button>
+        </dd>
+        <dt>Codex</dt>
+        <dd>
+          {#if status.image.codex}
+            {@const { codex, latest } = status.image}
+            {@const late = !!latest && latest !== codex}
+            <span class="st"><StatusDot kind={late ? 'warn' : 'ok'} />{codex}{latest && !late ? ', la dernière version' : ''}</span>
+            {#if late}<div class="sub">La version {latest} est sortie. Elle s’installera seule après ses essais avec EngineX.</div>{/if}
+          {/if}
+          <div class="sub">Mise à jour automatique, vérifiée toutes les heures. Dernière vérification : {date(status.image.last_pull_at)}</div>
+          <Button size="sm" variant="secondary" disabled={pulling} onclick={pullNow}>{pulling ? 'Vérification…' : 'Vérifier maintenant'}</Button>
           {#if status.image.last_pull_error}<div class="sub bad">Échec de la mise à jour : {status.image.last_pull_error}</div>{/if}
         </dd>
       {/if}

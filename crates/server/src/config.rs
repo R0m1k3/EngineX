@@ -60,7 +60,7 @@ impl Default for SandboxTimings {
             rpc_timeout: Duration::from_secs(30),
             idle_tick: Duration::from_secs(30),
             idle_override: None,
-            pull_every: Some(Duration::from_secs(6 * 3600)),
+            pull_every: Some(Duration::from_secs(3600)),
             memory_turn_timeout: Duration::from_secs(600),
             consent_wait: Duration::from_secs(45),
         }
@@ -210,6 +210,8 @@ pub struct WebConfig {
     pub allow_private: bool,
     /// API GitHub (`ENGINEX_GITHUB_API`, tests : faux serveur).
     pub github_api: String,
+    /// Registre npm (`ENGINEX_NPM_REGISTRY`) : dernière version de Codex.
+    pub npm_registry: String,
     /// Port d'aperçu des apps (`ENGINEX_PREVIEW_BIND`, `off` : désactivé).
     pub preview_bind: Option<SocketAddr>,
     /// Adresse publique de l'aperçu (`ENGINEX_PREVIEW_URL`, derrière un proxy).
@@ -226,6 +228,7 @@ impl Default for WebConfig {
             searxng_url: "http://searxng:8080".into(),
             allow_private: false,
             github_api: "https://api.github.com".into(),
+            npm_registry: "https://registry.npmjs.org".into(),
             preview_bind: None,
             preview_url: None,
             preview_public_port: 8091,
@@ -290,6 +293,7 @@ impl Config {
                 searxng_url: var("ENGINEX_SEARXNG_URL", "http://searxng:8080"),
                 allow_private: false,
                 github_api: var("ENGINEX_GITHUB_API", "https://api.github.com"),
+                npm_registry: var("ENGINEX_NPM_REGISTRY", "https://registry.npmjs.org"),
                 preview_bind: match var("ENGINEX_PREVIEW_BIND", "0.0.0.0:8091").as_str() {
                     "" | "off" => None,
                     v => Some(

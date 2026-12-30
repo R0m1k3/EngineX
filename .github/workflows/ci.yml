@@ -3,21 +3,28 @@ name: ci
 on:
   push:
   pull_request:
-  # Chaque jour : dernier Codex testé (contrat + bout en bout) puis devbox
-  # republiée ; EngineX la retire toutes les 6 h (Codex à jour sans rien faire).
+  # Codex à jour sans rien faire : dernier Codex testé (contrat + bout en bout)
+  # puis devbox republiée, que chaque EngineX retire toutes les heures.
   schedule:
+    # Chaque jour : tout, même sans nouveau Codex.
     - cron: '0 5 * * *'
+    # Toutes les 3 h : seulement si npm a un autre Codex que la devbox publiée.
+    # Un essai rouge par hasard est donc refait 3 h plus tard.
+    - cron: '20 */3 * * *'
 
 # Une poussée plus récente sur la même branche remplace l'exécution en cours
-# (sauf sur main : une publication commencée va au bout).
+# (sauf sur main : une publication commencée va au bout). Les exécutions
+# programmées ont leur file : GitHub n'en garde qu'une en attente, elles
+# feraient sauter une publication.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # Avis de sécurité sur les dépendances (Rust : deny.toml ; npm : paquets
   # livrés). À part : un avis publié demain rougit ce job sans bloquer l'image.
   audit:
+    if: github.event.schedule != '20 */3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -32,6 +39,7 @@ jobs:
         working-directory: web
 
   test:
+    if: github.event.schedule != '20 */3 * * *'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -67,12 +75,24 @@ jobs:
       codex_version: ${{ steps.contract.outputs.codex_version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # Rien de neuf : `codex_version` reste vide, la suite est sautée.
+      - id: codex
+        env:
+          CHERCHE: ${{ github.event.schedule == '20 */3 * * *' }}
+        run: |
+          sorti=$(npm view @openai/codex version)
+          publie=$(scripts/devbox-codex.sh) || publie=inconnu
+          echo "Codex sorti : $sorti ; dans la devbox publiée : $publie"
+          if [ "$CHERCHE" != true ] || [ "$sorti" != "$publie" ]; then echo "go=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.codex.outputs.go
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.codex.outputs.go
+        uses: Swatinem/rust-cache@v2
       - id: contract
+        if: steps.codex.outputs.go
         run: scripts/contract-codex.sh
 
   # Bout en bout Docker : vraie devbox (Codex validé par `contract`), relais
@@ -80,6 +100,7 @@ jobs:
   # llama-server.
   sandbox-e2e:
     needs: contract
+    if: needs.contract.outputs.codex_version
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -110,16 +131,6 @@ jobs:
             ENGINEX_SANDBOX_NETWORK=enginex-sandbox-test \
             nohup target/debug/enginex dockergate > /tmp/dockergate.log 2>&1 &
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:23750/_ping && break; sleep 1; done
-      - name: Navigateur (vrai Chromium de la stack)
-        run: |
-          docker run -d --name browser --network host --shm-size=1g docker.io/chromedp/headless-shell:latest
-          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9222/json/version && break; sleep 1; done
-      - name: Tests du navigateur
-        run: |
-          ENGINEX_TEST_BROWSER=http://127.0.0.1:9222 cargo test -p enginex-browser -- --ignored --nocapture
-          cargo build -p enginex-fake-llama
-          ENGINEX_TEST_BROWSER=http://127.0.0.1:9222 cargo test -p enginex-server --test browser -- --ignored --nocapture --test-threads=1
-          ENGINEX_TEST_BROWSER=http://127.0.0.1:9222 cargo test -p enginex-server --test bench real_chromium -- --ignored --nocapture --test-threads=1
       - run: cargo build -p enginex-fake-llama
       # Le test tourne en uid 1000, comme EngineX en production : la sandbox
       # (uid 1000) lit le jeton et écrit dans le topic.
@@ -135,9 +146,34 @@ jobs:
         run: |
           docker ps -a
           tail -80 /tmp/dockergate.log
-          docker logs browser 2>&1 | tail -30
           for c in $(docker ps -aq --filter label=enginex.session); do docker logs "$c" 2>&1 | tail -50; done
           for c in $(docker ps -aq --filter label=enginex.helper); do docker logs "$c" 2>&1 | tail -50; done
+
+  # Vrai Chromium de la stack. À part : un raté du navigateur ne retient ni
+  # l'image ni la mise à jour de Codex.
+  browser:
+    if: github.event.schedule != '20 */3 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Navigateur
+        run: |
+          docker run -d --name browser --network host --shm-size=1g docker.io/chromedp/headless-shell:latest
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9222/json/version && break; sleep 1; done
+      - name: Tests du navigateur
+        env:
+          ENGINEX_TEST_BROWSER: http://127.0.0.1:9222
+        run: |
+          cargo test -p enginex-browser -- --ignored --nocapture
+          cargo build -p enginex-fake-llama
+          cargo test -p enginex-server --test browser -- --ignored --nocapture --test-threads=1
+          cargo test -p enginex-server --test bench real_chromium -- --ignored --nocapture --test-threads=1
+      - name: Journal en cas d'échec
+        if: failure()
+        run: docker logs browser 2>&1 | tail -30
 
   # Publie la devbox avec le Codex validé par `contract` (un contrat rouge
   # bloque la devbox, pas l'image EngineX).

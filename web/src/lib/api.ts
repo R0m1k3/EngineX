@@ -945,7 +945,15 @@ export interface SandboxStatus {
   available: boolean;
   docker: { reachable: boolean; error: string | null };
   host_data: { path: string | null; error: string | null };
-  image: { name: string; present: boolean; codex: string | null; last_pull_at: number | null; last_pull_error: string | null };
+  image: {
+    name: string;
+    present: boolean;
+    /** Codex de l'image locale, et dernière version sortie sur npm (null : inconnues). */
+    codex: string | null;
+    latest: string | null;
+    last_pull_at: number | null;
+    last_pull_error: string | null;
+  };
   live: number;
 }
 
