@@ -137,6 +137,8 @@ pub(crate) struct Inner {
     pub browser: enginex_browser::Browser,
     /// Relance demandée (mise à jour téléchargée) : `main` arrête proprement puis `exec`.
     pub restart: AtomicBool,
+    /// Relance vers une version plus récente : elle reprend le modèle chargé.
+    pub keep_engine: AtomicBool,
     pub restart_notify: tokio::sync::Notify,
 }
 
@@ -154,6 +156,9 @@ impl AppState {
             ready_timeout: READY_TIMEOUT,
             load_limit: LOAD_LIMIT,
         });
+        if let Some(engine) = &config.engine {
+            supervisor.adopt(engine);
+        }
         let browser =
             enginex_browser::Browser::new(config.web.browser_url.clone()).allow_private(config.web.allow_private);
         Self(Arc::new(Inner {
@@ -215,6 +220,7 @@ impl AppState {
             gates: Default::default(),
             browser,
             restart: AtomicBool::new(false),
+            keep_engine: AtomicBool::new(false),
             restart_notify: tokio::sync::Notify::new(),
         }))
     }
@@ -238,10 +244,16 @@ impl AppState {
         &self.0.gates
     }
 
-    /// Demande l'arrêt propre puis la relance du processus par le lanceur.
-    pub fn request_restart(&self) {
+    /// Demande l'arrêt propre puis la relance du processus. `keep_engine` : le modèle reste
+    /// chargé pour la suite, qui doit donc savoir le reprendre (version plus récente).
+    pub fn request_restart(&self, keep_engine: bool) {
+        self.0.keep_engine.store(keep_engine, Ordering::SeqCst);
         self.0.restart.store(true, Ordering::SeqCst);
         self.0.restart_notify.notify_one();
+    }
+
+    pub fn keeps_engine(&self) -> bool {
+        self.0.keep_engine.load(Ordering::SeqCst)
     }
 
     pub fn restart_requested(&self) -> bool {

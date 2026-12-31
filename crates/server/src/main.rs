@@ -1,9 +1,9 @@
 //! `enginex serve` (par défaut), `enginex reset-password` ou `enginex dockergate`
 //! (relais filtrant devant le socket Docker, service à part de la stack).
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, os::unix::process::CommandExt, path::Path, time::Duration};
 
-use enginex_server::{AppState, Config, app, auth, db};
+use enginex_server::{AppState, Config, app, auth, config::KEPT_ENGINE, db};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -37,7 +37,6 @@ fn launch_newer(config: &Config) -> Option<u64> {
         build_info,
         launcher::{self, Choice},
     };
-    use std::os::unix::process::CommandExt;
     if build_info::running_from_update() {
         return None;
     }
@@ -51,13 +50,7 @@ fn launch_newer(config: &Config) -> Option<u64> {
                 rolled = Some(build);
             }
             Choice::Exec(path) => {
-                tracing::info!("démarrage de la version mise à jour {}", path.display());
-                let err = std::process::Command::new(&path)
-                    .arg("serve")
-                    .env("ENGINEX_LAUNCHED", "1")
-                    .env("ENGINEX_IMAGE_BUILD", build_info::BUILD.to_string())
-                    .exec();
-                tracing::error!("exec de {} impossible : {err}", path.display());
+                exec_version(&path, build_info::BUILD, None);
                 break;
             }
         }
@@ -65,13 +58,44 @@ fn launch_newer(config: &Config) -> Option<u64> {
     rolled
 }
 
-/// Relance après une mise à jour : le lanceur de l'image décide à nouveau de la version.
+/// Remplace ce processus par une version de `<data>/app`, avec le moteur resté chargé s'il y
+/// en a un. Ne revient qu'en cas d'échec.
+fn exec_version(path: &Path, image_build: u64, engine: Option<String>) {
+    tracing::info!("démarrage de la version mise à jour {}", path.display());
+    let err = std::process::Command::new(path)
+        .arg("serve")
+        .env("ENGINEX_LAUNCHED", "1")
+        .env("ENGINEX_IMAGE_BUILD", image_build.to_string())
+        .env_remove(KEPT_ENGINE)
+        .envs(engine.map(|e| (KEPT_ENGINE, e)))
+        .exec();
+    tracing::error!("exec de {} impossible : {err}", path.display());
+}
+
+/// Relance demandée. Modèle resté chargé : la version suivante le reprend, lancée d'ici, car
+/// le binaire de l'image peut être plus ancien et ne pas savoir le faire. Sinon, ou si elle ne
+/// démarre pas, c'est lui qui décide à nouveau de la version.
+async fn relaunch(state: &AppState) -> anyhow::Error {
+    use enginex_server::launcher::{self, Choice};
+    // La fin normale et la fin forcée peuvent tomber ensemble : une seule transmet le moteur.
+    static ONCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _once = ONCE.lock().await;
+    let config = state.config();
+    if let Some(engine) = state.supervisor().handoff().await {
+        if let Choice::Exec(path) = launcher::choose(&config.data_dir.join("app"), config.image_build) {
+            exec_version(&path, config.image_build, Some(engine));
+        }
+        stop_engine(state).await;
+    }
+    exec_launcher(config)
+}
+
 fn exec_launcher(config: &Config) -> anyhow::Error {
-    use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(&config.launcher_bin)
         .arg("serve")
         .env_remove("ENGINEX_LAUNCHED")
         .env_remove("ENGINEX_IMAGE_BUILD")
+        .env_remove(KEPT_ENGINE)
         .exec();
     anyhow::anyhow!("relance par {} impossible : {err}", config.launcher_bin.display())
 }
@@ -135,8 +159,10 @@ async fn serve() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal(state.clone()))
     .await?;
     if should_exec(&state) {
-        return Err(exec_launcher(state.config()));
+        return Err(relaunch(&state).await);
     }
+    // Encore là si l'arrêt a été demandé pendant une mise à jour.
+    stop_engine(&state).await;
     Ok(())
 }
 
@@ -163,9 +189,13 @@ fn should_exec(state: &AppState) -> bool {
     state.restart_requested() && !TERMINATED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+async fn stop_engine(state: &AppState) {
+    let _ = tokio::time::timeout(Duration::from_secs(15), state.supervisor().stop(false)).await;
+}
+
 /// SIGTERM ou SIGINT, ou relance demandée : sandboxes supprimées (8 s au plus), puis
-/// llama-server arrêté (15 s au plus), puis les requêtes en cours finissent ; au bout de
-/// 25 s (flux ouverts) : `exec` du lanceur si relance, sinon sortie forcée.
+/// llama-server arrêté (15 s au plus) sauf si la version suivante le reprend, puis les
+/// requêtes en cours ont 3 s pour finir (l'interface garde des flux toujours ouverts).
 async fn shutdown_signal(state: AppState) {
     tokio::select! {
         _ = termination_signal() => {
@@ -173,26 +203,37 @@ async fn shutdown_signal(state: AppState) {
         },
         _ = state.restart_notified() => {
             // Un arrêt demandé pendant la relance (`docker stop`) l'emporte.
-            tokio::spawn(async {
+            let state = state.clone();
+            tokio::spawn(async move {
                 termination_signal().await;
                 TERMINATED.store(true, std::sync::atomic::Ordering::SeqCst);
+                stop_engine(&state).await;
             });
         }
     }
     tracing::info!("arrêt demandé");
     enginex_server::blackbox::close(&state);
-    let forced = state.clone();
+    force_end(&state, Duration::from_secs(25));
+    state.shutdown_sessions().await;
+    if !(should_exec(&state) && state.keeps_engine()) {
+        stop_engine(&state).await;
+    }
+    force_end(&state, Duration::from_secs(3));
+}
+
+/// Passé `delay`, la relance (ou la sortie) n'attend plus rien.
+fn force_end(state: &AppState, delay: Duration) {
+    let state = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        if should_exec(&forced) {
-            tracing::warn!("flux encore ouverts : relance forcée");
-            tracing::error!("{}", exec_launcher(forced.config()));
+        tokio::time::sleep(delay).await;
+        if should_exec(&state) {
+            tracing::info!("flux encore ouverts : relance forcée");
+            tracing::error!("{}", relaunch(&state).await);
             std::process::exit(1);
         }
+        stop_engine(&state).await;
         std::process::exit(0);
     });
-    state.shutdown_sessions().await;
-    let _ = tokio::time::timeout(Duration::from_secs(15), state.supervisor().stop(false)).await;
 }
 
 async fn reset_password() -> anyhow::Result<()> {

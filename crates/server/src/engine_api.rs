@@ -140,8 +140,18 @@ pub(crate) async fn sample_gpus(state: &AppState) -> Vec<probe::Gpu> {
     gpus
 }
 
+/// Un moteur resté chargé pendant une mise à jour n'est pas un autre programme : c'est le
+/// relevé d'avant son lancement qui compte.
 pub async fn measure_vram_others(state: &AppState) {
-    sample_gpus(state).await;
+    match state.supervisor().vram_before().await {
+        Some(used) => {
+            let used = used.into_iter().map(|u| u.max(0) as u64).collect();
+            *state.0.vram_others.lock().expect("vram") = Some((now(), used));
+        }
+        None => {
+            sample_gpus(state).await;
+        }
+    }
 }
 
 /// Contexte à annoncer aux clients (Codex) : celui que llama-server a
@@ -493,7 +503,8 @@ async fn record_version(state: &AppState, tag: &str, build: &str, bin: &Path, te
 }
 
 /// Au lancement d'EngineX : build de l'image relu, moteur actif testé s'il a
-/// changé (sinon secours), puis relance du preset actif.
+/// changé (sinon secours), puis relance du preset actif. Resté chargé pendant une mise à
+/// jour, il n'est relancé que si son lancement a changé.
 pub async fn boot(state: &AppState) -> anyhow::Result<()> {
     watch_engine(state);
     let cfg = state.config().clone();
@@ -540,12 +551,17 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
     }
     if sqlx::query("UPDATE engine_trials SET status='interrupted',finished_at=?,error='Serveur redémarré. Vérifiez le moteur avant de recharger.' WHERE status='running'").bind(now()).execute(state.db()).await?.rows_affected()>0 {
         set_setting(state,"preset.active",None).await?;
+        state.supervisor().stop_unclaimed().await;
         return Ok(());
     }
     if let Some(epoch) = setting(state, "engine.stop_epoch").await? {
         state.0.stop_epoch.send_replace(epoch.parse()?);
     }
-    if let Some(id) = presets::active_id(state).await.map_err(|e| anyhow::anyhow!("{e}"))? {
+    let active = presets::active_id(state).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    if active.is_none() {
+        state.supervisor().stop_unclaimed().await;
+    }
+    if let Some(id) = active {
         let reservation = begin_job(state, "activate", &id.to_string())?;
         // Chargement en fond, porte prise : le serveur démarre tout de suite et
         // les requêtes /v1 attendent la fin du chargement.
@@ -562,6 +578,7 @@ pub async fn boot(state: &AppState) -> anyhow::Result<()> {
             };
             if let Err(e) = &result {
                 tracing::warn!("relance du preset {id} : {e}");
+                s.supervisor().stop_unclaimed().await;
             }
             end_job(&s, result);
         });

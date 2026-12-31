@@ -47,6 +47,7 @@ async fn env_proxies(proxies: &str) -> Env {
         app_repo: "R0m1k3/EngineX".into(),
         build: 0,
         image_build: 0,
+        engine: None,
         timings: Default::default(),
         sandbox: Default::default(),
         web: Default::default(),

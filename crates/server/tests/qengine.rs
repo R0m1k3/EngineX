@@ -427,6 +427,23 @@ async fn a_llama_update_leaves_qengine_running() {
     assert!(!n.seen.exists(), "QEngine a été relancé");
 }
 
+/// EngineX se met à jour : la version suivante reprend QEngine chargé.
+#[tokio::test]
+async fn an_enginex_update_leaves_qengine_running() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    let key = n.serve().await;
+    std::fs::remove_file(&n.seen).unwrap();
+    let next = common::next_version(&n.e).await;
+    let engine = next.until("/api/engine", |v| v["state"]["state"] == "ready").await;
+    assert_eq!(engine["loaded"]["id"], n.candidate, "{engine}");
+    assert!(!n.seen.exists(), "QEngine a été relancé");
+    let n = Native { e: next, ..n };
+    let asked = n
+        .respond(&key, json!({"model":"enginex","input":"Bonjour","stream":true}))
+        .await;
+    assert_eq!(asked["messages"][0]["content"], "Bonjour", "{asked}");
+}
+
 /// Sans cette demande, l'essai rend le moteur précédent, comme avant.
 #[tokio::test]
 async fn a_trial_gives_the_engine_back_by_default() {

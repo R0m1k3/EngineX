@@ -26,6 +26,8 @@ UI Svelte 5 (`web/`, embarquée dans le binaire), image Docker basée sur `ghcr.
   `{"error":{"code","message","type"}}` par `V1Error`, et sont protégées par une clé d'API, pas par la session.
 - `serde_json` sans la feature `preserve_order` (la traduction `oai` doit rester déterministe ; contrôlé en CI).
 - Opérations sur le moteur : `begin_job` d'abord, porte de service (`serve_gate`) ensuite, jamais l'inverse.
+- Moteur gardé pendant une mise à jour (`supervisor::Handoff`) : une version lit ce que la précédente a écrit. Un champ
+  ajouté là ou à `LaunchSpec` porte `#[serde(default)]`, sinon le modèle est rechargé.
 - Code repris d'un autre projet : le noter dans `NOTICE.md`.
 - Sandboxes : la spec du conteneur n'est construite que par `enginex_sandbox::spec::container_spec` (fonction pure,
   instantané testé) ; aucun autre montage, port ou capacité. Le relais Docker (`crates/dockergate`) relit chaque

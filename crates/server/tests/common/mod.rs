@@ -482,6 +482,7 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         app_repo: "R0m1k3/EngineX".into(),
         build: 0,
         image_build: 0,
+        engine: None,
         timings: test_timings(),
         sandbox: SandboxConfig::default(),
         web: enginex_server::config::WebConfig {
@@ -512,6 +513,22 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         cookie: res.cookie.expect("Set-Cookie"),
         reg,
         dir,
+    }
+}
+
+/// La version suivante d'EngineX, sur les mêmes données et avec le moteur transmis.
+pub async fn next_version(e: &Env) -> Env {
+    let mut config = e.state.config().clone();
+    config.engine = Some(e.state.supervisor().handoff().await.expect("moteur prêt"));
+    let state = AppState::new(config.clone(), db::open(&config.data_dir).await.unwrap());
+    state.start_background().await.unwrap();
+    let from = MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 1234)));
+    Env {
+        router: app(state.clone()).layer(from),
+        state,
+        cookie: e.cookie.clone(),
+        reg: e.reg.clone(),
+        dir: tempfile::tempdir().unwrap(),
     }
 }
 

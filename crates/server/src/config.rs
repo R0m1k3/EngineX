@@ -166,6 +166,9 @@ impl Default for Timings {
     }
 }
 
+/// Variable qu'une version d'EngineX passe à la suivante avec le moteur chargé.
+pub const KEPT_ENGINE: &str = "ENGINEX_KEPT_ENGINE";
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: SocketAddr,
@@ -201,6 +204,8 @@ pub struct Config {
     /// Build de ce binaire et de l'image (`build_info` ; les tests les posent).
     pub build: u64,
     pub image_build: u64,
+    /// Moteur laissé chargé par la version précédente ([`KEPT_ENGINE`], posé par elle).
+    pub engine: Option<String>,
     pub timings: Timings,
     pub sandbox: SandboxConfig,
     pub web: WebConfig,
@@ -293,6 +298,7 @@ impl Config {
             app_repo: var("ENGINEX_APP_REPO", "R0m1k3/EngineX"),
             build: crate::build_info::BUILD,
             image_build: crate::build_info::image_build(),
+            engine: std::env::var(KEPT_ENGINE).ok(),
             timings: Timings::default(),
             sandbox: sandbox_from_env()?,
             web: WebConfig {

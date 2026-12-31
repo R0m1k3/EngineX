@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 enginex-hub = { path = "../hub" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
-tokio = { version = "1", features = ["process", "fs", "io-util", "time", "sync", "macros", "rt"] }
+tokio = { version = "1", features = ["process", "net", "fs", "io-util", "time", "sync", "macros", "rt"] }
 tokio-util = "0.7"
 futures-util = "0.3"
 sha2 = "0.10"

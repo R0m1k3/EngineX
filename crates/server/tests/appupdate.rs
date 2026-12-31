@@ -231,6 +231,7 @@ async fn apply_moves_files_and_requests_restart() {
         assert!(!d.join(f).exists(), "{f} présent");
     }
     assert!(d.join("db-before-5.sqlite").is_file(), "copie de la base");
+    assert!(e.state.keeps_engine(), "le modèle doit rester chargé");
     let v = e.get("/api/app/version").await.body;
     assert_eq!(v["previous"], 3, "{v}");
     assert_eq!(v["last_check"]["ok"], true);
@@ -266,6 +267,10 @@ async fn rollback_restores_previous() {
     let r = e.send("POST", "/api/app/rollback", json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert!(e.state.restart_requested());
+    assert!(
+        !e.state.keeps_engine(),
+        "une version d'avant peut ne pas savoir le reprendre"
+    );
     assert_eq!(read(&d, "current.build"), "3");
     assert_eq!(read(&d, "current"), script(3).trim());
     assert!(!d.join("previous").exists() && !d.join("previous.build").exists());
@@ -464,4 +469,71 @@ async fn backup_publication_failure_keeps_working_build() {
     assert_eq!(read(&d, "current.build"), "3");
     assert!(!d.join("trial").exists());
     assert!(d.join("next").is_file());
+}
+
+// ---- Modèle gardé chargé pendant la mise à jour ----
+
+/// Un moteur chargé, son preset, et 700 Mio pris par d'autres programmes avant lui.
+async fn env_loaded() -> (Env, i64, u64) {
+    let e = env_cfg("", |c| {
+        c.nvidia_smi = c.launcher_bin.with_file_name("nvidia-smi");
+        let used = "echo '0, NVIDIA GeForce RTX 5060 Ti, 16311, '$(cat \"$0.used\")', 40, 570.1'";
+        put_exe(
+            c.nvidia_smi.parent().unwrap(),
+            "nvidia-smi",
+            &format!("#!/bin/sh\n{used}\n"),
+        );
+        std::fs::write(c.nvidia_smi.with_file_name("nvidia-smi.used"), "700").unwrap();
+    })
+    .await;
+    let id = make_active_preset(&e).await;
+    std::fs::write(e.state.config().nvidia_smi.with_file_name("nvidia-smi.used"), "9700").unwrap();
+    let pid = e.get("/api/engine").await.body["state"]["pid"].as_u64().unwrap();
+    (e, id, pid)
+}
+
+fn alive(pid: u64) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| !s.contains("zombie"))
+}
+
+#[tokio::test]
+async fn the_model_stays_loaded_across_an_update() {
+    let (e, id, pid) = env_loaded().await;
+    let n = next_version(&e).await;
+    let v = n
+        .until("/api/engine", |v| {
+            v["state"]["state"] == "ready" && !v["n_ctx"].is_null()
+        })
+        .await;
+    assert_eq!((&v["state"]["pid"], &v["preset_id"]), (&json!(pid), &json!(id)), "{v}");
+    assert_eq!(v["loaded"]["id"], id);
+    assert_eq!(v["tools_ok"], true);
+    assert_eq!(v["vram_others"], json!([700]), "le modèle n'est pas un autre programme");
+    let job = n.until("/api/engine/versions", |v| v["job"]["finished"] == true).await;
+    assert_eq!(job["job"]["error"], Value::Null, "{job}");
+    n.state.supervisor().stop(false).await;
+    assert!(!alive(pid));
+}
+
+#[tokio::test]
+async fn a_kept_model_that_no_preset_wants_is_stopped() {
+    let (e, _, pid) = env_loaded().await;
+    sqlx::query("DELETE FROM settings WHERE key = 'preset.active'")
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let n = next_version(&e).await;
+    let v = n.get("/api/engine").await.body;
+    assert_eq!(v["state"]["state"], "stopped", "{v}");
+    assert!(!alive(pid));
+}
+
+#[tokio::test]
+async fn a_kept_model_whose_preset_cannot_start_is_stopped() {
+    let (e, _, pid) = env_loaded().await;
+    std::fs::remove_dir_all(&e.state.config().models_dir).unwrap();
+    let n = next_version(&e).await;
+    let job = n.until("/api/engine/versions", |v| v["job"]["finished"] == true).await;
+    assert!(job["job"]["error"].is_string(), "{job}");
+    assert!(!alive(pid));
 }

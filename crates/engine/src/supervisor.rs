@@ -1,9 +1,14 @@
 //! Superviseur : un seul llama-server à la fois, lancé par EngineX dans son
 //! propre groupe de processus, écoutant sur 127.0.0.1. Suit le chargement,
-//! garde les logs, rend la cause d'un échec, arrête proprement.
+//! garde les logs, rend la cause d'un échec, arrête proprement. Le laisse chargé
+//! quand EngineX se met à jour (`handoff`, puis `adopt` dans la nouvelle version).
 
 use std::{
     collections::{HashMap, VecDeque},
+    os::{
+        fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -13,9 +18,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::unix::pipe,
     sync::watch,
 };
 
@@ -30,6 +36,7 @@ const POLL: Duration = Duration::from_millis(500);
 const LOAD_POLL: Duration = Duration::from_millis(100);
 const TERM_GRACE: Duration = Duration::from_secs(5);
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+const EXIT_POLL: Duration = Duration::from_millis(20);
 /// Un moteur sans SO_REUSEADDR peut laisser des connexions en TIME_WAIT pendant une minute.
 const PORT_WAIT: Duration = Duration::from_secs(75);
 pub const PORT_BUSY: &str = "Le port HTTP du moteur est encore occupé.";
@@ -50,7 +57,7 @@ pub struct SupervisorConfig {
     pub load_limit: Duration,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LaunchSpec {
     pub bin: PathBuf,
     pub isolated_dir: Option<PathBuf>,
@@ -133,11 +140,37 @@ pub fn spec_failure(lines: &[String]) -> Option<String> {
     })
 }
 
-struct Running {
+/// Groupe de processus du moteur, tué avec ce qui le tient.
+struct Process {
     pid: u32,
-    child: tokio::process::Child,
+    /// Copies de ses sorties, à passer à la version suivante d'EngineX.
+    pipes: Vec<OwnedFd>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        signal_group(self.pid, libc::SIGKILL);
+    }
+}
+
+struct Running {
+    process: Process,
+    /// Lancement demandé, avant tout repli sans brouillon.
+    asked: LaunchSpec,
     /// Occupation des cartes juste avant le lancement (Mio), si elle est lisible.
     vram: Option<Vec<i64>>,
+    /// Transmis par la version précédente, pas encore redemandé.
+    kept: bool,
+}
+
+/// Moteur chargé, passé d'une version d'EngineX à la suivante.
+#[derive(Serialize, Deserialize)]
+struct Handoff {
+    pid: u32,
+    pipes: Vec<RawFd>,
+    asked: LaunchSpec,
+    vram: Option<Vec<i64>>,
+    fell_back: Option<(i64, String)>,
 }
 
 struct Inner {
@@ -207,14 +240,13 @@ impl Supervisor {
             .collect()
     }
 
-    fn spawn_child(&self, spec: &LaunchSpec) -> Result<Running, String> {
-        let mut cmd = tokio::process::Command::new(&spec.bin);
+    fn spawn_child(&self, spec: &LaunchSpec) -> Result<Process, String> {
+        let mut cmd = std::process::Command::new(&spec.bin);
         cmd.args(&spec.argv)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true);
+            .process_group(0);
         if let Some(dir) = &spec.isolated_dir {
             cmd.current_dir(dir)
                 .env_clear()
@@ -239,16 +271,106 @@ impl Supervisor {
                 Err(e) => return Err(format!("lancement de {} : {e}", spec.bin.display())),
             }
         };
-        let pid = child.id().ok_or("pid introuvable")?;
+        let pipes = [
+            child.stdout.take().map(OwnedFd::from),
+            child.stderr.take().map(OwnedFd::from),
+        ];
+        let process = Process {
+            pid: child.id(),
+            pipes: pipes.into_iter().flatten().collect(),
+        };
         let env: String = spec.env.iter().map(|(k, v)| format!("{k}={v} ")).collect();
         self.log_line(format!("[enginex] {env}{} {}", spec.bin.display(), spec.argv.join(" ")));
-        if let Some(out) = child.stdout.take() {
-            self.pump(out);
+        self.listen(&process)?;
+        Ok(process)
+    }
+
+    /// Prépare le moteur prêt à survivre au remplacement d'EngineX par sa version suivante
+    /// (`exec` : même processus, donc toujours son parent) : ses sorties restent ouvertes.
+    /// Rend ce que cette version passera à `adopt`. À suivre de l'`exec`, ou de `stop`.
+    pub async fn handoff(&self) -> Option<String> {
+        let mut running = self.0.running.lock().await;
+        let r = running
+            .as_mut()
+            .filter(|_| matches!(self.state(), EngineState::Ready { .. }))?;
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
+        let logs: Vec<String> = self.logs(LOG_LINES);
+        let _ = tokio::fs::write(self.kept_log(), logs.join("\n")).await;
+        let pipes = std::mem::take(&mut r.process.pipes)
+            .into_iter()
+            .map(IntoRawFd::into_raw_fd);
+        let engine = Handoff {
+            pid: r.process.pid,
+            pipes: pipes.inspect(|fd| close_on_exec(*fd, false)).collect(),
+            asked: r.asked.clone(),
+            vram: r.vram.clone(),
+            fell_back: self.fell_back(),
+        };
+        serde_json::to_string(&engine).ok()
+    }
+
+    /// Reprend le moteur laissé par la version précédente (`handoff`). Il ne resservira que
+    /// si le premier lancement demandé est le sien ; sinon `start` ou `stop_unclaimed` l'arrête.
+    pub fn adopt(&self, engine: &str) {
+        let h: Handoff = match serde_json::from_str(engine) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("moteur transmis illisible ({e}) : arrêté");
+                let v: serde_json::Value = serde_json::from_str(engine).unwrap_or_default();
+                if let Some(pid) = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+                    drop(Process { pid, pipes: Vec::new() });
+                }
+                return;
+            }
+        };
+        // SAFETY: laissés ouverts pour nous par `handoff`, qui n'en est plus propriétaire.
+        let pipes = h.pipes.iter().map(|fd| unsafe { OwnedFd::from_raw_fd(*fd) });
+        let process = Process {
+            pid: h.pid,
+            pipes: pipes.collect(),
+        };
+        for fd in &h.pipes {
+            close_on_exec(*fd, true);
         }
-        if let Some(err) = child.stderr.take() {
-            self.pump(err);
+        let old = std::fs::read_to_string(self.kept_log()).unwrap_or_default();
+        let _ = std::fs::remove_file(self.kept_log());
+        if exited(h.pid) {
+            tracing::warn!("moteur transmis déjà arrêté");
+            return;
         }
-        Ok(Running { pid, child, vram: None })
+        for line in old.lines() {
+            self.log_line(line.into());
+        }
+        if let Err(e) = self.listen(&process) {
+            self.log_line(format!("[enginex] {e}"));
+        }
+        *self.0.fell_back.lock().expect("repli") = h.fell_back;
+        self.0.state.send_replace(EngineState::Starting {
+            preset_id: h.asked.preset_id,
+            progress: 99,
+        });
+        *self.0.running.try_lock().expect("superviseur neuf") = Some(Running {
+            process,
+            asked: h.asked,
+            vram: h.vram,
+            kept: true,
+        });
+    }
+
+    /// Arrête le moteur transmis que le démarrage n'a pas redemandé.
+    pub async fn stop_unclaimed(&self) {
+        if self.0.running.lock().await.as_ref().is_some_and(|r| r.kept) {
+            self.stop(true).await;
+        }
+    }
+
+    /// Occupation des cartes (Mio) avant le lancement du moteur en place.
+    pub async fn vram_before(&self) -> Option<Vec<i64>> {
+        self.0.running.lock().await.as_ref()?.vram.clone()
+    }
+
+    fn kept_log(&self) -> PathBuf {
+        self.0.cfg.log_path.with_extension("kept")
     }
 
     /// Lance llama-server (après avoir arrêté le précédent). Rend la main dès
@@ -262,7 +384,21 @@ impl Supervisor {
         if !allowed() {
             return Err("Arrêt demandé".into());
         }
-        let running = self.0.running.lock().await.is_some();
+        let running = {
+            let mut running = self.0.running.lock().await;
+            if let Some(r) = running.as_mut()
+                && std::mem::take(&mut r.kept)
+                && r.asked == spec
+                && !exited(r.process.pid)
+            {
+                self.log_line("[enginex] modèle resté chargé pendant la mise à jour d'EngineX".into());
+                // Il a déjà servi : s'il s'arrête, le brouillon n'y est pour rien.
+                spec.fallback_argv = None;
+                self.follow(r.process.pid, spec, 99);
+                return Ok(());
+            }
+            running.is_some()
+        };
         if running && !self.stop(true).await {
             return Err("Arrêt du processus précédent non confirmé".into());
         }
@@ -304,6 +440,7 @@ impl Supervisor {
             return Err("Chargement interrompu".into());
         }
         self.0.logs.lock().expect("logs").clear();
+        let asked = spec.clone();
         let known = self.0.no_spec.lock().expect("repli").get(&Self::key(&spec)).cloned();
         let mut fell_back = None;
         if let Some(why) = known
@@ -317,16 +454,27 @@ impl Supervisor {
         }
         *self.0.fell_back.lock().expect("repli") = fell_back;
         let vram = self.vram().await;
-        let r = self.spawn_child(&spec)?;
-        let pid = r.pid;
-        *running = Some(Running { vram, ..r });
+        let process = self.spawn_child(&spec)?;
+        let pid = process.pid;
+        *running = Some(Running {
+            process,
+            asked,
+            vram,
+            kept: false,
+        });
+        self.follow(pid, spec, 0);
+        Ok(())
+    }
+
+    /// Suit le processus lancé (ou gardé) jusqu'à `Ready` ou `Failed`.
+    fn follow(&self, pid: u32, spec: LaunchSpec, progress: u8) {
+        let generation = self.0.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.state.send_replace(EngineState::Starting {
             preset_id: spec.preset_id,
-            progress: 0,
+            progress,
         });
         let me = self.clone();
         tokio::spawn(async move { me.watch(generation, pid, spec).await });
-        Ok(())
     }
 
     /// Arrête llama-server : SIGTERM au groupe, puis SIGKILL. Avec `wait_vram`,
@@ -334,15 +482,15 @@ impl Supervisor {
     pub async fn stop(&self, wait_vram: bool) -> bool {
         let mut running = self.0.running.lock().await;
         self.0.generation.fetch_add(1, Ordering::SeqCst);
-        let Some(r) = running.as_mut() else {
+        let Some(pid) = running.as_ref().map(|r| r.process.pid) else {
             self.0.state.send_replace(EngineState::Stopped);
             return true;
         };
         self.0.state.send_replace(EngineState::Stopping);
-        signal_group(r.pid, libc::SIGTERM);
-        let exited = matches!(tokio::time::timeout(TERM_GRACE, r.child.wait()).await, Ok(Ok(_)));
-        signal_group(r.pid, libc::SIGKILL);
-        if !exited && !matches!(tokio::time::timeout(EXIT_WAIT, r.child.wait()).await, Ok(Ok(_))) {
+        signal_group(pid, libc::SIGTERM);
+        let exited = wait_exit(pid, TERM_GRACE).await;
+        signal_group(pid, libc::SIGKILL);
+        if !exited && !wait_exit(pid, EXIT_WAIT).await {
             self.log_line("[enginex] sortie du processus non confirmée".into());
             return false;
         }
@@ -401,9 +549,9 @@ impl Supervisor {
                 return;
             }
             let exited = {
-                let mut g = self.0.running.lock().await;
-                match g.as_mut() {
-                    Some(r) if r.pid == pid => r.child.try_wait().ok().flatten().is_some(),
+                let g = self.0.running.lock().await;
+                match g.as_ref() {
+                    Some(r) if r.process.pid == pid => exited(pid),
                     _ => return,
                 }
             };
@@ -421,7 +569,9 @@ impl Supervisor {
                 if !self.current(generation) {
                     return;
                 }
-                let vram = running.take().and_then(|r| r.vram);
+                let Some(Running { asked, vram, .. }) = running.take() else {
+                    return;
+                };
                 // Une trace CUDA peut dépasser les 20 lignes affichées dans l’interface.
                 let diagnostic = self.logs(200);
                 let last_lines = diagnostic[diagnostic.len().saturating_sub(20)..].to_vec();
@@ -437,9 +587,14 @@ impl Supervisor {
                     spec.argv = fb;
                     *self.0.fell_back.lock().expect("repli") = Some((spec.preset_id, why));
                     match self.spawn_child(&spec) {
-                        Ok(r) => {
-                            pid = r.pid;
-                            *running = Some(Running { vram, ..r });
+                        Ok(process) => {
+                            pid = process.pid;
+                            *running = Some(Running {
+                                process,
+                                asked,
+                                vram,
+                                kept: false,
+                            });
                             started = Instant::now();
                             moved = started;
                             mark = (0, 0);
@@ -541,6 +696,14 @@ impl Supervisor {
         self.0.lines.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn listen(&self, process: &Process) -> Result<(), String> {
+        for p in &process.pipes {
+            let reader = p.try_clone().and_then(pipe::Receiver::from_owned_fd);
+            self.pump(reader.map_err(|e| format!("lecture du journal du moteur : {e}"))?);
+        }
+        Ok(())
+    }
+
     /// Lit une sortie ligne à ligne vers la mémoire et le fichier de log.
     fn pump(&self, r: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
         let me = self.clone();
@@ -590,6 +753,31 @@ fn signal_group(pid: u32, sig: libc::c_int) {
     // SAFETY: kill sur un groupe que nous avons créé (process_group(0) : pgid = pid).
     unsafe {
         libc::kill(-(pid as libc::pid_t), sig);
+    }
+}
+
+/// Processus lancé par nous et fini : relevé au passage, donc sans laisser de zombie.
+fn exited(pid: u32) -> bool {
+    // SAFETY: waitpid sans attente ni statut. Autre chose que 0 : fini, ou déjà relevé.
+    unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) != 0 }
+}
+
+async fn wait_exit(pid: u32, limit: Duration) -> bool {
+    let start = Instant::now();
+    while !exited(pid) {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        tokio::time::sleep(EXIT_POLL).await;
+    }
+    true
+}
+
+/// Fermé à l'`exec` (la règle), ou laissé ouvert à la version suivante.
+fn close_on_exec(fd: RawFd, on: bool) {
+    // SAFETY: change un drapeau d'un descripteur ouvert, sans pointeur.
+    unsafe {
+        libc::fcntl(fd, libc::F_SETFD, if on { libc::FD_CLOEXEC } else { 0 });
     }
 }
 

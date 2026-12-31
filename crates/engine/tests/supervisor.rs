@@ -337,3 +337,150 @@ async fn ik_waits_even_when_the_previous_socket_allows_address_reuse() {
         enginex_engine::supervisor::PORT_BUSY
     );
 }
+
+// ---- Mise à jour d'EngineX : le moteur reste chargé ----
+
+fn pid_of(st: &EngineState) -> u32 {
+    match st {
+        EngineState::Ready { pid, .. } => *pid,
+        other => panic!("moteur pas prêt : {other:?}"),
+    }
+}
+
+async fn ready_pid(s: &Supervisor) -> u32 {
+    pid_of(
+        &until(s, |st| {
+            matches!(st, EngineState::Ready { .. } | EngineState::Failed { .. })
+        })
+        .await,
+    )
+}
+
+/// Processus fini (disparu, ou zombie que son parent n'a pas encore relevé).
+fn gone(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).map_or(true, |s| s.contains("zombie"))
+}
+
+/// EngineX se remplace par sa nouvelle version (`exec`, même processus) : le
+/// moteur continue, et la suite le reprend sans recharger le modèle.
+#[test]
+fn a_loaded_engine_survives_an_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "replaced_by_its_next_version", "--ignored", "--nocapture"])
+        .env("EXEC_DIR", dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("repris"),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "lancé dans son propre processus par a_loaded_engine_survives_an_exec"]
+async fn replaced_by_its_next_version() {
+    use std::os::unix::process::CommandExt;
+    let dir = std::path::PathBuf::from(std::env::var("EXEC_DIR").unwrap());
+    let (port_file, pid_file) = (dir.join("port"), dir.join("pid"));
+    let Ok(engine) = std::env::var("EXEC_ENGINE") else {
+        let port = common::free_port();
+        // Un moteur bavard : ses lignes doivent encore arriver après la relance.
+        let bin = common::wrapper(&dir.join("bin"), "");
+        let talk = std::fs::read_to_string(&bin)
+            .unwrap()
+            .replace("#!/bin/sh\n", "#!/bin/sh\n(while sleep 0.1; do echo tic; done) &\n");
+        std::fs::write(&bin, talk).unwrap();
+        let s = sup(&dir, port, Duration::from_secs(10));
+        s.start(spec(bin, port)).await.unwrap();
+        std::fs::write(pid_file, ready_pid(&s).await.to_string()).unwrap();
+        std::fs::write(port_file, port.to_string()).unwrap();
+        let engine = s.handoff().await.expect("moteur prêt, à transmettre");
+        let err = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(std::env::args().skip(1))
+            .env("EXEC_ENGINE", engine)
+            .exec();
+        panic!("exec : {err}");
+    };
+    let port = std::fs::read_to_string(port_file).unwrap().parse().unwrap();
+    let before: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    let s = sup(&dir, port, Duration::from_secs(10));
+    s.adopt(&engine);
+    let said = |what: &str| s.logs(2000).iter().filter(|l| l.contains(what)).count();
+    assert_eq!(said("server is listening"), 1, "journal du chargement perdu");
+    let seen = said("tic");
+    let bin = dir.join("bin/llama-server");
+    s.start(spec(bin.clone(), port)).await.unwrap();
+    assert_eq!(ready_pid(&s).await, before, "modèle rechargé");
+    println!("repris");
+    for _ in 0..50 {
+        if said("tic") > seen + 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(said("tic") > seen + 3, "plus rien du moteur : {:?}", s.logs(10));
+    // Gardé une seule fois : un redémarrage demandé ensuite en est bien un.
+    s.start(spec(bin, port)).await.unwrap();
+    let after = ready_pid(&s).await;
+    assert!(after != before && gone(before));
+    assert!(s.stop(false).await);
+    assert!(gone(after));
+}
+
+/// La nouvelle version ne garde que le lancement qu'elle aurait fait elle-même.
+#[tokio::test]
+async fn an_engine_kept_for_another_launch_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let old = sup(dir.path(), port, Duration::from_secs(10));
+    let mut asked = spec(common::fake_bin(), port);
+    old.start(asked.clone()).await.unwrap();
+    let before = ready_pid(&old).await;
+    let next = sup(dir.path(), port, Duration::from_secs(10));
+    next.adopt(&old.handoff().await.unwrap());
+    assert!(
+        matches!(next.state(), EngineState::Starting { preset_id: 7, .. }),
+        "les cartes ne sont pas libres"
+    );
+    asked.argv[5] = "8192".into();
+    next.start(asked).await.unwrap();
+    assert_ne!(ready_pid(&next).await, before);
+    assert!(gone(before));
+    next.stop(false).await;
+}
+
+/// Pas de preset à recharger : le moteur transmis s'arrête.
+#[tokio::test]
+async fn an_unwanted_engine_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let old = sup(dir.path(), port, Duration::from_secs(10));
+    old.start(spec(common::fake_bin(), port)).await.unwrap();
+    let before = ready_pid(&old).await;
+    let next = sup(dir.path(), port, Duration::from_secs(10));
+    next.adopt(&old.handoff().await.unwrap());
+    assert!(next.stop(false).await);
+    assert!(gone(before));
+    assert_eq!(next.state(), EngineState::Stopped);
+}
+
+#[tokio::test]
+async fn an_engine_that_died_meanwhile_is_launched_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let old = sup(dir.path(), port, Duration::from_secs(10));
+    assert!(old.handoff().await.is_none(), "rien à transmettre");
+    old.start(spec(common::fake_bin(), port)).await.unwrap();
+    let before = ready_pid(&old).await;
+    let engine = old.handoff().await.unwrap();
+    old.stop(false).await;
+    let next = sup(dir.path(), port, Duration::from_secs(10));
+    next.adopt(&engine);
+    assert_eq!(next.state(), EngineState::Stopped);
+    next.start(spec(common::fake_bin(), port)).await.unwrap();
+    assert_ne!(ready_pid(&next).await, before);
+    next.stop(false).await;
+}

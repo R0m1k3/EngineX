@@ -511,6 +511,8 @@ Le CI publie sur `main` des releases `app-N` (le binaire du serveur). EngineX le
 jour automatique est active par défaut et s'applique quand aucun tour ne tourne. Le binaire est rangé dans
 `<data>/app`, et le lanceur de l'image (`ENGINEX_LAUNCHER`) démarre la version la plus récente.
 
+- Le modèle reste chargé : la nouvelle version reprend le moteur en marche, et ne le relance que si son lancement a
+  changé. L'interruption dure quelques secondes. Un retour arrière, lui, recharge le modèle.
 - Si la nouvelle version ne reste pas en marche 60 s, EngineX revient seul à la précédente.
 - Un bouton de Paramètres permet le retour arrière à la main.
 - Une image plus récente l'emporte toujours sur les versions de `<data>/app`.

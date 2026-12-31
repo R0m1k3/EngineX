@@ -113,7 +113,7 @@ pub(super) async fn try_apply(state: &AppState) -> Result<(), ApplyError> {
     record(state, true, &msg).await;
     feed::emit(state, feed::Note::new("app", "info", msg).link("#settings/engine"));
     tracing::info!("mise à jour de l'appli : build {n}, relance");
-    state.request_restart();
+    state.request_restart(true);
     Ok(())
 }
 
@@ -196,7 +196,7 @@ pub fn rollback(state: &AppState) -> Result<(), String> {
         state,
         feed::Note::new("app", "warning", "Retour à la version précédente : redémarrage").link("#settings/engine"),
     );
-    state.request_restart();
+    state.request_restart(false);
     Ok(())
 }
 
