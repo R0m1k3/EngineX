@@ -846,8 +846,9 @@ async fn an_announced_action_without_a_call_is_followed_up_in_the_same_response(
 
 /// Une conversation (un outil, niveau « high ») puis sa demande de résumé, sur un
 /// moteur dont le gabarit écrit le niveau et les outils en tête, comme celui de
-/// Muse. Rend les corps reçus par le moteur et la réponse au résumé.
-async fn summarize(fake: &str, answers: Value) -> (Vec<Value>, Value) {
+/// Muse. Rend les corps reçus par le moteur, la réponse au résumé et le nombre de
+/// signes de vie qui l'ont précédée.
+async fn summarize(fake: &str, answers: Value) -> (Vec<Value>, Value, usize) {
     let tmp = tempfile::tempdir().unwrap();
     let (script, log) = (tmp.path().join("script.json"), tmp.path().join("chat.log"));
     let mut turns = vec![json!({"content": "Fait."})];
@@ -865,21 +866,23 @@ async fn summarize(fake: &str, answers: Value) -> (Vec<Value>, Value) {
         let body = json!({"model": "x", "stream": true, "prompt_cache_key": "fil", "reasoning": {"effort": "high"},
             "tools": tools, "input": [user("Ajoute une lune."), said, user(last)]});
         let res = v1(&e.router, "POST", "/v1/responses", Some(&key), Some(body), None).await;
-        let last = events(&res.text).pop().unwrap().1["response"].take();
+        let mut ev = events(&res.text);
+        let signs = names(&ev).iter().filter(|n| **n == "response.in_progress").count();
+        let last = ev.pop().unwrap().1["response"].take();
         assert_eq!(last["status"], "completed", "{}", res.text);
-        last
+        (last, signs)
     };
     ask(
         json!([{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]),
         "Continue.",
     )
     .await;
-    let summary = ask(
+    let (summary, signs) = ask(
         json!([]),
         "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary",
     )
     .await;
-    (chat_log(&log), summary)
+    (chat_log(&log), summary, signs)
 }
 
 const MUSE: &str = "FAKE_HEAD=1 FAKE_LEVELS=low,medium,high";
@@ -901,7 +904,7 @@ fn texts(response: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn a_summary_starts_like_its_conversation() {
     let good = handoff();
-    let (sent, summary) = summarize(MUSE, json!([{"reasoning": "Résumons.", "content": good}])).await;
+    let (sent, summary, _) = summarize(MUSE, json!([{"reasoning": "Résumons.", "content": good}])).await;
     assert_eq!(sent.len(), 2, "une seule demande");
     let (talk, asked) = (&sent[0], &sent[1]);
     assert_eq!(talk["reasoning_effort"], "high", "{talk}");
@@ -923,7 +926,7 @@ async fn a_summary_starts_like_its_conversation() {
 /// gagne rien à les garder : la demande reste celle de Codex, sans réflexion.
 #[tokio::test]
 async fn a_summary_without_a_shared_head_is_left_alone() {
-    let (sent, _) = summarize("FAKE_LEVELS=low,medium,high", json!([{"content": "Résumé."}])).await;
+    let (sent, ..) = summarize("FAKE_LEVELS=low,medium,high", json!([{"content": "Résumé."}])).await;
     assert_eq!(sent.len(), 2);
     assert!(
         sent[1]["tools"].is_null() && sent[1]["tool_choice"].is_null(),
@@ -947,7 +950,7 @@ async fn a_summary_that_acts_is_asked_again_without_the_tools() {
         json!({"content": "Début", "error": "The model produced output that does not match the expected format"}),
         json!({"content": good, "no_done": true}),
     ] {
-        let (sent, summary) = summarize(MUSE, json!([bad, {"content": good}])).await;
+        let (sent, summary, _) = summarize(MUSE, json!([bad, {"content": good}])).await;
         assert_eq!(sent.len(), 3, "{bad} : une seconde demande");
         assert!(
             sent[2]["tools"].is_null() && sent[2]["tool_choice"].is_null(),
@@ -959,6 +962,16 @@ async fn a_summary_that_acts_is_asked_again_without_the_tools() {
         assert_eq!(texts(&summary), [good.as_str()], "{bad}");
         assert_eq!(summary["output"].as_array().unwrap().len(), 1, "{bad}");
     }
+}
+
+/// Un long résumé n'est envoyé qu'à sa fin. Au bout de 5 minutes sans rien, Codex le
+/// redemande depuis le début, et la conversation ne sort jamais de son résumé.
+#[tokio::test]
+async fn a_summary_being_written_gives_signs_of_life() {
+    let slow = format!("{MUSE} FAKE_CHUNK_DELAY_MS=20");
+    let (_, summary, signs) = summarize(&slow, json!([{"content": handoff()}])).await;
+    assert_eq!(texts(&summary), [handoff()]);
+    assert!(signs > 4, "{signs}");
 }
 
 /// Un gros serveur MCP n'est qu'annoncé au modèle. `tool_help` rend le mode

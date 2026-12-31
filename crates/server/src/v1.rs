@@ -1076,6 +1076,7 @@ async fn read_llama(
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut done = false;
+    let mut spoke = tokio::time::Instant::now();
     'read: loop {
         let next = tokio::select! {
             _=tokio::time::sleep_until(deadline)=>return Sent::Refused("server_error","Le moteur ne produit plus de contenu".into()),
@@ -1127,11 +1128,21 @@ async fn read_llama(
                     {
                         deadline = tokio::time::Instant::now() + Duration::from_secs(180);
                     }
-                    if let Some(kept) = kept.as_deref_mut() {
-                        kept.push(v);
-                        continue;
+                    let mut events = match kept.as_deref_mut() {
+                        Some(kept) => {
+                            kept.push(v);
+                            Vec::new()
+                        }
+                        None => tr.push_chunk(&v),
+                    };
+                    // Le moteur écrit sans que rien n'en parte : Codex abandonnerait au bout de 5 minutes.
+                    if events.is_empty() && spoke.elapsed() >= keepalive {
+                        events.push(tr.keepalive());
                     }
-                    if !send(tx, tr.push_chunk(&v), outcome).await {
+                    if !events.is_empty() {
+                        spoke = tokio::time::Instant::now();
+                    }
+                    if !send(tx, events, outcome).await {
                         return Sent::Gone;
                     }
                     if tr.is_closed() {
