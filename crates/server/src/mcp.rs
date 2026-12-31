@@ -313,6 +313,16 @@ pub fn tools() -> Vec<Value> {
             }),
             &["name", "message"],
         ),
+        // Retiré de la demande quand tous les outils y sont décrits (`catalog`).
+        tool(
+            "tool_help",
+            "Donne le mode d'emploi des outils annoncés ci-dessous par leur seul nom. Lis-le avant d'appeler l'un d'eux, puis appelle-le directement, par son nom complet.",
+            json!({
+                "names": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8,
+                          "description": "noms pris dans la liste ci-dessus"},
+            }),
+            &["names"],
+        ),
         tool(
             "skill_save",
             "Enregistre une ou plusieurs compétences préparées dans /workspace/.skills/<nom>/, après accord de Michael. Seulement quand Michael le demande.",
@@ -529,6 +539,12 @@ async fn call(state: &AppState, who: &Caller, name: &str, args: &Value) -> Resul
         .await?;
     }
     match name {
+        "tool_help" => {
+            let names = args["names"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
+            let announced = state.0.announced.lock().expect("outils annoncés");
+            announced.describe(&who.session_id, &names)
+        }
         "mem_read" => {
             let file = File::parse(args["file"].as_str().unwrap_or("memory")).unwrap_or(File::Memory);
             let rel = memory::rel_path(level, file, &who.project, &who.topic);

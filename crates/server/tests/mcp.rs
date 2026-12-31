@@ -157,6 +157,7 @@ async fn keys_and_protocol() {
             "tasks_update",
             "agent_list",
             "agent_send",
+            "tool_help",
             "skill_save"
         ]
     );

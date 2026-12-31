@@ -21,6 +21,7 @@ fn ctx() -> Ctx {
             in_head: false,
         },
         kept_tools: Vec::new(),
+        any_tool: false,
         // Inconnu : l'historique s'allège à chaque étape.
         window: 0,
     }
@@ -239,6 +240,99 @@ fn names_collision_and_long() {
     assert_eq!(n2.insert(Some("ns"), &long), f1);
     assert_eq!(n.split(&f1), (Some("ns".into()), long));
     assert_eq!(n.split("inconnu"), (None, "inconnu".into()));
+}
+
+/// Serveur MCP de `count` outils, dont la description fait `size` octets.
+fn mcp(name: &str, count: usize, size: usize) -> Value {
+    let tool = |i| json!({"type": "function", "name": format!("outil_{i}"), "description": "x".repeat(size), "parameters": {"type": "object"}});
+    json!({"type": "namespace", "name": format!("mcp__{name}"), "tools": (0..count).map(tool).collect::<Vec<_>>()})
+}
+
+fn enginex() -> Value {
+    json!({"type": "namespace", "name": "mcp__enginex", "tools": [
+        {"type": "function", "name": "mem_read", "parameters": {}},
+        {"type": "function", "name": "tool_help", "description": "Mode d'emploi.", "parameters": {}}]})
+}
+
+fn declared(t: &enginex_oai::Translated) -> Vec<&str> {
+    let tools = t.body["tools"].as_array().unwrap().iter();
+    tools.map(|t| t["function"]["name"].as_str().unwrap()).collect()
+}
+
+/// Un serveur MCP de 58 outils pèse 14 000 jetons, présents dans chaque demande :
+/// il est annoncé par les noms de ses outils, que `tool_help` décrit au besoin.
+#[test]
+fn heavy_mcp_servers_are_announced_by_name() {
+    let exec = json!({"type": "function", "name": "exec_command", "parameters": {}});
+    let tools = json!([exec, mcp("gros", 30, 400), enginex(), mcp("petit", 2, 400)]);
+    let ask = |tools: Value| to_chat(&req(json!({"stream": true, "input": "hi", "tools": tools})), &ctx()).unwrap();
+    let t = ask(tools);
+    assert_eq!(
+        declared(&t),
+        [
+            "exec_command",
+            "mcp__enginex__mem_read",
+            "mcp__enginex__tool_help",
+            "mcp__petit__outil_0",
+            "mcp__petit__outil_1"
+        ]
+    );
+    let help = t.body["tools"][2]["function"]["description"].as_str().unwrap();
+    assert!(help.starts_with("Mode d'emploi.") && help.contains("mcp__gros__ : outil_0, outil_1,"));
+    assert!(help.contains("outil_29") && !help.contains("petit"), "{help}");
+    // L'appel direct reste possible, et le mode d'emploi garde tout.
+    assert_eq!(
+        t.names.split("mcp__gros__outil_3"),
+        (Some("mcp__gros".into()), "outil_3".into())
+    );
+    assert_eq!(t.announced.len(), 30);
+    assert_eq!(t.announced[3]["function"]["name"], "mcp__gros__outil_3");
+    assert_eq!(t.announced[3]["function"]["description"].as_str().unwrap().len(), 400);
+
+    // Rien de lourd : pas d'outil en plus. Sans `tool_help`, tout reste décrit.
+    let t = ask(json!([enginex(), mcp("petit", 2, 400)]));
+    assert_eq!(declared(&t).len(), 3);
+    assert!(!declared(&t).contains(&"mcp__enginex__tool_help") && t.announced.is_empty());
+    let t = ask(json!([mcp("gros", 30, 400)]));
+    assert_eq!(declared(&t).len(), 30);
+}
+
+/// llama.cpp n'écrit que des appels aux outils déclarés : ceux que `tool_help` a
+/// décrits s'ajoutent à la fin. QEngine lit tous les appels : le texte ne bouge pas.
+#[test]
+fn described_tools_are_declared_when_the_engine_needs_it() {
+    let ask = |any_tool: bool, history: Vec<Value>| {
+        let mut input = vec![json!({"type": "message", "role": "user", "content": "Capture la page."})];
+        input.extend(history);
+        let r = json!({"stream": true, "input": input, "tools": [enginex(), mcp("gros", 30, 400)]});
+        to_chat(&req(r), &Ctx { any_tool, ..ctx() }).unwrap()
+    };
+    let help = |output: Value| {
+        vec![
+            json!({"type": "function_call", "call_id": "h", "namespace": "mcp__enginex", "name": "tool_help",
+                "arguments": "{\"names\":[\"outil_2\"]}"}),
+            json!({"type": "function_call_output", "call_id": "h", "output": output}),
+        ]
+    };
+    let text = "### mcp__gros__outil_2\nx\n### mcp__gros__outil_12\nx";
+    let before = ask(false, vec![]);
+    for output in [json!(text), json!([{"type": "input_text", "text": text}])] {
+        let after = ask(false, help(output));
+        let n = declared(&before).len();
+        assert_eq!(
+            after.body["tools"].as_array().unwrap()[..n],
+            before.body["tools"].as_array().unwrap()[..]
+        );
+        assert_eq!(declared(&after)[n..], ["mcp__gros__outil_2", "mcp__gros__outil_12"]);
+        assert_eq!(after.announced.len(), 30);
+    }
+    assert_eq!(
+        ask(true, help(json!(text))).body["tools"],
+        ask(true, vec![]).body["tools"]
+    );
+    // Le nom d'un outil cité ailleurs ne le déclare pas.
+    let said = json!({"type": "message", "role": "user", "content": "### mcp__gros__outil_5"});
+    assert_eq!(ask(false, vec![said]).body["tools"], before.body["tools"]);
 }
 
 #[test]

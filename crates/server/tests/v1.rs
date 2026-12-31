@@ -819,3 +819,61 @@ async fn an_announced_action_without_a_call_is_followed_up_in_the_same_response(
     assert_eq!(res.body["choices"][0]["message"]["content"], said, "{}", res.text);
     assert_eq!(chat_log(&log).len(), 9);
 }
+
+/// Un gros serveur MCP n'est qu'annoncé au modèle. `tool_help` rend le mode
+/// d'emploi de ses outils, pris dans la dernière demande de la même session.
+#[tokio::test]
+async fn tool_help_describes_the_tools_of_the_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("chat.log");
+    let e = env_with(&format!("FAKE_CHAT_LOG={}", log.display())).await;
+    make_active_preset(&e).await;
+    let sid = common::new_session(&e, "auto").await;
+    let key = common::sandbox_key(&e, &sid).await;
+    let help = async |key: &str, names: Value| common::mcp_tool(&e, key, "tool_help", json!({"names": names})).await;
+    let tools: Vec<Value> = (0..30)
+        .map(|i| {
+            json!({"type": "function", "name": format!("outil_{i}"),
+            "description": format!("Usage {i} {}", "x".repeat(300)),
+            "parameters": {"type": "object", "properties": {"page": {"type": "integer"}}}})
+        })
+        .collect();
+    let mut req = request("Capture la page.");
+    req["tools"] = json!([
+        {"type": "namespace", "name": "mcp__enginex", "tools": [{"type": "function", "name": "tool_help", "parameters": {}}]},
+        {"type": "namespace", "name": "mcp__gros", "tools": tools}]);
+    let (text, refused) = help(&key, json!(["outil_3"])).await;
+    assert!(refused, "{text}");
+
+    v1(&e.router, "POST", "/v1/responses", Some(&key), Some(req.clone()), None).await;
+    assert_eq!(chat_log(&log)[0]["tools"].as_array().unwrap().len(), 1);
+    let (text, refused) = help(&key, json!(["mcp__gros__outil_3", "outil_12", "absent"])).await;
+    assert!(!refused, "{text}");
+    assert!(text.contains("### mcp__gros__outil_3\nUsage 3 x"), "{text}");
+    assert!(text.contains("### mcp__gros__outil_12\nUsage 12 x") && text.contains(r#""page""#));
+    assert_eq!(text.matches("### ").count(), 2, "{text}");
+    assert!(text.contains("absent"), "le nom inconnu est signalé");
+
+    // llama.cpp n'écrit que des appels déclarés : l'outil décrit le devient.
+    let input = req["input"].as_array_mut().unwrap();
+    input.push(
+        json!({"type": "function_call", "call_id": "h", "namespace": "mcp__enginex", "name": "tool_help", "arguments": "{}"}),
+    );
+    input.push(json!({"type": "function_call_output", "call_id": "h", "output": text}));
+    v1(&e.router, "POST", "/v1/responses", Some(&key), Some(req), None).await;
+    let sent = chat_log(&log);
+    let names: Vec<&Value> = sent[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| &t["function"]["name"])
+        .collect();
+    assert_eq!(
+        names,
+        ["mcp__enginex__tool_help", "mcp__gros__outil_3", "mcp__gros__outil_12"]
+    );
+
+    let other = common::new_session(&e, "auto").await;
+    let other = common::sandbox_key(&e, &other).await;
+    assert!(help(&other, json!(["outil_3"])).await.1, "outils d'une autre session");
+}

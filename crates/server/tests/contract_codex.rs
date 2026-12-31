@@ -735,6 +735,62 @@ async fn bridge_waits_for_slow_tools() {
     assert_eq!(tools[0], tools[1]);
 }
 
+const HEAVY_MCP: &str = r#"
+import json, sys
+tools = [{"name": f"sonde_{i}", "description": f"Sonde {i}. " + "Mode d'emploi. " * 30,
+          "inputSchema": {"type": "object", "properties": {"page": {"type": "integer"}}}} for i in range(40)]
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    p = m.get("params", {})
+    known = {
+        "initialize": {"protocolVersion": p.get("protocolVersion"), "capabilities": {"tools": {}},
+                       "serverInfo": {"name": "lourd", "version": "1"}},
+        "tools/list": {"tools": tools},
+        "tools/call": {"content": [{"type": "text", "text": f"{p.get('name')} lit la page {p.get('arguments', {}).get('page')}"}]},
+    }
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": known.get(m["method"], {})}), flush=True)
+"#;
+
+/// Un serveur MCP lourd n'est qu'annoncé au modèle ; il lit le mode d'emploi
+/// d'un outil puis l'appelle, et Codex l'exécute.
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_heavy_server_is_described_on_demand() {
+    let b = bridge_env("heavy", "", false).await;
+    let server = b._tmp.path().join("lourd.py");
+    std::fs::write(&server, HEAVY_MCP).unwrap();
+    let body = json!({"name": "lourd", "command": "python3", "args": [server]});
+    let r = b.e.send("POST", "/api/mcp-servers", body).await;
+    assert!(r.status.is_success(), "{}", r.text);
+    let sid = new_session(&b.e, "auto").await;
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Sonde la page 3").await;
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    let chat = std::fs::read_to_string(&b.chat_log).unwrap();
+    let sent: Vec<Value> = chat.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(sent.len(), 3, "{chat}");
+    let heavy = |v: &Value| -> Vec<String> {
+        let all = v["tools"].as_array().unwrap().iter();
+        all.map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .filter(|n| n.starts_with("mcp__lourd"))
+            .collect()
+    };
+    assert!(heavy(&sent[0]).is_empty(), "{:?}", heavy(&sent[0]));
+    let help = sent[0]["tools"].as_array().unwrap().iter();
+    let help = help
+        .map(|t| &t["function"])
+        .find(|f| f["name"] == "mcp__enginex__tool_help");
+    let help = help.expect("tool_help")["description"].as_str().unwrap();
+    assert!(help.contains("mcp__lourd__ : sonde_0, sonde_1,"), "{help}");
+    assert_eq!(heavy(&sent[1]), ["mcp__lourd__sonde_7"]);
+    let told = |v: &Value| v["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(told(&sent[1]).contains("Sonde 7. Mode d'emploi."), "{}", told(&sent[1]));
+    assert!(told(&sent[2]).contains("sonde_7 lit la page 3"), "{}", told(&sent[2]));
+}
+
 #[tokio::test]
 #[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
 async fn bridge_approval() {

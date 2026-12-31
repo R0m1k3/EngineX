@@ -58,6 +58,10 @@ pub fn package(p: &crate::presets::PresetRow) -> &str {
 pub fn bans_tool_calls(package: &str) -> bool {
     matches!(package, "qengine" | QWEN27 | venus::PACKAGE)
 }
+/// NemoChonk sur QEngine lit les appels à des outils qui ne sont pas déclarés.
+pub fn reads_any_call(package: &str) -> bool {
+    package == "qengine"
+}
 /// Gabarits qui écrivent l'effort de réflexion en tête du texte.
 pub fn effort_in_head(package: &str) -> bool {
     matches!(package, "qengine" | venus::PACKAGE)

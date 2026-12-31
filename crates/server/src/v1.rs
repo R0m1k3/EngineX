@@ -641,6 +641,7 @@ pub async fn responses(
         think: p.as_ref().map(|p| think(&state, p)).unwrap_or_default(),
         kept_tools: p.as_ref().map(|p| kept_tools(&state, p, &body)).unwrap_or_default(),
         window: p.as_ref().map(|p| window(&state, p)).unwrap_or_default(),
+        any_tool: p.as_ref().is_some_and(|p| crate::native::reads_any_call(&p.package)),
     };
     let translated = match enginex_oai::parse_and_translate(&body, &ctx(&preset)) {
         Ok(t) => t,
@@ -655,6 +656,14 @@ pub async fn responses(
     if !translated.dropped.is_empty() {
         tracing::warn!("/v1/responses : éléments ou outils ignorés {:?}", translated.dropped);
     }
+    let session = caller.as_ref().and_then(|c| {
+        let sid = c.name.strip_prefix("sandbox:").filter(|_| c.internal);
+        sid.map(str::to_string)
+    });
+    if let Some(sid) = &session {
+        let mut announced = state.0.announced.lock().expect("outils annoncés");
+        announced.remember(sid, translated.announced);
+    }
     let (tx, rx) = mpsc::channel(64);
     let mut tr = Translator::new(random_id("resp"), p.name.clone(), translated.names, Box::new(random_id))
         .with_created_at(now().max(0) as u64);
@@ -665,12 +674,7 @@ pub async fn responses(
         started,
         dropped: translated.dropped,
         cpu0: llama_cpu(&state),
-        session: caller.as_ref().and_then(|c| {
-            c.name
-                .strip_prefix("sandbox:")
-                .filter(|_| c.internal)
-                .map(str::to_string)
-        }),
+        session,
     };
     tokio::spawn(async move {
         let mut outcome = None;
@@ -772,6 +776,7 @@ async fn relay_served(
                 think: think(state, &p),
                 kept_tools: kept_tools(state, &p, raw),
                 window: window(state, &p),
+                any_tool: crate::native::reads_any_call(&p.package),
             };
             match enginex_oai::parse_and_translate(raw, &ctx) {
                 Ok(t) => t.body,

@@ -791,3 +791,33 @@ async fn a_conversation_that_fits_keeps_its_text() {
     let (before, after) = (steps(3).await, steps(4).await);
     assert_eq!(before[..], after[..before.len()]);
 }
+
+/// NemoChonk lit tous les appels : un outil décrit en cours de route n'entre pas
+/// dans la liste qui ouvre le texte, la conversation n'est pas relue.
+#[tokio::test]
+async fn a_described_tool_leaves_the_text_alone_on_nemochonk() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    n.e.until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+        .await;
+    let key = common::new_key(&n.e, "codex").await;
+    let heavy: Vec<serde_json::Value> = (0..30)
+        .map(|i| json!({"type":"function","name":format!("outil_{i}"),"description":"x".repeat(300),"parameters":{}}))
+        .collect();
+    let tools = json!([
+        {"type":"namespace","name":"mcp__enginex","tools":[{"type":"function","name":"tool_help","parameters":{}}]},
+        {"type":"namespace","name":"mcp__gros","tools":heavy}]);
+    let mut input = vec![json!({"type":"message","role":"user","content":"Capture la page."})];
+    let ask = async |input: &[serde_json::Value]| {
+        n.respond(&key, json!({"model":"x","stream":true,"tools":tools,"input":input}))
+            .await["tools"]
+            .clone()
+    };
+    let before = ask(&input).await;
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    input.push(
+        json!({"type":"function_call","call_id":"h","namespace":"mcp__enginex","name":"tool_help","arguments":"{}"}),
+    );
+    input.push(json!({"type":"function_call_output","call_id":"h","output":"### mcp__gros__outil_3\nx"}));
+    assert_eq!(ask(&input).await, before);
+}

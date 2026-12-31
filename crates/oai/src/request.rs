@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use enginex_hub::sampling::Sampling;
 use serde_json::{Map, Value, json};
 
+use crate::catalog;
 use crate::history;
 use crate::names::NameMap;
 use crate::sampling;
@@ -30,6 +31,8 @@ pub struct Ctx {
     /// Taille du contexte en jetons ; 0 = inconnue, l'historique s'allège alors
     /// à chaque étape.
     pub window: u64,
+    /// Le moteur lit les appels à des outils qu'on ne lui a pas déclarés.
+    pub any_tool: bool,
 }
 
 /// L'historique s'allège au-delà de cette part du contexte (en centièmes)…
@@ -158,6 +161,8 @@ pub struct Translated {
     pub names: NameMap,
     /// Éléments et outils ignorés (`item:web_search_call`, `tool:web_search`).
     pub dropped: BTreeMap<String, usize>,
+    /// Outils annoncés par leur nom seulement, avec leur description complète.
+    pub announced: Vec<Value>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -700,13 +705,14 @@ impl<'a> Builder<'a> {
         json!({"type": "function", "function": f})
     }
 
-    fn tools(&mut self, tools: &[Value]) -> Vec<Value> {
+    /// Outils de la demande, avec le serveur MCP de chacun.
+    fn tools(&mut self, tools: &[Value]) -> Vec<(Option<String>, Value)> {
         let mut out = Vec::new();
         for t in tools {
             match str_field(t, "type").unwrap_or("") {
                 "function" => {
                     let flat = self.names.insert(None, str_field(t, "name").unwrap_or(""));
-                    out.push(self.tool(flat, t));
+                    out.push((None, self.tool(flat, t)));
                 }
                 "namespace" => {
                     let ns = str_field(t, "name").unwrap_or("").to_string();
@@ -718,7 +724,7 @@ impl<'a> Builder<'a> {
                     {
                         if str_field(sub, "type") == Some("function") {
                             let flat = self.names.insert(Some(&ns), str_field(sub, "name").unwrap_or(""));
-                            out.push(self.tool(flat, sub));
+                            out.push((Some(ns.clone()), self.tool(flat, sub)));
                         } else {
                             self.drop(format!("tool:{}", str_field(sub, "type").unwrap_or("?")));
                         }
@@ -762,7 +768,11 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
     // Le texte du résumé commence alors comme celui de la conversation : le
     // moteur reprend son cache et ne lit que la consigne.
     let same_head = summary && req.tools.is_empty() && !ctx.kept_tools.is_empty();
-    let tools = b.tools(if same_head { &ctx.kept_tools } else { &req.tools });
+    let all = b.tools(if same_head { &ctx.kept_tools } else { &req.tools });
+    let (mut tools, announced) = catalog::announce(all);
+    if !ctx.any_tool {
+        tools.extend(catalog::described(&req.input, &announced));
+    }
     if let Some(i) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
         b.head.push(i.to_string());
     }
@@ -835,6 +845,7 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
         body,
         names: b.names,
         dropped: b.dropped,
+        announced,
     })
 }
 

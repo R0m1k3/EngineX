@@ -55,6 +55,7 @@ pub mod state;
 pub mod stores;
 pub mod system;
 pub mod terminal;
+mod toolhelp;
 mod trials;
 pub mod v1;
 pub mod vault;

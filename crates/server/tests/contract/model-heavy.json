@@ -1,0 +1,23 @@
+[
+  {
+    "tool_calls": [
+      {
+        "name": "mcp__enginex__tool_help",
+        "arguments": "{\"names\": [\"sonde_7\"]}",
+        "id": "call_aide"
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "mcp__lourd__sonde_7",
+        "arguments": "{\"page\": 3}",
+        "id": "call_sonde"
+      }
+    ]
+  },
+  {
+    "content": "Fini."
+  }
+]
