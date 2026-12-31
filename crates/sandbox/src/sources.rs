@@ -8,9 +8,17 @@
 //! peut être remplacé juste avant que Docker ne le monte, le conteneur compare
 //! ce qu'il voit avant de lancer sa commande ([`checked`]).
 
-use std::{fs::File, os::fd::OwnedFd, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs::File,
+    io,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
+    path::Path,
+};
 
-use crate::beneath::{open_beneath, open_root};
+use crate::{
+    Bind,
+    beneath::{open_beneath, open_root},
+};
 
 /// Code de sortie d'un conteneur dont un montage n'est pas le bon.
 pub const WRONG_MOUNT: i32 = 97;
@@ -50,6 +58,19 @@ fn open(root: &OwnedFd, data_dir: &Path, p: &Path) -> anyhow::Result<OwnedFd> {
         Some(libc::ELOOP) => anyhow::anyhow!("dossier {rel} refusé : un lien symbolique est sur son chemin"),
         _ => anyhow::anyhow!("dossier {rel} : {e}"),
     })
+}
+
+/// Les dossiers d'un conteneur d'aide, avec de quoi les comparer : un dossier
+/// seul reçoit pour témoin un dossier vide, qu'aucune sandbox ne voit. (Ce
+/// chemin est de ceux que le relais Docker laisse monter.)
+pub fn with_witness(data_dir: &Path, binds: &[Bind]) -> io::Result<Vec<Bind>> {
+    let mut all = binds.to_vec();
+    if all.len() == 1 {
+        let witness = data_dir.join("sessions/.temoin/run");
+        std::fs::create_dir_all(&witness)?;
+        all.push((witness, "WITNESS", false));
+    }
+    Ok(all)
 }
 
 /// `script` précédé du contrôle des montages, donnés en arguments

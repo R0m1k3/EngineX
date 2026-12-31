@@ -70,6 +70,10 @@ pub enum Progress {
     Starting,
 }
 
+/// Dossier d'un conteneur d'aide : chemin vu par EngineX, variable
+/// d'environnement, écriture permise.
+pub type Bind = (PathBuf, &'static str, bool);
+
 /// Conteneur d'aide : un script `sh -c` fixe, qui ne voit que les dossiers de
 /// `binds` (voir `spec::helper_spec`). Sans réseau sauf `network` (fetch et
 /// push de la page Git, dans un dépôt nu propre au conteneur).
@@ -77,11 +81,10 @@ pub enum Progress {
 pub struct HelperSpec {
     pub session_id: String,
     pub owner: String,
-    /// (chemin vu par EngineX, variable d'environnement, écriture permise).
-    /// Docker monte le dossier sous `/mnt/<variable en minuscules>` ; le
+    /// Docker monte chaque dossier sous `/mnt/<variable en minuscules>` ; le
     /// backend local passe le chemin tel quel. La variable donne le chemin au
     /// script.
-    pub binds: Vec<(PathBuf, &'static str, bool)>,
+    pub binds: Vec<Bind>,
     pub script: &'static str,
     pub env: Vec<(String, String)>,
     /// Réseau des sandboxes au lieu de `none`.

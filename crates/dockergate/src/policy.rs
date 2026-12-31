@@ -451,6 +451,8 @@ mod tests {
             "sessions/0123456789abcdef/run",
             "sessions/0123456789abcdef/attachments",
             "sessions/0123456789abcdef/work",
+            // Témoin d'un dossier monté seul (`enginex_sandbox::sources::with_witness`).
+            "sessions/.temoin/run",
             "cache/site",
             "snapshots/topic-7.git",
         ] {

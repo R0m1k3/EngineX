@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 
 use crate::{
     HELPER_STDOUT_MAX, Handle, HelperOutcome, HelperSpec, OUTPUT_TOO_LARGE, Owned, Progress, Spec,
-    sources::Sources,
+    sources::{Sources, with_witness},
     spec::{
         ATTACHMENTS, DockerOpts, LISTEN_PORT, WORKDIR, compared, container_name, container_spec, helper_name,
         helper_spec,
@@ -246,8 +246,10 @@ impl Docker {
         use tokio::time::{Duration, timeout as bounded};
         bounded(Duration::from_secs(300), self.ensure_image(&|_| {})).await??;
         let name = helper_name(&spec.session_id, &suffix());
+        let mut spec = spec.clone();
+        spec.binds = with_witness(&self.opts.data_dir, &spec.binds)?;
         let sources = Sources::open(&self.opts.data_dir, spec.binds.iter().map(|(p, ..)| p.as_path()))?;
-        let body = helper_spec(spec, &self.opts, &sources.ids)?;
+        let body = helper_spec(&spec, &self.opts, &sources.ids)?;
         let result = async {
             bounded(
                 Duration::from_secs(30),
