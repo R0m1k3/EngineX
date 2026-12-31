@@ -38,6 +38,11 @@ UI Svelte 5 (`web/`, embarquée dans le binaire), image Docker basée sur `ghcr.
   sandboxes ne démarrent plus. Il ne transmet que ce qu'il a contrôlé, réécrit (`Policy::check` rend le corps).
   Les dossiers montés passent par `sources::Sources` (ouverts sans suivre de lien) et le conteneur les compare avant
   sa commande (`sources::checked`) : une session peut remplacer le dossier d'une autre par un lien.
+- Réseau local des sandboxes : la spec demande la coupure (`Spec.lan`, étiquettes `enginex.lan` et `enginex.lan-allow`),
+  le relais la fait (`dockergate::lan`, `netcut`) par un conteneur bref, seul à avoir NET_ADMIN ; la sandbox n'est
+  annoncée démarrée qu'ensuite. Une adresse que l'utilisateur donne ailleurs pour ses sessions s'ajoute à `lan::plan`.
+- Le relais n'est pas mis à jour avec l'application : EngineX doit marcher avec un relais plus ancien, et dire ce qui
+  manque (`lan::relay_cuts`).
 - Secrets du coffre : ils ne sortent que par `vault::env_for` (environnement d'une sandbox) et `vault::all_values`
   (masquage). Tout texte venant de Codex passe par le masqueur avant d'être stocké, diffusé ou envoyé au modèle.
 - Notifications et requêtes de Codex : seules celles de `enginex_codex::types::WHITELIST` et `SERVER_REQUESTS` sont

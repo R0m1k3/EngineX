@@ -33,6 +33,7 @@ pub mod forge;
 pub mod git;
 mod heads;
 mod lab;
+pub mod lan;
 pub mod launcher;
 pub mod limiter;
 pub mod mask;

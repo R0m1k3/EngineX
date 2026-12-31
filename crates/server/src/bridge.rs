@@ -1360,7 +1360,7 @@ impl Hub {
             Ok(None) => return Err("aucun preset actif".into()),
             Err(e) => return Err(e.message),
         };
-        let label = sandboxes::preset_label(&active);
+        let label = sandboxes::preset_label(state, &active).await;
         let restart = {
             let st = self.st.lock().expect("verrou");
             match &st.conn {
@@ -1372,7 +1372,10 @@ impl Hub {
             }
         };
         if restart {
-            self.set_sandbox("restarting", Some("redémarrage de la sandbox (nouveau modèle)".into()));
+            self.set_sandbox(
+                "restarting",
+                Some("redémarrage de la sandbox (modèle ou réglage changé)".into()),
+            );
             let conn = {
                 let mut st = self.st.lock().expect("verrou");
                 st.generation += 1;
@@ -1453,6 +1456,10 @@ impl Hub {
                     (crate::memory::bench_instructions(state, skills).await, String::new())
                 } else {
                     let (mut text, sha) = crate::memory::instructions(state, &topic.project_slug, &topic.slug).await;
+                    if sandboxes::lan_cut(state, &self.id) {
+                        text.push_str("\n\n");
+                        text.push_str(crate::lan::INSTRUCTIONS);
+                    }
                     if sessions::attended(state, &self.id).await.map_err(|e| e.to_string())? {
                         text.push_str("\n\n");
                         text.push_str(crate::verify::ASK_INSTRUCTIONS);

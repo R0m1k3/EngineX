@@ -49,6 +49,9 @@ async fn context(state: &AppState, row: &SessionRow, text: &str, ctx: u64) -> Re
         lines = thread(budget / 2);
     }
     let mut task = format!("{}\n\n", crate::verify::WORK_RULES);
+    if sandboxes::lan_cut(state, &row.id) {
+        task.push_str(&format!("{}\n\n", crate::lan::INSTRUCTIONS));
+    }
     if !memory.is_empty() {
         task.push_str(&format!("Mémoire du projet en lecture seule\n{memory}\n\n"));
     }

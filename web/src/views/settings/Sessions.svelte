@@ -3,6 +3,7 @@
   import Button from '../../lib/ui/Button.svelte';
   import Select from '../../lib/ui/Select.svelte';
   import Input from '../../lib/ui/Input.svelte';
+  import Textarea from '../../lib/ui/Textarea.svelte';
   import Switch from '../../lib/ui/Switch.svelte';
   import StatusDot from '../../lib/ui/StatusDot.svelte';
   import { toast } from '../../lib/ui/toast.svelte';
@@ -25,6 +26,8 @@
   let gitName = $state('');
   let gitEmail = $state('');
   let diskPct = $state(90);
+  let lanCut = $state(true);
+  let lanAllow = $state('');
   let error = $state('');
 
   async function load() {
@@ -41,6 +44,8 @@
       gitName = s.git_name ?? '';
       gitEmail = s.git_email ?? '';
       diskPct = s.disk_alert_pct ?? 90;
+      lanCut = s.lan_cut ?? true;
+      lanAllow = (s.lan_allow ?? []).join('\n');
       status = await sandboxStatus();
       error = '';
     } catch (e) {
@@ -65,10 +70,14 @@
         git_name: gitName.trim() || undefined,
         git_email: gitEmail.trim() || undefined,
         disk_alert_pct: diskPct,
+        lan_cut: lanCut,
+        lan_allow: lanAllow.split(/[\s,;]+/),
       });
       idle = s.idle_minutes;
       max = s.max;
+      lanAllow = (s.lan_allow ?? []).join('\n');
       toast('Réglages des sessions enregistrés.', 'ok');
+      status = await sandboxStatus();
     } catch (err) {
       error = message(err);
     } finally {
@@ -117,6 +126,25 @@
       <Input label="Sandboxes actives en même temps" hint="1 à 10" type="number" min="1" max="10" bind:value={max} required />
     </div>
   </Section>
+
+  {#if status?.backend !== 'local'}
+    <Section title="Réseau local" text="Les sessions gardent Internet, mais n’atteignent plus votre box, votre NAS ni la machine d’EngineX.">
+      <Switch bind:checked={lanCut}>Couper le réseau local</Switch>
+      {#if lanCut}
+        {#if status?.lan.error}<Note tone="warn">Pas encore coupé : {status.lan.error}.</Note>{/if}
+        <Textarea
+          label="Adresses permises"
+          hint="Une par ligne : 192.168.1.20, 192.168.1.20:5432, 192.168.1.0/24 ou nas.lan"
+          bind:value={lanAllow}
+          rows={3}
+          mono
+          spellcheck={false}
+        />
+        <p class="small muted">Les adresses déjà données à EngineX restent ouvertes : serveurs MCP, et adresses du Coffre (base de données, Gitea…).
+          Un changement s’applique au message suivant.</p>
+      {/if}
+    </Section>
+  {/if}
 
   <Section title="Vérification" text="EngineX vérifie les fichiers modifiés et renvoie les échecs au harnais.">
     <Switch bind:checked={verifyOn}>Vérifier après chaque tour qui change des fichiers</Switch>

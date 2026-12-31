@@ -44,6 +44,8 @@
   },
   "Image": "ghcr.io/r0m1k3/enginex-devbox:latest",
   "Labels": {
+    "enginex.lan": "cut",
+    "enginex.lan-allow": "192.168.1.20:5432,nas.lan",
     "enginex.owner": "instance-1",
     "enginex.preset": "4:1795000000:deadbeef",
     "enginex.session": "0123456789abcdef"

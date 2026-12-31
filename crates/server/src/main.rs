@@ -27,6 +27,7 @@ async fn main() -> anyhow::Result<()> {
         "reset-password" => reset_password().await,
         "restore" => restore(std::env::args().nth(2)).await,
         "dockergate" => enginex_dockergate::serve(enginex_dockergate::Config::from_env()?).await,
+        "lan-cut" => enginex_dockergate::netcut::run(std::env::args().skip(2)),
         other => anyhow::bail!("commande inconnue : {other} (serve | reset-password | restore | dockergate)"),
     }
 }

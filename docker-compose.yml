@@ -79,6 +79,8 @@ services:
   # qu'EngineX fait (créer, démarrer, supprimer ses sandboxes, tirer la devbox)
   # et relit chaque création : ni conteneur privilégié, ni capacité ajoutée,
   # ni montage hors du dossier de données, ni autre image, ni autre réseau.
+  # Il coupe aussi le réseau local aux sandboxes (Paramètres → Sessions), par un
+  # conteneur de sa propre image qui ne vit qu'un instant.
   # Sur un réseau interne que les sandboxes ne joignent pas. root : le socket
   # Docker de l'hôte n'est lisible que par root.
   docker-proxy:
@@ -155,7 +157,8 @@ configs:
           - json
 
 networks:
-  # Réseau des sandboxes (Internet ouvert) ; nom fixe, utilisé par EngineX.
+  # Réseau des sandboxes (Internet ouvert, réseau local coupé par le relais) ;
+  # nom fixe, utilisé par EngineX.
   enginex-sandbox:
     name: enginex-sandbox
   enginex-docker:

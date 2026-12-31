@@ -1,63 +1,28 @@
 //! Le relais devant un faux Docker (socket Unix) : ce qui passe arrive tel
 //! quel, ce qui est refusé n'arrive jamais.
 
-use std::sync::{Arc, Mutex};
+mod common;
 
-use axum::{Router, extract::Request, response::IntoResponse};
-use enginex_dockergate::{Config, router};
+use common::{Seen, fake_docker, gate};
 use serde_json::{Value, json};
 
-type Seen = Arc<Mutex<Vec<String>>>;
-
-async fn fake_docker(dir: &std::path::Path, seen: Seen) -> std::path::PathBuf {
-    let sock = dir.join("docker.sock");
-    let l = tokio::net::UnixListener::bind(&sock).unwrap();
-    let app = Router::new().fallback(move |req: Request| {
-        let seen = seen.clone();
-        async move {
-            let line = format!("{} {}", req.method(), req.uri());
-            let path = req.uri().path().to_string();
-            let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
-            seen.lock()
-                .unwrap()
-                .push(format!("{line} {}", String::from_utf8_lossy(&body)));
-            if path.ends_with("/containers/enginex/json") || path.ends_with("/containers/abcdef012345/json") {
-                return axum::Json(json!({
-                    "Id": format!("abcdef012345{}", "0".repeat(52)),
-                    "Config": {"Hostname": "abcdef012345"},
-                    "Mounts": [{"Destination": "/data", "Source": "/mnt/user/appdata/enginex"}],
-                }))
-                .into_response();
-            }
-            if path.ends_with("/containers/create") {
-                let v: Value = serde_json::from_slice(&body).unwrap();
-                return (
-                    axum::http::StatusCode::CREATED,
-                    axum::Json(json!({"Id": "c1", "image": v["Image"]})),
-                )
-                    .into_response();
-            }
-            axum::Json(json!({"ok": true})).into_response()
-        }
-    });
-    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    sock
-}
-
-async fn gate(sock: std::path::PathBuf) -> String {
-    let cfg = Config {
-        bind: "127.0.0.1:0".parse().unwrap(),
-        socket: sock,
-        host_data: None,
-        app: "enginex".into(),
-        data_dest: "/data".into(),
-        images: vec!["ghcr.io/r0m1k3/enginex-devbox:latest".into()],
-        networks: vec!["enginex-sandbox".into()],
-    };
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(l, router(cfg)).await.unwrap() });
-    format!("http://{addr}")
+/// Faux Docker : le conteneur d'EngineX, et une création acceptée.
+fn answer(_: &str, path: &str, body: &[u8]) -> (u16, Value) {
+    if path.ends_with("/containers/enginex/json") || path.ends_with("/containers/abcdef012345/json") {
+        return (
+            200,
+            json!({
+                "Id": format!("abcdef012345{}", "0".repeat(52)),
+                "Config": {"Hostname": "abcdef012345"},
+                "Mounts": [{"Destination": "/data", "Source": "/mnt/user/appdata/enginex"}],
+            }),
+        );
+    }
+    if path.ends_with("/containers/create") {
+        let v: Value = serde_json::from_slice(body).unwrap();
+        return (201, json!({"Id": "c1", "image": v["Image"]}));
+    }
+    (200, json!({"ok": true}))
 }
 
 fn spec() -> Value {
@@ -72,7 +37,7 @@ fn spec() -> Value {
 async fn sandboxes_pass_and_the_rest_never_reaches_docker() {
     let dir = tempfile::tempdir().unwrap();
     let seen: Seen = Default::default();
-    let base = gate(fake_docker(dir.path(), seen.clone()).await).await;
+    let base = gate(fake_docker(dir.path(), seen.clone(), answer), None).await;
     let http = reqwest::Client::new();
     let create = |name: &'static str, body: Value| {
         let (http, base) = (http.clone(), base.clone());
@@ -156,7 +121,7 @@ async fn sandboxes_pass_and_the_rest_never_reaches_docker() {
 async fn docker_receives_only_what_was_checked() {
     let dir = tempfile::tempdir().unwrap();
     let seen: Seen = Default::default();
-    let base = gate(fake_docker(dir.path(), seen.clone()).await).await;
+    let base = gate(fake_docker(dir.path(), seen.clone(), answer), None).await;
     let post = async |path: &str, body: String| {
         let r = reqwest::Client::new().post(format!("{base}{path}"));
         let r = r.header("content-type", "application/json").body(body);

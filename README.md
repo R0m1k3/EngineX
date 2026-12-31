@@ -348,13 +348,30 @@ donc chaque demande :
   sauvegardes ;
 - Docker reçoit la demande réécrite d'après ce qui a été contrôlé, jamais le texte d'origine.
 
-Le relais est sur un réseau interne que les sandboxes ne voient pas. Les sandboxes ont accès à Internet (et au réseau
-local) et joignent EngineX par `http://enginex:8090/v1`. Elles tournent en uid 1000, sans privilèges ni capacités,
-avec 8 Go de mémoire au plus, sans swap, et sur les cœurs de la machine moins 2 (`ENGINEX_SANDBOX_CPUS`) pour qu'un
-build ne prenne pas le processeur au modèle. Les sessions d'un même projet partagent le dossier `/cache`.
+Le relais est sur un réseau interne que les sandboxes ne voient pas. Les sandboxes ont accès à Internet, pas au réseau
+local (voir plus bas), et joignent EngineX par `http://enginex:8090/v1`. Elles tournent en uid 1000, sans privilèges ni
+capacités, avec 8 Go de mémoire au plus, sans swap, et sur les cœurs de la machine moins 2 (`ENGINEX_SANDBOX_CPUS`)
+pour qu'un build ne prenne pas le processeur au modèle. Les sessions d'un même projet partagent le dossier `/cache`.
 
 Docker attend des chemins de l'hôte. EngineX lit donc le montage de son propre conteneur pour savoir où se trouve
 `/data` sur l'hôte. Si la détection échoue, donnez ce chemin avec `ENGINEX_HOST_DATA`.
+
+### Réseau local des sessions
+
+Une sandbox n'atteint ni la box, ni le NAS, ni la machine hôte et ses autres conteneurs : une page web ou un paquet
+piégé lu par le modèle ne peut pas passer par elle pour toucher vos appareils. Paramètres → Sessions → Réseau local
+permet d'ajouter des adresses (`192.168.1.20`, `192.168.1.20:5432`, `192.168.1.0/24`, `nas.lan`) ou de tout rouvrir ; le
+changement s'applique au message suivant.
+
+Restent ouverts sans rien régler : EngineX, les serveurs MCP, et les adresses du Coffre données à la session
+(`GITEA_URL`, une base `postgres://…`). Le DNS (port 53) passe partout. L'IPv6 est coupé en entier, car rien n'y
+distingue un appareil de la maison d'Internet, qui reste joint en IPv4.
+
+La coupure est faite par le relais Docker. Au démarrage d'une sandbox, il lance un instant un conteneur de sa propre
+image (`enginex-cut-*`, seul à avoir la capacité NET_ADMIN), qui pose des règles de routage dans le réseau de la
+sandbox ; EngineX ne s'y connecte qu'ensuite. Si la coupure échoue, la sandbox est arrêtée et la session dit pourquoi.
+Un relais plus ancien ne sait pas couper : les sessions marchent comme avant, et une notification demande de mettre
+le conteneur `docker-proxy` à jour.
 
 ## Tableau de bord et notifications
 
@@ -520,7 +537,8 @@ jour automatique est active par défaut et s'applique quand aucun tour ne tourne
 - Une image plus récente l'emporte toujours sur les versions de `<data>/app`.
 - **dockergate** (le conteneur `docker-proxy`) n'est pas mis à jour ainsi. Quand dockergate ou le Dockerfile changent,
   la release l'indique par `min_image_build` : mettez alors le conteneur à jour (nouvelle image), la mise à jour
-  de l'application reste refusée tant que l'image est plus ancienne.
+  de l'application reste refusée tant que l'image est plus ancienne. Si l'application marche encore avec l'ancien
+  relais, une notification dit seulement ce qui manque.
 
 Variables : `ENGINEX_APP_REPO` (dépôt des releases, défaut `R0m1k3/EngineX`) et `ENGINEX_LAUNCHER` (binaire de
 l'image, défaut `/usr/local/bin/enginex`).
@@ -598,6 +616,7 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | `ENGINEX_GATE_BIND` | `0.0.0.0:2375` | relais Docker (`enginex dockergate`) : adresse d'écoute |
 | `ENGINEX_GATE_SOCKET` | `/var/run/docker.sock` | relais Docker : socket de l'hôte |
 | `ENGINEX_GATE_APP` | `enginex` | relais Docker : nom du conteneur d'EngineX (pour trouver `/data` sur l'hôte) |
+| `ENGINEX_GATE_IMAGE` | celle de son conteneur | relais Docker : image du conteneur qui coupe le réseau local (avec `/usr/local/bin/enginex`) |
 | `ENGINEX_DEVBOX_IMAGE` | `ghcr.io/r0m1k3/enginex-devbox:latest` | image des sandboxes |
 | `ENGINEX_SANDBOX_NETWORK` | `enginex-sandbox` | réseau Docker des sandboxes |
 | `ENGINEX_SANDBOX_API_URL` | `http://enginex:8090/v1` | adresse d'EngineX vue depuis une sandbox |

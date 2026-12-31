@@ -76,11 +76,15 @@ pub fn container_spec(spec: &Spec, opts: &DockerOpts, ids: &[String]) -> anyhow:
     ];
     let mut env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     env.push(format!("CODEX_HOME={CODEX_HOME}"));
-    let labels = HashMap::from([
+    let mut labels = HashMap::from([
         ("enginex.session".to_string(), spec.session_id.clone()),
         ("enginex.owner".to_string(), spec.owner.clone()),
         ("enginex.preset".to_string(), spec.preset.clone()),
     ]);
+    if let Some(allow) = &spec.lan {
+        labels.insert("enginex.lan".into(), "cut".into());
+        labels.insert("enginex.lan-allow".into(), allow.join(","));
+    }
     Ok(ContainerCreateBody {
         image: Some(opts.image.clone()),
         user: Some("1000:1000".into()),

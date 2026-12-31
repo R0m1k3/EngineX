@@ -37,6 +37,9 @@ pub struct Spec {
     pub mounts: Mounts,
     /// Variables d'environnement (secrets, clé d'API, extras).
     pub env: Vec<(String, String)>,
+    /// Réseau local coupé, sauf ces adresses (`None` : ouvert). Fait par le
+    /// relais Docker, à qui les labels `enginex.lan…` le demandent.
+    pub lan: Option<Vec<String>>,
 }
 
 /// Sandbox démarrée.

@@ -440,6 +440,77 @@ async fn a_work_folder_replaced_by_a_link_is_never_mounted() {
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "dossier monté");
 }
 
+/// Le réseau local, ouvert puis coupé, vu d'une vraie sandbox : une autre adresse privée de
+/// l'hôte répond d'abord, puis seulement là où c'est permis. EngineX reste joint. (Ici il
+/// tourne hors de Docker : la passerelle reste ouverte, ce qu'elle n'est pas en production.)
+#[tokio::test]
+#[ignore = "lancé par la CI (job sandbox-e2e, ENGINEX_TEST_DOCKER=1)"]
+async fn the_local_network_is_cut_in_a_real_docker_sandbox() {
+    let (e, port, chat_log, _tmp) = docker_env("model-e2e").await;
+    // Là où l'hôte a l'IPv6 (la CI, où le réseau des sandboxes l'a aussi), sa passerelle également.
+    let v6 = std::path::Path::new("/proc/net/if_inet6").exists();
+    let device = async || {
+        let any = if v6 { "[::]:0" } else { "0.0.0.0:0" };
+        let l = tokio::net::TcpListener::bind(any).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let app = axum::Router::new().fallback(|| async { "appareil" });
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        port
+    };
+    let (closed, allowed) = (device().await, device().await);
+    let sid = new_session(&e, "auto").await;
+    let base = format!("http://127.0.0.1:{port}");
+    let codes = async |want: &str| {
+        let path = format!("/api/sessions/{sid}/terminal");
+        let mut ws = ws_connect(&base, &e.cookie, &path, Some(&base))
+            .await
+            .expect("terminal");
+        let host = "host.docker.internal";
+        let mut urls = format!("{host}:{closed} {host}:{allowed} {host}:{port}/api/health");
+        if v6 {
+            let gateway = "g=$(awk '$2==\"00\" && $5!~/^0+$/ {print $5; exit}' /proc/net/ipv6_route \
+                           | sed 's/..../&:/g; s/:$//')\n";
+            term_write(&mut ws, gateway).await;
+            urls = format!("[$g]:{closed} {urls}");
+        }
+        let curl = "curl -g -s -m 5 -o /dev/null -w '%{http_code} '";
+        term_write(
+            &mut ws,
+            &format!("r=$(for u in {urls}; do {curl} http://$u; done)\necho \"codes $r\"\n"),
+        )
+        .await;
+        let want = if v6 {
+            format!("{} {want}", &want[..3])
+        } else {
+            want.into()
+        };
+        term_read_until(&mut ws, &mut String::new(), &format!("codes {want}")).await;
+    };
+
+    let set = async |v: Value| {
+        let r = e.send("PUT", "/api/settings/sessions", v).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        e.get("/api/sandbox/status").await.body["lan"].clone()
+    };
+    assert_eq!(
+        set(json!({"lan_cut": false})).await,
+        json!({"cut": false, "error": null})
+    );
+    codes("200 200 200").await;
+    // La même session, relancée par le changement de réglage.
+    let allow = format!("host.docker.internal:{allowed}");
+    let lan = set(json!({"lan_cut": true, "lan_allow": [allow]})).await;
+    assert_eq!(lan, json!({"cut": true, "error": null}));
+    codes("000 200 200").await;
+    // Le modèle le sait : il n'insiste pas et dit quoi régler.
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "Écris ok.txt").await;
+    let t = until_long(&mut ev, "turn_stored", 300).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    let chat = std::fs::read_to_string(&chat_log).unwrap();
+    assert!(chat.contains("Adresses permises"), "{chat}");
+}
+
 #[tokio::test]
 #[ignore = "lancé par la CI (job sandbox-e2e, ENGINEX_TEST_DOCKER=1)"]
 async fn wrong_host_data_is_refused_before_any_sandbox() {

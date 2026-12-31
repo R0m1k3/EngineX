@@ -290,8 +290,11 @@ mod tests {
     #[test]
     fn real_specs_pass() {
         let p = policy();
-        p.check_create("enginex-sbx-01234567", &fixture("container-spec.json"))
-            .unwrap();
+        let sandbox = fixture("container-spec.json");
+        p.check_create("enginex-sbx-01234567", &sandbox).unwrap();
+        // Et la coupure du réseau local qu'elle demande est comprise.
+        let allow = crate::lan::asked(&sandbox["Labels"]).unwrap().unwrap();
+        assert_eq!(allow, ["192.168.1.20:5432", "nas.lan"]);
         p.check_create("enginex-helper-01234567-snap", &fixture("helper-spec.json"))
             .unwrap();
         // Contrôle du dossier de l'hôte : tout `workspace`, en lecture.

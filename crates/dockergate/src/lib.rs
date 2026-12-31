@@ -10,12 +10,15 @@
 //!
 //! Lancé par `enginex dockergate` (même image qu'EngineX).
 
+pub mod lan;
+pub mod netcut;
 pub mod policy;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -34,6 +37,8 @@ use policy::Policy;
 
 /// Corps d'une requête au plus (une création de conteneur fait quelques Kio).
 const BODY_MAX: usize = 1 << 20;
+/// Durée au plus de la coupure du réseau local (0,3 s d'habitude).
+const CUT_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -48,6 +53,9 @@ pub struct Config {
     pub data_dest: String,
     pub images: Vec<String>,
     pub networks: Vec<String>,
+    /// Image du relais, pour le conteneur qui coupe le réseau local
+    /// (`ENGINEX_GATE_IMAGE`) ; sinon lue dans son propre conteneur.
+    pub image: Option<String>,
 }
 
 impl Config {
@@ -79,6 +87,7 @@ impl Config {
             data_dest: var("ENGINEX_DATA", "/data"),
             images: list(var("ENGINEX_DEVBOX_IMAGE", "ghcr.io/r0m1k3/enginex-devbox:latest")),
             networks: list(var("ENGINEX_SANDBOX_NETWORK", "enginex-sandbox")),
+            image: std::env::var("ENGINEX_GATE_IMAGE").ok().filter(|v| !v.is_empty()),
         })
     }
 }
@@ -115,25 +124,104 @@ async fn docker(
 }
 
 impl Gate {
-    /// Inspection du conteneur d'EngineX : identifiants et dossier de données.
-    async fn inspect_app(&self) -> Result<Value, String> {
+    /// Un appel du relais lui-même ; en cas de refus, le message de Docker.
+    async fn ask(&self, method: Method, path: &str, body: Option<Value>) -> Result<Bytes, String> {
+        let body = body.map(|v| v.to_string()).unwrap_or_default();
         let req = hyper::Request::builder()
-            .method(Method::GET)
-            .uri(format!("/containers/{}/json", self.cfg.app))
+            .method(method)
+            .uri(path)
             .header(header::HOST, "docker")
-            .body(Full::new(Bytes::new()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(body.into()))
             .map_err(|e| e.to_string())?;
         let res = docker(&self.cfg.socket, req).await?;
         let status = res.status();
         let body = res.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
-        if !status.is_success() {
-            return Err(format!("conteneur « {} » introuvable ({status})", self.cfg.app));
+        if status.is_success() {
+            return Ok(body);
         }
+        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+        Err(v["message"].as_str().map_or(status.to_string(), String::from))
+    }
+
+    async fn inspect(&self, id: &str) -> Result<Value, String> {
+        let body = self.ask(Method::GET, &format!("/containers/{id}/json"), None).await;
+        let body = body.map_err(|e| format!("conteneur « {id} » introuvable ({e})"))?;
         serde_json::from_slice(&body).map_err(|e| format!("inspection illisible : {e}"))
     }
 
+    /// Image du relais : celle de son conteneur, nommé par le hostname.
+    async fn own_image(&self) -> Result<String, String> {
+        if let Some(i) = &self.cfg.image {
+            return Ok(i.clone());
+        }
+        let name = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        let own = self.inspect(name.trim()).await;
+        own.ok()
+            .and_then(|v| v["Image"].as_str().map(String::from))
+            .ok_or_else(|| "image du relais inconnue : indiquez ENGINEX_GATE_IMAGE".into())
+    }
+
+    /// Démarre une sandbox. Si ses étiquettes le demandent, la réponse ne part
+    /// qu'une fois son réseau local coupé ; après un échec elle est arrêtée,
+    /// elle ne reste jamais ouverte sans qu'on le sache.
+    async fn start_sandbox(&self, name: &str, start: hyper::Request<Full<Bytes>>) -> Result<Response, String> {
+        let sandbox = self.inspect(name).await?;
+        let cut = match lan::asked(&sandbox["Config"]["Labels"])? {
+            Some(allow) => {
+                let id = sandbox["Id"].as_str().unwrap_or(name);
+                Some(lan::cut_spec(&self.own_image().await?, id, &allow))
+            }
+            None => None,
+        };
+        let res = docker(&self.cfg.socket, start).await?.map(Body::new).into_response();
+        let Some(spec) = cut.filter(|_| res.status().is_success()) else {
+            return Ok(res);
+        };
+        let done = tokio::time::timeout(CUT_LIMIT, self.cut_lan(name, spec)).await;
+        let Err(e) = done.unwrap_or_else(|_| Err("délai dépassé".into())) else {
+            return Ok(res);
+        };
+        // Arrêtée d'elle-même : son journal dit pourquoi, EngineX le lira.
+        if self.inspect(name).await.is_ok_and(|v| v["State"]["Running"] == false) {
+            return Ok(res);
+        }
+        let _ = self.ask(Method::POST, &format!("/containers/{name}/kill"), None).await;
+        Err(format!(
+            "réseau local non coupé, sandbox arrêtée (Paramètres → Sessions → Réseau local) : {e}"
+        ))
+    }
+
+    /// Lance le conteneur qui coupe, attend sa fin et le supprime.
+    async fn cut_lan(&self, sandbox: &str, spec: Value) -> Result<(), String> {
+        let name = sandbox.replacen("-sbx-", "-cut-", 1);
+        let remove = format!("/containers/{name}?force=true");
+        // Laissé par un arrêt brutal du relais.
+        let _ = self.ask(Method::DELETE, &remove, None).await;
+        let create = format!("/containers/create?name={name}");
+        self.ask(Method::POST, &create, Some(spec)).await?;
+        let run = async {
+            let call = async |method, what: &str| self.ask(method, &format!("/containers/{name}/{what}"), None).await;
+            call(Method::POST, "start").await?;
+            let end = call(Method::POST, "wait").await?;
+            let end: Value = serde_json::from_slice(&end).unwrap_or_default();
+            let log = call(Method::GET, "logs?stdout=true&stderr=true").await?;
+            let log = String::from_utf8_lossy(&log).trim().to_string();
+            if end["StatusCode"] != 0 {
+                return Err(format!("code {}, {log}", end["StatusCode"]));
+            }
+            if !log.is_empty() {
+                tracing::warn!("{sandbox} : {log}");
+            }
+            Ok(())
+        };
+        let run = run.await;
+        let _ = self.ask(Method::DELETE, &remove, None).await;
+        run
+    }
+
     async fn build_policy(&self) -> Result<Policy, String> {
-        let app = self.inspect_app().await;
+        let app = self.inspect(&self.cfg.app).await;
         let mut app_ids = vec![self.cfg.app.clone()];
         if let Ok(v) = &app {
             for id in [v["Id"].as_str(), v["Config"]["Hostname"].as_str()]
@@ -245,6 +333,13 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
     };
     let api = strip_version(&path);
     let method = parts.method.as_str();
+    // Question d'EngineX au relais, pas à Docker : sait-il couper le réseau local ?
+    if (method, api) == ("GET", "/enginex/lan") {
+        return match g.own_image().await {
+            Ok(_) => axum::Json(json!({ "cut": true })).into_response(),
+            Err(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &e),
+        };
+    }
     let mut policy = match g.policy(false).await {
         Ok(p) => p,
         Err(e) => return deny(StatusCode::SERVICE_UNAVAILABLE, &e),
@@ -281,6 +376,20 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
     let Ok(out) = out.header(header::HOST, "docker").body(Full::new(body.into())) else {
         return deny(StatusCode::BAD_REQUEST, "requête illisible");
     };
+    if method == "POST"
+        && let Some(name) = api.strip_prefix("/containers/").and_then(|a| a.strip_suffix("/start"))
+    {
+        // Tâche à part : elle va au bout même si EngineX s'arrête entre-temps.
+        let (g, name) = (g.clone(), name.to_string());
+        let started = tokio::spawn(async move { g.start_sandbox(&name, out).await }).await;
+        return match started.unwrap_or_else(|e| Err(e.to_string())) {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::error!("{api} : {e}");
+                deny(StatusCode::INTERNAL_SERVER_ERROR, &e)
+            }
+        };
+    }
     match docker(&g.cfg.socket, out).await {
         Ok(res) => res.map(Body::new).into_response(),
         Err(e) => deny(StatusCode::BAD_GATEWAY, &e),

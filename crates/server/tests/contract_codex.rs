@@ -222,6 +222,7 @@ async fn as_env(scenario: &str, fake_env: &str, vision: bool) -> AsEnv {
         preset: format!("{preset_id}:0"),
         mounts,
         env: vec![("ENGINEX_API_KEY".into(), key)],
+        lan: None,
     };
     AsEnv {
         local: Local::new(codex, tmp.path().join("local")),

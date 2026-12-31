@@ -983,6 +983,8 @@ export interface SandboxStatus {
     last_pull_error: string | null;
   };
   live: number;
+  /** Réseau local coupé par le relais Docker ; `error` : pourquoi il ne peut pas. */
+  lan: { cut: boolean; error: string | null };
 }
 
 export interface SessionSettings {
@@ -996,6 +998,8 @@ export interface SessionSettings {
   git_name?: string;
   git_email?: string;
   disk_alert_pct?: number;
+  lan_cut?: boolean;
+  lan_allow?: string[];
 }
 
 export const projects = () => request<{ projects: Project[] }>('GET', '/api/projects').then((r) => r.projects);

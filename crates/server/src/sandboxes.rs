@@ -30,10 +30,12 @@ use crate::{
 };
 use enginex_engine::supervisor::EngineState;
 
-/// Sandbox vivante : ce qu'elle a reçu (masquage) et son preset.
+/// Sandbox vivante : ce qu'elle a reçu (masquage), son preset, et si son
+/// réseau local est coupé.
 pub struct Live {
     pub injected: Vec<String>,
     pub preset: String,
+    pub lan_cut: bool,
 }
 
 #[derive(Default)]
@@ -78,10 +80,12 @@ pub fn session_dir(state: &AppState, session_id: &str) -> PathBuf {
 }
 
 /// Label `enginex.preset` : id, date de modification et empreinte des
-/// réglages (deux modifications dans la même seconde comptent).
-pub(crate) fn preset_label(a: &Active) -> String {
+/// réglages (deux modifications dans la même seconde comptent), réseau local
+/// compris. Différent au message suivant : la sandbox redémarre.
+pub(crate) async fn preset_label(state: &AppState, a: &Active) -> String {
     let s = serde_json::to_string(&a.settings).unwrap_or_default();
-    let h = Sha256::digest(format!("{}\0{s}", a.name).as_bytes());
+    let lan = (crate::lan::wanted(state).await, crate::lan::allowed(state).await);
+    let h = Sha256::digest(format!("{}\0{s}\0{lan:?}", a.name).as_bytes());
     let short: String = h.iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{}:{}:{short}", a.id, a.updated_at)
 }
@@ -344,6 +348,12 @@ pub(crate) fn window(state: &AppState, active: &Active) -> (u64, u64) {
     (ctx, crate::codex_config::compact_limit(ctx, reserve))
 }
 
+/// Le réseau local de cette sandbox est-il coupé ?
+pub fn lan_cut(state: &AppState, session_id: &str) -> bool {
+    let live = state.0.sandboxes.live.lock().expect("verrou");
+    live.get(session_id).is_some_and(|l| l.lan_cut)
+}
+
 /// URL du serveur MCP vue de la sandbox : `api_url` sans `/v1`, plus `/mcp`.
 pub fn mcp_url(api_url: &str) -> String {
     let base = api_url.trim_end_matches('/');
@@ -426,9 +436,11 @@ pub(crate) async fn start(
     );
     //    Serveurs MCP de Paramètres → MCP (pas pour le Tester : mêmes
     //    conditions d'une série à l'autre).
-    if !bench && !live_sdk {
-        toml.push_str(&crate::mcp_servers::render(&crate::mcp_servers::enabled(state).await?));
-    }
+    let servers = match bench || live_sdk {
+        true => Vec::new(),
+        false => crate::mcp_servers::enabled(state).await?,
+    };
+    toml.push_str(&crate::mcp_servers::render(&servers));
     write_private(&mounts.codex_home.join("config.toml"), toml.as_bytes())?;
     //    Skills actives, copiées sans suivre de lien.
     if let Err(e) = crate::skills::install_into(state, &mounts.codex_home, policy.unwrap_or(!live_sdk)).await {
@@ -445,17 +457,20 @@ pub(crate) async fn start(
     } else {
         vault::env_for(state, topic.project_id).await?
     };
+    let lan = crate::lan::plan(state, &secrets, &servers).await;
     let injected: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
     let mut env = git_env(state).await;
     env.extend(secrets);
     env.push((crate::codex_config::ENV_KEY.into(), key));
     env.extend(state.config().sandbox.extra_env.iter().cloned());
-    let preset = preset_label(active);
+    let preset = preset_label(state, active).await;
+    let lan_cut = lan.is_some() && crate::lan::relay_cuts(state).await;
     state.0.sandboxes.live.lock().expect("verrou").insert(
         session_id.to_string(),
         Live {
             injected,
             preset: preset.clone(),
+            lan_cut,
         },
     );
     rebuild_masker(state).await;
@@ -465,6 +480,7 @@ pub(crate) async fn start(
         preset,
         mounts,
         env,
+        lan,
     };
     match backend.start(&spec, progress).await {
         Ok(h) => Ok((h, token)),
@@ -643,6 +659,7 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         "image": {"name": cfg.devbox_image, "present": image_present, "codex": codex, "latest": latest,
                   "last_pull_at": last_at, "last_pull_error": last_err},
         "live": sb.live.lock().expect("verrou").len(),
+        "lan": crate::lan::status(&state).await,
     })))
 }
 
@@ -696,6 +713,8 @@ pub async fn get_settings(State(state): State<AppState>) -> Result<Json<Value>, 
         "git_name": git_name,
         "git_email": git_email,
         "disk_alert_pct": crate::wsfiles::alert_pct(&state).await,
+        "lan_cut": crate::lan::wanted(&state).await,
+        "lan_allow": crate::lan::allowed(&state).await,
     })))
 }
 
@@ -712,6 +731,8 @@ pub struct SettingsBody {
     git_name: Option<String>,
     git_email: Option<String>,
     disk_alert_pct: Option<i64>,
+    lan_cut: Option<bool>,
+    lan_allow: Option<Vec<String>>,
 }
 
 pub async fn put_settings(
@@ -733,6 +754,7 @@ pub async fn put_settings(
     if !ok {
         return Err(ApiError::BadRequest);
     }
+    let lan_allow = b.lan_allow.as_deref().map(crate::lan::parse).transpose()?;
     if let Some(h) = b.harness {
         crate::bench::check_harness(&h)?;
         set_setting(&state, "sessions.harness", Some(&h)).await?;
@@ -764,5 +786,6 @@ pub async fn put_settings(
     if let Some(v) = b.disk_alert_pct {
         crate::wsfiles::set_alert_pct(&state, v).await?;
     }
+    crate::lan::save(&state, b.lan_cut, lan_allow.as_deref()).await?;
     get_settings(State(state)).await
 }

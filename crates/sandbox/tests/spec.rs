@@ -24,6 +24,7 @@ fn spec() -> (Spec, DockerOpts) {
             ("GITHUB_TOKEN".into(), "ghp_x".into()),
             ("ENGINEX_API_KEY".into(), "ex_k".into()),
         ],
+        lan: Some(vec!["192.168.1.20:5432".into(), "nas.lan".into()]),
     };
     let o = DockerOpts {
         image: "ghcr.io/r0m1k3/enginex-devbox:latest".into(),
@@ -60,6 +61,15 @@ fn container_spec_snapshot() {
     assert_eq!(body["User"], "1000:1000");
     assert!(hc.get("PortBindings").is_none() && body.get("ExposedPorts").is_none());
     assert_eq!(container_name(&s.session_id), "enginex-sbx-01234567");
+}
+
+/// Réseau local ouvert : aucune étiquette, le relais ne fait rien de plus.
+#[test]
+fn an_open_sandbox_asks_for_nothing() {
+    let (mut s, o) = spec();
+    s.lan = None;
+    let labels = container_spec(&s, &o, &ids(2)).unwrap().labels.unwrap();
+    assert!(!labels.keys().any(|k| k.starts_with("enginex.lan")), "{labels:?}");
 }
 
 #[test]
