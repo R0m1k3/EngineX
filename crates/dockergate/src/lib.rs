@@ -363,8 +363,12 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
     // Question d'EngineX au relais, pas à Docker : sait-il couper le réseau local ? (Le premier
     // relais à le faire répondait à `/enginex/lan` ; l'hôte y restait joignable.)
     if (method, api) == ("GET", "/enginex/cut") {
-        return match g.own_image().await {
-            Ok(_) => axum::Json(json!({ "cut": true })).into_response(),
+        let able = match netcut::supported() {
+            Ok(()) => g.own_image().await.map(drop),
+            e => e,
+        };
+        return match able {
+            Ok(()) => axum::Json(json!({ "cut": true })).into_response(),
             Err(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &e),
         };
     }

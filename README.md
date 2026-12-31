@@ -374,8 +374,8 @@ distingue un appareil de la maison d'Internet, qui reste joint en IPv4.
 La coupure est faite par le relais Docker. Au démarrage d'une sandbox, il lance un instant un conteneur de sa propre
 image (`enginex-cut-*`, seul à avoir la capacité NET_ADMIN), qui pose les interdictions dans le réseau de la sandbox
 (politiques XFRM du noyau, visibles par `ip xfrm policy`) ; EngineX ne s'y connecte qu'ensuite. Si la coupure échoue,
-la sandbox est arrêtée et la session dit pourquoi. Un relais plus ancien ne sait pas couper : les sessions marchent
-comme avant, et une notification demande de mettre le conteneur `docker-proxy` à jour.
+la sandbox est arrêtée et la session dit pourquoi. Un relais plus ancien ne sait pas couper, un noyau sans
+`CONFIG_XFRM_USER` ne le peut pas : les sessions marchent alors réseau local ouvert, et une notification le dit.
 
 Sur un réseau macvlan ou ipvlan (`br0` d'Unraid dans `ENGINEX_SANDBOX_NETWORK`), qui est le réseau de la maison, seule
 l'adresse d'EngineX reste ouverte.

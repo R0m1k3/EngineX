@@ -120,7 +120,7 @@ async fn relay(code: Arc<AtomicU16>) -> String {
         let code = StatusCode::from_u16(code.load(Ordering::SeqCst)).unwrap();
         async move {
             match req.uri().path() {
-                "/enginex/cut" => (code, axum::Json(json!({"message": "image inconnue"}))),
+                "/enginex/cut" => (code, axum::Json(json!({"message": "dockergate : image inconnue"}))),
                 _ => (StatusCode::OK, axum::Json(json!([]))),
             }
             .into_response()
@@ -161,11 +161,10 @@ async fn a_relay_that_cannot_cut_is_told_once() {
     assert!(lan::relay_cuts(&e.state).await);
     assert_eq!(lan_state().await, json!({"cut": true, "error": null}));
 
-    // À jour, mais il ne trouve pas son image : sa raison est donnée.
+    // À jour, mais il ne peut pas (image inconnue, noyau sans XFRM) : sa raison est donnée.
     code.store(500, Ordering::SeqCst);
     assert!(!lan::relay_cuts(&e.state).await);
-    let v = lan_state().await;
-    assert!(v["error"].as_str().unwrap().contains("image inconnue"), "{v}");
+    assert_eq!(lan_state().await, json!({"cut": false, "error": "image inconnue"}));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(notes().await, 2);
 
