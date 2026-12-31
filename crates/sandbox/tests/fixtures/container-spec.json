@@ -2,7 +2,10 @@
   "Cmd": [
     "sh",
     "-c",
-    "[ -f /usr/local/lib/enginex/fwd.mjs ] && node /usr/local/lib/enginex/fwd.mjs & exec codex app-server --listen ws://0.0.0.0:4500 --ws-auth capability-token --ws-token-file /run/enginex/token"
+    "(same= wrong=; for m; do if [ \"$(stat -c %d:%i \"${m#*=}\")\" = \"${m%%=*}\" ]; then same=1; else wrong=\"${m#*=}\"; fi; done; [ -z \"$same\" ] || [ -z \"$wrong\" ] || { echo \"$wrong n'est pas le dossier ouvert par EngineX : refusé\" >&2; exit 1; }) || exit 97; set --; [ -f /usr/local/lib/enginex/fwd.mjs ] && node /usr/local/lib/enginex/fwd.mjs & exec codex app-server --listen ws://0.0.0.0:4500 --ws-auth capability-token --ws-token-file /run/enginex/token",
+    "enginex",
+    "2049:1=/run/enginex",
+    "2049:2=/workspace"
   ],
   "Env": [
     "GITHUB_TOKEN=ghp_x",

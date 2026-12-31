@@ -19,7 +19,11 @@ use futures_util::StreamExt;
 
 use crate::{
     HELPER_STDOUT_MAX, Handle, HelperOutcome, HelperSpec, OUTPUT_TOO_LARGE, Owned, Progress, Spec,
-    spec::{ATTACHMENTS, DockerOpts, LISTEN_PORT, WORKDIR, container_name, container_spec, helper_name, helper_spec},
+    sources::Sources,
+    spec::{
+        ATTACHMENTS, DockerOpts, LISTEN_PORT, WORKDIR, compared, container_name, container_spec, helper_name,
+        helper_spec,
+    },
 };
 
 pub struct Docker {
@@ -176,7 +180,9 @@ impl Docker {
         progress(Progress::Starting);
         let name = container_name(&spec.session_id);
         self.stop(&spec.session_id).await?;
-        let body = container_spec(spec, &self.opts)?;
+        // Gardés ouverts jusqu'au démarrage.
+        let sources = Sources::open(&self.opts.data_dir, compared(spec))?;
+        let body = container_spec(spec, &self.opts, &sources.ids)?;
         self.client
             .create_container(
                 Some(CreateContainerOptions {
@@ -191,6 +197,7 @@ impl Docker {
             .start_container(&name, None)
             .await
             .map_err(|e| anyhow::anyhow!("démarrage de {name} : {e}"))?;
+        drop(sources);
         let c = self
             .client
             .inspect_container(&name, None::<InspectContainerOptions>)
@@ -239,7 +246,8 @@ impl Docker {
         use tokio::time::{Duration, timeout as bounded};
         bounded(Duration::from_secs(300), self.ensure_image(&|_| {})).await??;
         let name = helper_name(&spec.session_id, &suffix());
-        let body = helper_spec(spec, &self.opts)?;
+        let sources = Sources::open(&self.opts.data_dir, spec.binds.iter().map(|(p, ..)| p.as_path()))?;
+        let body = helper_spec(spec, &self.opts, &sources.ids)?;
         let result = async {
             bounded(
                 Duration::from_secs(30),
@@ -257,6 +265,7 @@ impl Docker {
                 .map_err(|_| anyhow::anyhow!("{name} : délai de {} s dépassé", timeout.as_secs()))?
         }
         .await;
+        drop(sources);
         bounded(Duration::from_secs(30), self.remove(&name)).await??;
         result
     }

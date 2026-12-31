@@ -2,9 +2,11 @@
 //! conteneur Docker (`docker`, production) ou en processus local (`local`,
 //! développement et tests, sans isolation).
 
+pub mod beneath;
 pub mod docker;
 pub mod fwd;
 pub mod local;
+pub mod sources;
 pub mod spec;
 
 use std::{path::PathBuf, time::Duration};

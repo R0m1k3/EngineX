@@ -2,7 +2,10 @@
   "Cmd": [
     "sh",
     "-c",
-    "git --version"
+    "(same= wrong=; for m; do if [ \"$(stat -c %d:%i \"${m#*=}\")\" = \"${m%%=*}\" ]; then same=1; else wrong=\"${m#*=}\"; fi; done; [ -z \"$same\" ] || [ -z \"$wrong\" ] || { echo \"$wrong n'est pas le dossier ouvert par EngineX : refusé\" >&2; exit 1; }) || exit 97; set --; git --version",
+    "enginex",
+    "2049:1=/mnt/work",
+    "2049:2=/mnt/snap"
   ],
   "Env": [
     "REF=refs/enginex/x/pre",

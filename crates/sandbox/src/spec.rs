@@ -8,7 +8,7 @@ use std::{
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 
-use crate::{HelperSpec, Spec};
+use crate::{HelperSpec, Spec, sources::checked};
 
 pub const LISTEN_PORT: u16 = 4500;
 /// Relais d'aperçu de la devbox (`docker/devbox/enginex-fwd.mjs`).
@@ -50,7 +50,22 @@ pub fn host_path(p: &Path, opts: &DockerOpts) -> anyhow::Result<String> {
     Ok(opts.host_data.join(rel).display().to_string())
 }
 
-pub fn container_spec(spec: &Spec, opts: &DockerOpts) -> anyhow::Result<ContainerCreateBody> {
+/// Commande d'un conteneur : `script` après le contrôle de ses montages (`ids`
+/// de [`crate::sources::Sources`], dans l'ordre de `mounts`).
+fn command(script: &str, ids: &[String], mounts: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut cmd = vec!["sh".into(), "-c".into(), checked(script), "enginex".into()];
+    cmd.extend(ids.iter().zip(mounts).map(|(id, m)| format!("{id}={m}")));
+    cmd
+}
+
+/// Dossiers d'une sandbox comparés à son démarrage, dans l'ordre des `ids` de
+/// [`container_spec`] : `run`, que seul EngineX écrit (le témoin), et le
+/// dossier de travail, qu'une autre session a pu remplacer.
+pub fn compared(spec: &Spec) -> [&Path; 2] {
+    [&spec.mounts.run, &spec.mounts.work]
+}
+
+pub fn container_spec(spec: &Spec, opts: &DockerOpts, ids: &[String]) -> anyhow::Result<ContainerCreateBody> {
     let m = &spec.mounts;
     let binds = vec![
         format!("{}:{WORKDIR}:rw", host_path(&m.work, opts)?),
@@ -72,14 +87,14 @@ pub fn container_spec(spec: &Spec, opts: &DockerOpts) -> anyhow::Result<Containe
         working_dir: Some(WORKDIR.into()),
         // Relais d'aperçu en fond (absent d'une ancienne devbox : sans effet),
         // puis l'app-server à la place du shell.
-        cmd: Some(vec![
-            "sh".into(),
-            "-c".into(),
-            format!(
+        cmd: Some(command(
+            &format!(
                 "[ -f {FWD_SCRIPT} ] && node {FWD_SCRIPT} & exec codex app-server --listen ws://0.0.0.0:{LISTEN_PORT} \
                  --ws-auth capability-token --ws-token-file {RUN_DIR}/token"
             ),
-        ]),
+            ids,
+            [RUN_DIR.into(), WORKDIR.into()],
+        )),
         env: Some(env),
         labels: Some(labels),
         host_config: Some(HostConfig {
@@ -132,7 +147,7 @@ pub fn helper_mount(var: &str) -> String {
 /// Spec d'un conteneur d'aide : image devbox, même durcissement que la
 /// sandbox, aucun réseau (sauf `network`), seulement les montages et
 /// variables demandés.
-pub fn helper_spec(spec: &HelperSpec, opts: &DockerOpts) -> anyhow::Result<ContainerCreateBody> {
+pub fn helper_spec(spec: &HelperSpec, opts: &DockerOpts, ids: &[String]) -> anyhow::Result<ContainerCreateBody> {
     let mut binds = Vec::new();
     let mut env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
     for (path, var, rw) in &spec.binds {
@@ -152,7 +167,11 @@ pub fn helper_spec(spec: &HelperSpec, opts: &DockerOpts) -> anyhow::Result<Conta
         image: Some(opts.image.clone()),
         user: Some("1000:1000".into()),
         working_dir: Some("/".into()),
-        cmd: Some(vec!["sh".into(), "-c".into(), spec.script.into()]),
+        cmd: Some(command(
+            spec.script,
+            ids,
+            spec.binds.iter().map(|(_, var, _)| helper_mount(var)),
+        )),
         env: Some(env),
         labels: Some(labels),
         network_disabled: Some(!spec.network),

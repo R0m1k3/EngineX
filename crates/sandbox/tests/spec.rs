@@ -37,10 +37,15 @@ fn spec() -> (Spec, DockerOpts) {
     (s, o)
 }
 
+/// `périphérique:inode` de `n` dossiers.
+fn ids(n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("2049:{i}")).collect()
+}
+
 #[test]
 fn container_spec_snapshot() {
     let (s, o) = spec();
-    let body = serde_json::to_value(container_spec(&s, &o).unwrap()).unwrap();
+    let body = serde_json::to_value(container_spec(&s, &o, &ids(2)).unwrap()).unwrap();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/container-spec.json");
     let text = serde_json::to_string_pretty(&body).unwrap() + "\n";
     if std::env::var("UPDATE_FIXTURES").as_deref() == Ok("1") {
@@ -61,7 +66,7 @@ fn container_spec_snapshot() {
 fn paths_outside_the_data_dir_are_refused() {
     let (mut s, o) = spec();
     s.mounts.work = "/etc".into();
-    assert!(container_spec(&s, &o).is_err());
+    assert!(container_spec(&s, &o, &ids(2)).is_err());
 }
 
 #[test]
@@ -82,7 +87,7 @@ fn helper_spec_snapshot() {
         env: vec![("REF".into(), "refs/enginex/x/pre".into())],
         network: false,
     };
-    let body = serde_json::to_value(helper_spec(&h, &o).unwrap()).unwrap();
+    let body = serde_json::to_value(helper_spec(&h, &o, &ids(2)).unwrap()).unwrap();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/helper-spec.json");
     let text = serde_json::to_string_pretty(&body).unwrap() + "\n";
     if std::env::var("UPDATE_FIXTURES").as_deref() == Ok("1") {
@@ -111,7 +116,7 @@ fn helper_spec_snapshot() {
     assert_eq!(helper_name("0123456789abcdef", "a1b2"), "enginex-helper-01234567-a1b2");
     // Réseau demandé (fetch / push de la page Git) : celui des sandboxes.
     let net = HelperSpec { network: true, ..h };
-    let body = serde_json::to_value(helper_spec(&net, &o).unwrap()).unwrap();
+    let body = serde_json::to_value(helper_spec(&net, &o, &ids(2)).unwrap()).unwrap();
     assert_eq!(body["HostConfig"]["NetworkMode"], o.network.as_str());
     assert_eq!(body["NetworkDisabled"], false);
 }

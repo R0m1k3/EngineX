@@ -36,6 +36,8 @@ UI Svelte 5 (`web/`, embarquée dans le binaire), image Docker basée sur `ghcr.
   création et refuse tout ce qui sort de cette spec : un réglage ajouté à la spec doit l'être aussi à sa liste
   (`policy::HOST_KEYS`, testée sur les mêmes instantanés), et un dossier de plus à `policy::mountable`, sinon les
   sandboxes ne démarrent plus. Il ne transmet que ce qu'il a contrôlé, réécrit (`Policy::check` rend le corps).
+  Les dossiers montés passent par `sources::Sources` (ouverts sans suivre de lien) et le conteneur les compare avant
+  sa commande (`sources::checked`) : une session peut remplacer le dossier d'une autre par un lien.
 - Secrets du coffre : ils ne sortent que par `vault::env_for` (environnement d'une sandbox) et `vault::all_values`
   (masquage). Tout texte venant de Codex passe par le masqueur avant d'être stocké, diffusé ou envoyé au modèle.
 - Notifications et requêtes de Codex : seules celles de `enginex_codex::types::WHITELIST` et `SERVER_REQUESTS` sont

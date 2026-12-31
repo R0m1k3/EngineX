@@ -7,7 +7,6 @@
 //! depuis un descripteur du dossier de travail.
 
 use std::{
-    ffi::CString,
     fs::File,
     io::Read,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -21,6 +20,8 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
+use enginex_sandbox::beneath::cstr;
+pub use enginex_sandbox::beneath::{open_beneath, open_root};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -30,53 +31,6 @@ use crate::{error::ApiError, sessions, snapshots, state::AppState};
 pub const MAX_ENTRIES: usize = 1000;
 /// Texte rendu au plus par `file/text`.
 pub const MAX_TEXT: usize = 512 * 1024;
-
-fn cstr(s: &str) -> std::io::Result<CString> {
-    CString::new(s).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
-}
-
-/// Ouvre `dir` (dossier de travail) une fois, sans suivre de lien final.
-pub fn open_root(dir: &Path) -> std::io::Result<OwnedFd> {
-    let c = cstr(&dir.display().to_string())?;
-    // SAFETY: chemin C valide ; le descripteur rendu est possédé par OwnedFd.
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd vient d'être ouvert et n'appartient à personne d'autre.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// Ouvre `rel` sous `root` sans jamais suivre de lien symbolique ni sortir
-/// du dossier (`openat2`). `rel` vide = le dossier lui-même.
-pub fn open_beneath(root: &OwnedFd, rel: &str, flags: i32) -> std::io::Result<OwnedFd> {
-    let path = if rel.is_empty() { "." } else { rel };
-    let c = cstr(path)?;
-    // SAFETY: open_how est une structure C simple, tout à zéro est valide.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
-    // SAFETY: appel système openat2 avec une structure open_how valide.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            c.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
-        )
-    } as i32;
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd vient d'être ouvert et n'appartient à personne d'autre.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
 
 /// Supprime le fichier (ou le lien) `rel` sous `dir` : dossier parent ouvert
 /// par `open_beneath`, puis `unlinkat` (un lien est supprimé comme lien).

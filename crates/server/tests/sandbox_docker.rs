@@ -420,6 +420,26 @@ async fn copy_session_in_a_real_docker_sandbox() {
     assert_eq!(left.as_array().unwrap().len(), 0, "{left}");
 }
 
+/// Une session qui voit tout un topic peut remplacer le dossier d'une autre par un lien.
+/// Docker le suivrait sur l'hôte : ni instantané ni sandbox ne le montent.
+#[tokio::test]
+#[ignore = "lancé par la CI (job sandbox-e2e, ENGINEX_TEST_DOCKER=1)"]
+async fn a_work_folder_replaced_by_a_link_is_never_mounted() {
+    let (e, _port, _log, _tmp) = docker_env("model-e2e").await;
+    let sid = new_session(&e, "auto").await;
+    let dir = work_dir(&e, &sid).await;
+    let elsewhere = PathBuf::from(HOST_DATA).join("ailleurs");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "Écris ok.txt").await;
+    let t = until_long(&mut ev, "turn_stored", 300).await;
+    assert_eq!(t["turn"]["status"], "failed", "{t}");
+    assert!(t["turn"]["error"].as_str().unwrap_or("").contains("lien"), "{t}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "dossier monté");
+}
+
 #[tokio::test]
 #[ignore = "lancé par la CI (job sandbox-e2e, ENGINEX_TEST_DOCKER=1)"]
 async fn wrong_host_data_is_refused_before_any_sandbox() {
