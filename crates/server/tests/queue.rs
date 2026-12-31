@@ -10,7 +10,7 @@ use axum::{
     http::{Request, header},
 };
 use common::*;
-use enginex_server::queue::{Ask, BACKGROUND, Lease, USER, Who};
+use enginex_server::queue::{Ask, BACKGROUND, Lease, USER, Who, priority_of};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -115,6 +115,22 @@ async fn michael_first_then_model_swap() {
     drop(l);
     e.until("/api/queue", |v| v["holders"].as_array().unwrap().is_empty())
         .await;
+}
+
+/// Ce que Michael demande et attend : message, « Résumer », corrections qui suivent.
+#[test]
+fn what_michael_waits_for_goes_first() {
+    for (origin, priority) in [
+        ("user", USER),
+        ("verify", USER),
+        ("compact", USER),
+        ("cron", BACKGROUND),
+        ("agent", BACKGROUND),
+        ("bench", BACKGROUND),
+        ("memory", BACKGROUND),
+    ] {
+        assert_eq!(priority_of(Some(origin)), priority, "{origin}");
+    }
 }
 
 #[tokio::test]

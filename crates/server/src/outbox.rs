@@ -82,31 +82,51 @@ async fn led(state: &AppState, id: &str) -> bool {
     .unwrap_or(true)
 }
 
-/// Le message devient un tour ; `admit` le retire de la file.
-async fn deliver(state: &AppState, hub: &Hub, m: &Waiting) -> Result<(), ApiError> {
-    let body = TurnBody::new(&m.client_id, &m.text, m.files());
-    sessions::admit(state, &hub.id, body, "user").await.map(|_| ())
+/// Un message partira-t-il tout seul ?
+pub(crate) async fn pending(state: &AppState, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM outbox WHERE session_id = ? AND held IS NULL)")
+        .bind(id)
+        .fetch_one(state.db())
+        .await
+}
+
+/// Le message devient un tour ; `admit` le retire de la file. `false` : Michael
+/// l'en a retiré avant, rien n'est parti.
+async fn deliver(state: &AppState, hub: &Hub, m: &Waiting) -> Result<bool, ApiError> {
+    let body = TurnBody::waited(&m.client_id, &m.text, m.files());
+    match sessions::admit(state, &hub.id, body, "user").await {
+        Ok(_) => Ok(true),
+        Err(_) if matches!(one(state, &hub.id, m.id).await, Err(ApiError::NotFound)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Travail fini : le premier message en attente part.
 pub(crate) async fn next(state: &AppState, hub: &Arc<Hub>) {
-    let first: Option<Waiting> = sqlx::query_as(&format!(
-        "SELECT {COLS} FROM outbox WHERE session_id = ? AND held IS NULL ORDER BY id LIMIT 1"
-    ))
-    .bind(&hub.id)
-    .fetch_optional(state.db())
-    .await
-    .unwrap_or_default();
-    let Some(m) = first else { return };
-    if !hub.working() && !led(state, &hub.id).await {
+    loop {
+        let first: Option<Waiting> = sqlx::query_as(&format!(
+            "SELECT {COLS} FROM outbox WHERE session_id = ? AND held IS NULL ORDER BY id LIMIT 1"
+        ))
+        .bind(&hub.id)
+        .fetch_optional(state.db())
+        .await
+        .unwrap_or_default();
+        let Some(m) = first else { return };
+        if hub.working() || led(state, &hub.id).await {
+            break;
+        }
         match deliver(state, hub, &m).await {
+            Ok(false) => continue,
             // Un autre message est passé devant : la fin de son tour rappelle ici.
-            Ok(()) | Err(ApiError::TurnInProgress) => (),
+            Ok(true) | Err(ApiError::TurnInProgress) => (),
             Err(e) => {
                 tracing::warn!("session {} : message en attente refusé : {e}", hub.id);
                 set_held(state, &m, Some(&e.to_string())).await;
+                // Les suivants s'appuient souvent sur lui.
+                hold(state, hub, "blocked").await;
             }
         }
+        break;
     }
     emit(state, hub).await;
 }
@@ -126,7 +146,7 @@ async fn set_held(state: &AppState, m: &Waiting, why: Option<&str>) {
         .await;
 }
 
-/// Tour arrêté ou en échec : plus rien ne part tout seul.
+/// Tour arrêté ou en échec, message refusé : plus rien ne part tout seul.
 pub(crate) async fn hold(state: &AppState, hub: &Hub, why: &str) {
     let held = sqlx::query("UPDATE outbox SET held = ? WHERE session_id = ? AND held IS NULL")
         .bind(why)
@@ -187,7 +207,7 @@ pub async fn add(
 ) -> Result<Response, ApiError> {
     let r = sessions::row(&state, &sid).await?;
     let (client, text) = b.check(&r)?;
-    let files = b.files(&state, &sid)?;
+    let files = b.files(&state, &r).await?;
     // Déjà envoyé : c'est la réponse au premier envoi qui s'est perdue.
     sqlx::query(
         "INSERT INTO outbox(session_id, client_id, text, attachments, created_at) \
@@ -218,15 +238,23 @@ pub async fn send(
     let m = one(&state, &sid, id).await?;
     let hub = bridge::hub(&state, &sid);
     tokio::spawn(async move {
-        if hub.working() && !hub.verifying() {
-            hub.steer(m.id, &m.client_id, &m.text, &m.files()).await?;
-            // Pas lu avant la fin du tour : il partira juste après.
+        let sent = if hub.working() && !hub.verifying() {
+            let files = m.files();
+            // Le modèle de ce tour n'est pas forcément celui choisi pour la suite.
+            if let (Some(p), false) = (hub.turn_preset(), files.is_empty()) {
+                sessions::sees(&state, p).await?;
+            }
+            let told = hub.steer(m.id, &m.client_id, &m.text, &files).await;
+            // Refusé, ou pas lu avant la fin du tour : il partira juste après.
             set_held(&state, &m, None).await;
+            told
         } else {
-            deliver(&state, &hub, &m).await?;
-        }
+            deliver(&state, &hub, &m).await.map(drop)
+        };
+        // Tour fini entre-temps, ou message retiré : au suivant.
+        wake(&state, &hub).await;
         emit(&state, &hub).await;
-        Ok::<_, ApiError>(())
+        sent
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -242,10 +270,14 @@ pub async fn remove(
     if hub.steers().contains(&m.id) {
         return Err(ApiError::Invalid("Le modèle a déjà reçu ce message.".into()));
     }
-    sqlx::query("DELETE FROM outbox WHERE id = ?")
+    let gone = sqlx::query("DELETE FROM outbox WHERE id = ?")
         .bind(m.id)
         .execute(state.db())
         .await?;
+    // Parti pendant ce temps.
+    if gone.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
     emit(&state, &hub).await;
     Ok(Json(json!({ "ok": true })))
 }

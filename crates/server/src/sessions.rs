@@ -668,21 +668,25 @@ pub(crate) async fn remove(state: &AppState, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct TurnBody {
     client_id: Option<String>,
     #[serde(default)]
     text: String,
     #[serde(default)]
     attachments: Vec<String>,
+    /// Message qui attendait (`outbox`) : il ne part que s'il est encore dans la file.
+    #[serde(skip)]
+    waited: bool,
 }
 
 impl TurnBody {
-    pub(crate) fn new(client_id: &str, text: &str, attachments: Vec<String>) -> Self {
+    pub(crate) fn waited(client_id: &str, text: &str, attachments: Vec<String>) -> Self {
         Self {
             client_id: Some(client_id.into()),
             text: text.into(),
             attachments,
+            waited: true,
         }
     }
 
@@ -708,14 +712,26 @@ impl TurnBody {
         Ok((client, text.to_string()))
     }
 
-    /// Pièces jointes, toutes déjà reçues par la session.
-    pub(crate) fn files(&self, state: &AppState, id: &str) -> Result<&[String], ApiError> {
-        if self.attachments.iter().all(|a| attachments::exists(state, id, a)) {
-            Ok(&self.attachments)
-        } else {
-            Err(ApiError::BadRequest)
+    /// Pièces jointes, toutes déjà reçues par la session et lisibles par son modèle.
+    pub(crate) async fn files(&self, state: &AppState, r: &SessionRow) -> Result<&[String], ApiError> {
+        if self.attachments.iter().any(|a| !attachments::exists(state, &r.id, a)) {
+            return Err(ApiError::BadRequest);
         }
+        if !self.attachments.is_empty() {
+            sees(state, preset_for(state, r).await.ok_or(ApiError::NoActivePreset)?).await?;
+        }
+        Ok(&self.attachments)
     }
+}
+
+/// Refus si le modèle du preset ne lit pas les images : Codex les enverrait quand
+/// même, et le tour échouerait.
+pub(crate) async fn sees(state: &AppState, preset: i64) -> Result<(), ApiError> {
+    let p = v1::preset_info(state, preset)
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.message)))?
+        .ok_or(ApiError::NoActivePreset)?;
+    if p.vision { Ok(()) } else { Err(ApiError::NoVision) }
 }
 
 /// Message de Michael tel que gardé dans la conversation.
@@ -754,8 +770,7 @@ pub async fn compact(State(state): State<AppState>, UrlPath(id): UrlPath<String>
     }
     let b = TurnBody {
         text: "Résume la conversation.".into(),
-        attachments: Vec::new(),
-        client_id: None,
+        ..Default::default()
     };
     let item = tokio::spawn(async move { admit(&state, &id, b, "compact").await })
         .await
@@ -778,7 +793,7 @@ pub async fn start_turn(
         TurnBody {
             text: text.into(),
             attachments,
-            client_id: None,
+            ..Default::default()
         },
         origin,
     )
@@ -824,11 +839,19 @@ pub(crate) async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'sta
     {
         return Err(ApiError::Busy);
     }
+    // Pendant une vérification, l'écran envoie tout droit : ceux qui attendent passent avant.
+    if origin == "user" && !b.waited && outbox::pending(&state, &id).await? {
+        return Err(ApiError::TurnInProgress);
+    }
     // Un tour de mémoire de fin de session cède la place au message de Michael.
     if hub.running() && !hub.preempt_memory_turn().await {
         return Err(ApiError::TurnInProgress);
     }
     if hub.verifying() {
+        // Un message arrête la vérification, un résumé peut attendre.
+        if origin == "compact" {
+            return Err(ApiError::TurnInProgress);
+        }
         hub.cancel_verify().await;
         for _ in 0..50 {
             if !hub.verifying() {
@@ -843,19 +866,12 @@ pub(crate) async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'sta
     let want = preset_for(&state, &r).await.ok_or(ApiError::NoActivePreset)?;
     let chosen = presets::preset(&state, want).await?;
     crate::native::allowed(&state, &chosen).await?;
-    let wanted = v1::preset_info(&state, want)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e.message)))?
-        .ok_or(ApiError::NoActivePreset)?;
     // Autre preset que le chargé : la file le chargera. Sinon il doit être prêt.
     let engine = state.supervisor().state();
     if engine.preset_id() == Some(want) && v1::not_ready(&engine).is_some() {
         return Err(ApiError::EngineNotReady);
     }
-    if !b.attachments.is_empty() && !wanted.vision {
-        return Err(ApiError::NoVision);
-    }
-    b.files(&state, &id)?;
+    b.files(&state, &r).await?;
     if !hub.has_conn() {
         make_room(&state, &id).await?;
     }
@@ -878,11 +894,14 @@ pub(crate) async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'sta
     sqlx::query("INSERT INTO turn_requests(session_id,client_id,item_id,fingerprint,preset_id,origin,created_at) VALUES(?,?,?,?,?,?,?)")
         .bind(&id).bind(&client).bind(&item).bind(fingerprint).bind(want).bind(origin).bind(now()).execute(&mut *tx).await?;
     // Message qui attendait son tour : il quitte la file dans la même écriture.
-    sqlx::query("DELETE FROM outbox WHERE session_id=? AND client_id=?")
+    let left = sqlx::query("DELETE FROM outbox WHERE session_id=? AND client_id=?")
         .bind(&id)
         .bind(&client)
         .execute(&mut *tx)
         .await?;
+    if b.waited && left.rows_affected() == 0 {
+        return Err(ApiError::NotFound);
+    }
     sqlx::query("INSERT INTO chat_items(session_id,item_id,seq,kind,data) VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM chat_items WHERE session_id=?1),'userMessage',?3)")
         .bind(&id).bind(&item).bind(user.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;

@@ -568,9 +568,8 @@ pub async fn make_active_preset(e: &Env) -> i64 {
     id
 }
 
-/// Télécharge le dépôt de vision (GGUF + mmproj), active son preset et attend
-/// `ready`.
-pub async fn make_active_vision_preset(e: &Env) -> i64 {
+/// Télécharge le dépôt de vision (GGUF + mmproj) et rend son preset.
+pub async fn vision_preset(e: &Env) -> i64 {
     let r = e
         .send(
             "POST",
@@ -591,14 +590,14 @@ pub async fn make_active_vision_preset(e: &Env) -> i64 {
             v.as_array().unwrap().iter().any(|p| p["settings"]["mmproj"] == true)
         })
         .await;
-    let id = presets
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["settings"]["mmproj"] == true)
-        .unwrap()["id"]
-        .as_i64()
-        .unwrap();
+    let seeing = |p: &&Value| p["settings"]["mmproj"] == true;
+    let found = presets.as_array().unwrap().iter().find(seeing);
+    found.unwrap()["id"].as_i64().unwrap()
+}
+
+/// Le preset de vision, activé et `ready`.
+pub async fn make_active_vision_preset(e: &Env) -> i64 {
+    let id = vision_preset(e).await;
     let r = e.send("POST", &format!("/api/presets/{id}/activate"), json!({})).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     e.until("/api/engine", |v| {
