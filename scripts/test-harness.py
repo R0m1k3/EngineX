@@ -135,7 +135,7 @@ class Scripted(Model):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.seen.append(data)
+        self.server.seen.append(dict(data, patience=self.headers["x-stainless-read-timeout"]))
         if not data.get("tools"):
             return self.reply(text="Résumé du travail.")
         self.reply(**(self.server.answers.pop(0) if self.server.answers else dict(status=400)))
@@ -158,6 +158,15 @@ def converse(python, answers, name="mini-swe-agent", **payload):
         ready, *events, done = map(json.loads, proc.stdout.splitlines())
         assert ready["ready"] and done["done"] and not server.answers, (done, len(server.answers))
         return events, done, server.seen
+
+
+def check_patience(python, name):
+    """Le SDK annonce son délai : c'est à EngineX d'arrêter une réponse, qui peut durer 40 minutes."""
+    tool = bash("true") if name == "mini-swe-agent" else dict(tool="terminal", args={"command": "true"})
+    end = dict(text="Fini.") if name == "mini-swe-agent" else dict(tool="finish", args={"message": "Fini."})
+    _, done, seen = converse(python, [tool, end], name)
+    waits = [float(r["patience"]) for r in seen]
+    assert done["answer"] == "Fini." and len(waits) == 2 and min(waits) > 2400, (name, waits)
 
 
 def check_session(python):
@@ -210,6 +219,9 @@ def check_hands(python):
     assert "Résumé du travail." in json.dumps(seen[at + 1]["messages"], ensure_ascii=False)
 
 
+for name, python in zip(("mini-swe-agent", "openhands"), sys.argv[1:], strict=True):
+    check_patience(python, name)
+print("longue réflexion attendue par les deux harnais", flush=True)
 check_session(sys.argv[1])
 print("session mini-swe-agent : réponses, sorties longues et résumé", flush=True)
 check_hands(sys.argv[2])

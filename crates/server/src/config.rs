@@ -16,6 +16,8 @@ pub struct Timings {
     pub keepalive: Duration,
     /// Attente maximale de la porte de service par une requête.
     pub wait_limit: Duration,
+    /// Attente du premier octet d'un flux de `/v1/chat/completions`.
+    pub first_byte: Duration,
     /// Attente du résultat de la sonde « outils » après une bascule.
     pub probe_wait: Duration,
     /// Lance la boucle de mise à jour automatique (les tests appellent `tick`).
@@ -145,6 +147,7 @@ impl Default for Timings {
         Self {
             keepalive: Duration::from_secs(15),
             wait_limit: LOAD_LIMIT + Duration::from_secs(60),
+            first_byte: Duration::from_secs(600),
             probe_wait: Duration::from_secs(30),
             auto_loop: true,
             auto: AutoUpdateTimings {

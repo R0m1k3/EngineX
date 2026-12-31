@@ -8,6 +8,9 @@ from importlib.metadata import version
 
 events = []
 live = False
+# Plus long que la limite du relais d'EngineX (40 min) : sans flux, une longue
+# réflexion ressemble à une panne, et les SDK abandonnent après 5 ou 10 minutes.
+PATIENCE = 3600
 
 
 def emit(event):
@@ -99,7 +102,7 @@ def mini(key, url, ctx, task, compact=None):
     # Résumer avant que la réflexion et la réponse manquent de place.
     agent["context"] = {"threshold": min(compact / ctx, 0.9) if compact else 0.75}
     model = Model(model_name="openai/enginex", context_window=ctx,
-                  model_kwargs={"api_key": key, "api_base": url, "num_retries": 0},
+                  model_kwargs={"api_key": key, "api_base": url, "num_retries": 0, "timeout": PATIENCE},
                   cost_tracking="ignore_errors", **templates)
     result = DefaultAgent(model, Terminal(timeout=180 if live else 30), **agent).run(task)
     status = STOPS.get(result.get("exit_status"), "incomplete")
@@ -140,7 +143,7 @@ def hands(key, url, ctx, task, compact=None):
             emit({"edit": True, "path": str(getattr(obs, "path", ""))[:1000]})
 
     model = LLM(model="openai/enginex", api_key=key, base_url=url, usage_id="agent",
-                max_input_tokens=ctx, native_tool_calling=True, num_retries=1)
+                max_input_tokens=ctx, native_tool_calling=True, num_retries=1, timeout=PATIENCE)
     # Sans résumé, un long travail s'arrête sur une erreur quand le contexte est plein.
     condenser = LLMSummarizingCondenser(llm=model.model_copy(update={"usage_id": "condenser"}),
                                         max_tokens=compact or ctx * 3 // 4)

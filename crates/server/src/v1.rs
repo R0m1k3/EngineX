@@ -1049,8 +1049,9 @@ async fn gate_for_chat(state: &AppState) -> Result<OwnedRwLockReadGuard<()>, V1E
 }
 
 /// Réflexion et longueur des réponses demandées par mini-SWE-agent et OpenHands.
-/// « Sortie max » compte la réflexion et n'est pas proposée pour QEngine : elle
-/// ne s'y applique pas.
+/// Le preset en décide seul : OpenHands limite de lui-même chaque réponse à
+/// 16 384 jetons, réflexion comprise. « Sortie max » n'est pas proposée pour
+/// QEngine : elle ne s'y applique pas.
 fn harness_limits(req: &mut Value, effort: &str, t: enginex_oai::Think, p: &Active) {
     if t.on {
         let budget = enginex_oai::request::effort_budget(Some(effort), t.budget);
@@ -1065,18 +1066,18 @@ fn harness_limits(req: &mut Value, effort: &str, t: enginex_oai::Think, p: &Acti
             }
         }
     }
-    let qengine = crate::native::is_qengine(&p.package);
-    let limit = p.settings.max_output.filter(|_| !qengine);
-    if (qengine || limit.is_some())
-        && let Some(o) = req.as_object_mut()
-    {
+    if let Some(o) = req.as_object_mut() {
         o.remove("max_completion_tokens");
         o.remove("max_tokens");
     }
-    if let Some(n) = limit {
+    if let Some(n) = p.settings.max_output.filter(|_| !crate::native::is_qengine(&p.package)) {
         req["max_tokens"] = json!(n);
     }
 }
+
+/// Durée d'une réponse de `/v1/chat/completions`, réflexion comprise : de quoi
+/// remplir le contexte avec un modèle lent.
+const ANSWER_LIMIT: Duration = Duration::from_secs(2400);
 
 pub async fn chat_completions(
     State(state): State<AppState>,
@@ -1160,8 +1161,9 @@ pub async fn chat_completions(
     };
     let streamed = req.get("stream").and_then(Value::as_bool) == Some(true);
     let sent = tokio::select! {
-        r = chat_request(&state,&req).timeout(Duration::from_secs(2400)).send() => Some(r),
-        _=tokio::time::sleep(Duration::from_secs(600))=>return V1Error::new(StatusCode::GATEWAY_TIMEOUT,"server_error","Aucune réponse du moteur").into_response(),
+        r = chat_request(&state,&req).timeout(ANSWER_LIMIT).send() => Some(r),
+        // Sans flux, le premier octet n'arrive qu'avec la réponse entière.
+        _=tokio::time::sleep(state.config().timings.first_byte), if streamed=>return V1Error::new(StatusCode::GATEWAY_TIMEOUT,"server_error","Aucune réponse du moteur").into_response(),
         _ = abort.changed() => None,
     };
     let res = match sent {
@@ -1299,7 +1301,7 @@ fn text_without_call(v: &Value) -> Option<&str> {
 /// Relance non streamée ; `None` si elle échoue : la première réponse reste.
 async fn complete(state: &AppState, body: &Value) -> Option<Value> {
     let r = chat_request(state, body)
-        .timeout(Duration::from_secs(600))
+        .timeout(ANSWER_LIMIT)
         .send()
         .await
         .and_then(reqwest::Response::error_for_status);
@@ -1376,42 +1378,55 @@ mod tests {
         }
     }
 
+    /// Requête d'un harnais qui pose sa propre limite, telle que relayée au moteur.
+    fn harness_request(package: &str, settings: PresetSettings) -> Value {
+        let t = enginex_oai::Think {
+            on: true,
+            budget: settings.reasoning_budget,
+            levels: 0,
+            in_head: false,
+        };
+        let p = Active {
+            id: 1,
+            name: "x".into(),
+            settings,
+            vision: false,
+            updated_at: 0,
+            package: package.into(),
+        };
+        let mut req = json!({"messages":[],"max_completion_tokens":100});
+        harness_limits(&mut req, "high", t, &p);
+        req
+    }
+
     /// Un preset QEngine ne montre pas « Sortie max » : la valeur restée dans ses
     /// réglages écourterait la réflexion sans que personne ne le voie.
     #[test]
     fn harnesses_never_shorten_the_reasoning_of_qengine() {
-        let asked = |package: &str| {
-            let settings = PresetSettings::default();
-            let t = enginex_oai::Think {
-                on: true,
-                budget: settings.reasoning_budget,
-                levels: 0,
-                in_head: false,
-            };
-            let p = Active {
-                id: 1,
-                name: "x".into(),
-                settings,
-                vision: false,
-                updated_at: 0,
-                package: package.into(),
-            };
-            let mut req = json!({"messages":[],"max_completion_tokens":100});
-            harness_limits(&mut req, "high", t, &p);
-            req
-        };
-        let req = asked("llama.cpp");
+        let req = harness_request("llama.cpp", PresetSettings::default());
         assert_eq!(
             (&req["max_tokens"], &req["max_completion_tokens"]),
             (&json!(32768), &Value::Null)
         );
         for package in ["qengine", crate::native::QWEN27, crate::native::venus::PACKAGE] {
-            let req = asked(package);
+            let req = harness_request(package, PresetSettings::default());
             assert!(
                 req["max_tokens"].is_null() && req["max_completion_tokens"].is_null(),
                 "{package} : {req}"
             );
         }
+    }
+
+    /// Réglages vides = illimité : OpenHands envoie de lui-même 16 384 jetons au
+    /// plus par réponse, réflexion comprise.
+    #[test]
+    fn harnesses_add_no_limit_to_an_unlimited_preset() {
+        let unlimited = PresetSettings {
+            reasoning_budget: None,
+            max_output: None,
+            ..PresetSettings::default()
+        };
+        assert_eq!(harness_request("llama.cpp", unlimited), json!({"messages":[]}));
     }
 
     #[test]

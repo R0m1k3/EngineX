@@ -10,7 +10,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use common::{Env, call, env, env_with, make_active_preset, new_key, publish, serve_tcp};
+use common::{Env, call, env, env_cfg, env_with, make_active_preset, new_key, publish, serve_tcp};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -634,6 +634,30 @@ async fn secrets_are_masked_before_the_model_even_with_quotes_and_backslashes() 
     let r = v1(&e.router, "POST", "/v1/chat/completions", Some(&key), Some(chat), None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(chat_log(&log).last().unwrap()["messages"][0]["content"], "x *** y");
+}
+
+/// Sans flux, le premier octet n'arrive qu'avec la réponse entière : une longue
+/// réflexion ne doit pas passer pour une panne du moteur.
+#[tokio::test]
+async fn a_long_answer_without_a_stream_is_not_a_silent_engine() {
+    let e = env_cfg("FAKE_PROMPT_MS=1500", |c| {
+        c.timings.first_byte = Duration::from_millis(300);
+    })
+    .await;
+    let id = make_active_preset(&e).await;
+    let key = new_key(&e, "test").await;
+    let r = e.send("POST", &format!("/api/presets/{id}/activate"), json!({})).await;
+    assert_eq!(r.body["started"], true, "{}", r.text);
+    job_done(&e, "activate").await;
+    let ask = async |stream: bool| {
+        let chat = json!({"model": "x", "stream": stream, "messages": [{"role": "user", "content": "x"}]});
+        v1(&e.router, "POST", "/v1/chat/completions", Some(&key), Some(chat), None).await
+    };
+    let r = ask(true).await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+    let r = ask(false).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(r.body["choices"][0]["message"].is_object(), "{}", r.text);
 }
 
 #[tokio::test]

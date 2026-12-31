@@ -2,7 +2,7 @@
 //! API ; l'étape 4 le réutilise pour les sandboxes).
 
 use axum::{Json, extract::State, http::HeaderMap};
-use enginex_engine::args::PresetSettings;
+use enginex_engine::args::{PresetSettings, REASONING_BUDGET, Reasoning};
 use serde_json::{Value, json};
 
 use crate::{auth::origin, error::ApiError, presets, state::AppState};
@@ -36,12 +36,12 @@ pub fn compact_limit(ctx: u64, reserve: u64) -> u64 {
 }
 
 /// Place à garder libre après le dernier prompt : réflexion + réponse et
-/// sortie d'outil (10 240 jetons).
+/// sortie d'outil (10 240 jetons). Une réflexion sans limite garde la place de
+/// la limite par défaut : elle n'en a pas moins besoin.
 pub fn reserve_for(s: &PresetSettings) -> u64 {
-    let think = if s.reasoning == enginex_engine::args::Reasoning::On {
-        s.reasoning_budget.unwrap_or(0)
-    } else {
-        0
+    let think = match s.reasoning {
+        Reasoning::On => s.reasoning_budget.unwrap_or(REASONING_BUDGET),
+        Reasoning::Off => 0,
     };
     think + 10_240
 }
@@ -144,7 +144,7 @@ pub async fn codex_config(State(state): State<AppState>, headers: HeaderMap) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::compact_limit;
+    use super::{PresetSettings, REASONING_BUDGET, Reasoning, compact_limit, reserve_for};
 
     #[test]
     fn compact_at_three_quarters() {
@@ -160,6 +160,22 @@ mod tests {
         assert_eq!(compact_limit(16384, 26624), 8192);
         // Inkling 40k + 16k de réflexion : 14336 bouclait, 20480 désormais.
         assert_eq!(compact_limit(40960, 26624), 20480);
+    }
+
+    /// Sans limite, une réflexion partie juste sous le seuil doit avoir au moins
+    /// la place que lui garde la limite par défaut.
+    #[test]
+    fn unlimited_reasoning_keeps_the_room_of_the_default_limit() {
+        let reserve = |reasoning_budget, reasoning| {
+            reserve_for(&PresetSettings {
+                reasoning_budget,
+                reasoning,
+                ..PresetSettings::default()
+            })
+        };
+        assert_eq!(reserve(Some(REASONING_BUDGET), Reasoning::On), 26624);
+        assert_eq!(reserve(None, Reasoning::On), 26624);
+        assert_eq!(reserve(None, Reasoning::Off), 10240);
     }
 
     #[test]

@@ -146,10 +146,11 @@
     return out;
   });
   // Seuil de compactage de Codex (miroir de `codex_config::compact_limit`) : contexte
-  // par requête, moins la réflexion et 10 240 de marge, entre 50 % et 75 % du contexte.
+  // par requête, moins la réflexion (16 384 si elle est illimitée) et 10 240 de marge,
+  // entre 50 % et 75 % du contexte.
   const compactAt = $derived.by(() => {
     const ctx = Math.floor((s.ctx || 0) / Math.max(1, s.parallel || 1));
-    const reserve = (s.reasoning === 'on' ? (s.reasoning_budget ?? 0) : 0) + 10240;
+    const reserve = (s.reasoning === 'on' ? (s.reasoning_budget ?? 16384) : 0) + 10240;
     return Math.max(Math.min(Math.round(ctx * 0.75), Math.max(0, ctx - reserve)), Math.floor(ctx / 2));
   });
   const verdictTone: Record<Verdict, Tone> = { fits: 'ok', tight: 'warn', offload: 'warn', no_fit: 'danger', unknown: 'neutral' };

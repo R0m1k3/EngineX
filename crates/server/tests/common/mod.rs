@@ -331,6 +331,7 @@ pub fn test_timings() -> Timings {
     Timings {
         keepalive: Duration::from_millis(200),
         wait_limit: Duration::from_secs(20),
+        first_byte: Duration::from_secs(20),
         probe_wait: Duration::from_secs(5),
         auto_loop: false,
         auto: AutoUpdateTimings {
