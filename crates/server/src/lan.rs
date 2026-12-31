@@ -30,7 +30,7 @@ const ALLOW_MAX: usize = 64;
 /// Consigne du modèle quand la coupure est faite.
 pub const INSTRUCTIONS: &str = "Internet est ouvert dans la sandbox, le réseau local (192.168.…, 10.…, la machine \
 hôte) est coupé, sauf les adresses permises par Michael. Si une de ces adresses échoue aussitôt (« Couldn't connect \
-to server », « Network is unreachable »), n'insiste pas et ne contourne pas : demande-lui de l'ajouter dans \
+to server », « Operation not permitted », EPERM), n'insiste pas et ne contourne pas : demande-lui de l'ajouter dans \
 Paramètres → Sessions → Adresses permises.";
 
 /// Le réglage : coupé, sauf choix contraire.
@@ -127,7 +127,7 @@ async fn relay(state: &AppState) -> Option<Result<(), String>> {
     let res = client
         .build()
         .ok()?
-        .get(format!("http://{host}/enginex/lan"))
+        .get(format!("http://{host}/enginex/cut"))
         .send()
         .await;
     let res = res.ok()?;

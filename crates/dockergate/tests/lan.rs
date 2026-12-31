@@ -3,21 +3,29 @@
 
 mod common;
 
-use common::{Seen, fake_docker, gate};
+use std::time::Duration;
+
+use common::{Seen, fake_docker, gate, gate_with};
 use serde_json::{Value, json};
 
 const START: &str = "/v1.47/containers/enginex-sbx-01234567/start";
-/// Dossier de données : lu dans les montages du conteneur d'EngineX.
-const APP: &str = r#"{"Id":"a","Config":{"Hostname":"a"},"Mounts":[{"Destination":"/data","Source":"/d"}]}"#;
+/// Conteneur d'EngineX : son dossier de données et son adresse chez les sandboxes.
+const APP: &str = r#"{"Id":"a","Config":{"Hostname":"a"},"Mounts":[{"Destination":"/data","Source":"/d"}],
+    "NetworkSettings":{"Networks":{"enginex-sandbox":{"IPAddress":"192.168.1.60"}}}}"#;
 
 /// Une sandbox en marche qui demande la coupure ; le conteneur qui coupe finit avec `code`.
 fn docker(path: &str, code: i64, running: bool) -> (u16, Value) {
     match path.trim_start_matches("/v1.47") {
         "/containers/enginex/json" => (200, serde_json::from_str(APP).unwrap()),
+        "/networks/enginex-sandbox" => (200, json!({"Driver": "bridge"})),
         "/containers/enginex-sbx-01234567/json" => {
             let labels = json!({"enginex.lan": "cut", "enginex.lan-allow": "192.168.1.20:5432,nas.lan"});
             let state = json!({"Running": running});
-            (200, json!({"Id": "f00d", "Config": {"Labels": labels}, "State": state}))
+            let host = json!({"NetworkMode": "enginex-sandbox"});
+            (
+                200,
+                json!({"Id": "f00d", "Config": {"Labels": labels}, "HostConfig": host, "State": state}),
+            )
         }
         "/containers/enginex-cut-01234567/wait" => (200, json!({"StatusCode": code})),
         "/containers/enginex-cut-01234567/logs" => (200, json!("Internet ne passe plus")),
@@ -75,7 +83,7 @@ async fn a_sandbox_is_started_once_its_network_is_cut() {
             "Image": "sha256:relais",
             "User": "0:0",
             "Entrypoint": ["/usr/local/bin/enginex", "lan-cut"],
-            "Cmd": ["192.168.1.20:5432", "nas.lan"],
+            "Cmd": ["192.168.1.20:5432", "nas.lan", "_near"],
             "Env": ["NVIDIA_VISIBLE_DEVICES=void"],
             "Tty": true,
             "HostConfig": {
@@ -89,6 +97,51 @@ async fn a_sandbox_is_started_once_its_network_is_cut() {
                 "MemorySwap": 268_435_456,
             },
         })
+    );
+}
+
+/// Réseau macvlan ou ipvlan (« br0 » d'Unraid) : ses autres machines sont celles de la maison.
+#[tokio::test]
+async fn on_the_home_network_only_enginex_stays_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen: Seen = Default::default();
+    let sock = fake_docker(dir.path(), seen.clone(), |_, p, _| match p {
+        "/networks/enginex-sandbox" => (200, json!({"Driver": "macvlan"})),
+        _ => docker(p, 0, true),
+    });
+    assert_eq!(start(&gate(sock, None).await).await.0, 200);
+    let spec: Value = serde_json::from_str(calls(&seen)[2].splitn(3, ' ').nth(2).unwrap()).unwrap();
+    assert_eq!(spec["Cmd"], json!(["192.168.1.20:5432", "nas.lan", "192.168.1.60"]));
+}
+
+/// Une coupure qui ne finit pas : la sandbox est arrêtée, et l'autre conteneur ne reste pas.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_that_never_ends_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen: Seen = Default::default();
+    let sock = fake_docker(dir.path(), seen.clone(), |_, p, _| {
+        if p.ends_with("/wait") {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        docker(p, 0, true)
+    });
+    let base = gate_with(sock, |c| c.cut_limit = Duration::from_millis(200)).await;
+    let (status, text) = start(&base).await;
+    assert_eq!(status, 500);
+    assert!(text.contains("délai dépassé"), "{text}");
+    killed_then_removed(&seen);
+}
+
+/// Les deux derniers appels : la sandbox d'abord, puis le conteneur qui devait couper.
+fn killed_then_removed(seen: &Seen) {
+    let calls = calls(seen);
+    let last: Vec<&str> = calls[calls.len() - 2..].iter().map(|l| l.trim()).collect();
+    assert_eq!(
+        last,
+        [
+            "POST /containers/enginex-sbx-01234567/kill",
+            "DELETE /containers/enginex-cut-01234567?force=true",
+        ]
     );
 }
 
@@ -107,14 +160,13 @@ async fn a_sandbox_is_killed_when_the_cut_fails() {
     ] {
         assert!(text.contains(said), "{text}");
     }
-    let last = calls(&seen).pop().unwrap();
-    assert!(last.starts_with("POST /containers/enginex-sbx-01234567/kill"), "{last}");
+    killed_then_removed(&seen);
 
     // Image du relais inconnue : rien ne démarre.
     let dir = tempfile::tempdir().unwrap();
     let seen: Seen = Default::default();
     let sock = fake_docker(dir.path(), seen.clone(), |_, p, _| match p {
-        p if p.contains("enginex-sbx") || p.contains("/enginex/") => docker(p, 0, true),
+        p if p.contains("enginex-s") || p.contains("/enginex/") => docker(p, 0, true),
         _ => (404, json!({"message": "No such container"})),
     });
     let base = gate(sock, None).await;
@@ -122,7 +174,7 @@ async fn a_sandbox_is_killed_when_the_cut_fails() {
     assert_eq!(status, 500);
     assert!(text.contains("ENGINEX_GATE_IMAGE"), "{text}");
     assert_eq!(calls(&seen), Vec::<String>::new());
-    let r = reqwest::get(format!("{base}/enginex/lan")).await.unwrap();
+    let r = reqwest::get(format!("{base}/enginex/cut")).await.unwrap();
     assert_eq!(r.status(), 500);
 }
 
@@ -141,7 +193,7 @@ async fn enginex_can_ask_whether_the_relay_cuts() {
     let dir = tempfile::tempdir().unwrap();
     let sock = fake_docker(dir.path(), Default::default(), |_, p, _| docker(p, 0, true));
     let base = gate(sock, Some("enginex-gate:ci")).await;
-    let r = reqwest::get(format!("{base}/enginex/lan")).await.unwrap();
+    let r = reqwest::get(format!("{base}/enginex/cut")).await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.json::<Value>().await.unwrap(), json!({"cut": true}));
 }
