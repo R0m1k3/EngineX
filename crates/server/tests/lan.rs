@@ -120,7 +120,7 @@ async fn relay(code: Arc<AtomicU16>) -> String {
         let code = StatusCode::from_u16(code.load(Ordering::SeqCst)).unwrap();
         async move {
             match req.uri().path() {
-                "/enginex/lan" => (code, axum::Json(json!({"message": "image inconnue"}))),
+                "/enginex/cut" => (code, axum::Json(json!({"message": "image inconnue"}))),
                 _ => (StatusCode::OK, axum::Json(json!([]))),
             }
             .into_response()

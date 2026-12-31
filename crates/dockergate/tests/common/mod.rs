@@ -3,6 +3,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{Router, extract::Request, http::StatusCode, response::IntoResponse};
@@ -32,8 +33,13 @@ pub fn fake_docker(dir: &Path, seen: Seen, answer: fn(&str, &str, &[u8]) -> (u16
 }
 
 /// Relais devant `sock` ; `image` : la sienne, sinon cherchée.
+#[allow(dead_code)]
 pub async fn gate(sock: PathBuf, image: Option<&str>) -> String {
-    let cfg = Config {
+    gate_with(sock, |c| c.image = image.map(String::from)).await
+}
+
+pub async fn gate_with(sock: PathBuf, edit: impl FnOnce(&mut Config)) -> String {
+    let mut cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         socket: sock,
         host_data: None,
@@ -41,8 +47,10 @@ pub async fn gate(sock: PathBuf, image: Option<&str>) -> String {
         data_dest: "/data".into(),
         images: vec!["ghcr.io/r0m1k3/enginex-devbox:latest".into()],
         networks: vec!["enginex-sandbox".into()],
-        image: image.map(String::from),
+        image: None,
+        cut_limit: Duration::from_secs(30),
     };
+    edit(&mut cfg);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, router(cfg)).await.unwrap() });

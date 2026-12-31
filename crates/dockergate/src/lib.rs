@@ -37,8 +37,6 @@ use policy::Policy;
 
 /// Corps d'une requête au plus (une création de conteneur fait quelques Kio).
 const BODY_MAX: usize = 1 << 20;
-/// Durée au plus de la coupure du réseau local (0,3 s d'habitude).
-const CUT_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -56,6 +54,8 @@ pub struct Config {
     /// Image du relais, pour le conteneur qui coupe le réseau local
     /// (`ENGINEX_GATE_IMAGE`) ; sinon lue dans son propre conteneur.
     pub image: Option<String>,
+    /// Durée au plus de la coupure du réseau local (0,3 s d'habitude).
+    pub cut_limit: Duration,
 }
 
 impl Config {
@@ -88,6 +88,7 @@ impl Config {
             images: list(var("ENGINEX_DEVBOX_IMAGE", "ghcr.io/r0m1k3/enginex-devbox:latest")),
             networks: list(var("ENGINEX_SANDBOX_NETWORK", "enginex-sandbox")),
             image: std::env::var("ENGINEX_GATE_IMAGE").ok().filter(|v| !v.is_empty()),
+            cut_limit: Duration::from_secs(30),
         })
     }
 }
@@ -162,13 +163,30 @@ impl Gate {
             .ok_or_else(|| "image du relais inconnue : indiquez ENGINEX_GATE_IMAGE".into())
     }
 
+    /// Où une sandbox joint EngineX sur le réseau `net` : partout si c'est un
+    /// pont de Docker, qui ne porte que des conteneurs. Un réseau macvlan ou
+    /// ipvlan est celui de la maison : seulement à l'adresse qu'EngineX y a.
+    async fn enginex_on(&self, net: &str) -> Result<Option<String>, String> {
+        let found = self.ask(Method::GET, &format!("/networks/{net}"), None).await;
+        let found = found.map_err(|e| format!("réseau « {net} » introuvable ({e})"))?;
+        let found: Value = serde_json::from_slice(&found).unwrap_or_default();
+        if found["Driver"] == "bridge" {
+            return Ok(Some(lan::NEAR.into()));
+        }
+        let app = self.inspect(&self.cfg.app).await.unwrap_or_default();
+        let ip = app["NetworkSettings"]["Networks"][net]["IPAddress"].as_str();
+        Ok(ip.filter(|a| !a.is_empty()).map(String::from))
+    }
+
     /// Démarre une sandbox. Si ses étiquettes le demandent, la réponse ne part
     /// qu'une fois son réseau local coupé ; après un échec elle est arrêtée,
     /// elle ne reste jamais ouverte sans qu'on le sache.
     async fn start_sandbox(&self, name: &str, start: hyper::Request<Full<Bytes>>) -> Result<Response, String> {
         let sandbox = self.inspect(name).await?;
         let cut = match lan::asked(&sandbox["Config"]["Labels"])? {
-            Some(allow) => {
+            Some(mut allow) => {
+                let net = sandbox["HostConfig"]["NetworkMode"].as_str().unwrap_or("none");
+                allow.extend(self.enginex_on(net).await?);
                 let id = sandbox["Id"].as_str().unwrap_or(name);
                 Some(lan::cut_spec(&self.own_image().await?, id, &allow))
             }
@@ -178,46 +196,49 @@ impl Gate {
         let Some(spec) = cut.filter(|_| res.status().is_success()) else {
             return Ok(res);
         };
-        let done = tokio::time::timeout(CUT_LIMIT, self.cut_lan(name, spec)).await;
-        let Err(e) = done.unwrap_or_else(|_| Err("délai dépassé".into())) else {
-            return Ok(res);
-        };
+        let cutter = name.replacen("-sbx-", "-cut-", 1);
+        let cut = tokio::time::timeout(self.cfg.cut_limit, self.cut_lan(name, &cutter, spec)).await;
+        let cut = cut.unwrap_or_else(|_| Err("délai dépassé".into()));
         // Arrêtée d'elle-même : son journal dit pourquoi, EngineX le lira.
-        if self.inspect(name).await.is_ok_and(|v| v["State"]["Running"] == false) {
-            return Ok(res);
+        let left_open = cut.is_err() && !self.inspect(name).await.is_ok_and(|v| v["State"]["Running"] == false);
+        if left_open {
+            let _ = self.ask(Method::POST, &format!("/containers/{name}/kill"), None).await;
         }
-        let _ = self.ask(Method::POST, &format!("/containers/{name}/kill"), None).await;
-        Err(format!(
-            "réseau local non coupé, sandbox arrêtée (Paramètres → Sessions → Réseau local) : {e}"
-        ))
+        self.remove(&cutter).await;
+        match cut {
+            Err(e) if left_open => Err(format!(
+                "réseau local non coupé, sandbox arrêtée (Paramètres → Sessions → Réseau local) : {e}"
+            )),
+            _ => Ok(res),
+        }
     }
 
-    /// Lance le conteneur qui coupe, attend sa fin et le supprime.
-    async fn cut_lan(&self, sandbox: &str, spec: Value) -> Result<(), String> {
-        let name = sandbox.replacen("-sbx-", "-cut-", 1);
-        let remove = format!("/containers/{name}?force=true");
+    /// Lance `cutter`, le conteneur qui coupe, et attend sa fin.
+    async fn cut_lan(&self, sandbox: &str, cutter: &str, spec: Value) -> Result<(), String> {
         // Laissé par un arrêt brutal du relais.
-        let _ = self.ask(Method::DELETE, &remove, None).await;
-        let create = format!("/containers/create?name={name}");
+        self.remove(cutter).await;
+        let create = format!("/containers/create?name={cutter}");
         self.ask(Method::POST, &create, Some(spec)).await?;
-        let run = async {
-            let call = async |method, what: &str| self.ask(method, &format!("/containers/{name}/{what}"), None).await;
-            call(Method::POST, "start").await?;
-            let end = call(Method::POST, "wait").await?;
-            let end: Value = serde_json::from_slice(&end).unwrap_or_default();
-            let log = call(Method::GET, "logs?stdout=true&stderr=true").await?;
-            let log = String::from_utf8_lossy(&log).trim().to_string();
-            if end["StatusCode"] != 0 {
-                return Err(format!("code {}, {log}", end["StatusCode"]));
-            }
-            if !log.is_empty() {
-                tracing::warn!("{sandbox} : {log}");
-            }
-            Ok(())
-        };
-        let run = run.await;
-        let _ = self.ask(Method::DELETE, &remove, None).await;
-        run
+        let call = async |method, what: &str| self.ask(method, &format!("/containers/{cutter}/{what}"), None).await;
+        call(Method::POST, "start").await?;
+        let end = call(Method::POST, "wait").await?;
+        let end: Value = serde_json::from_slice(&end).unwrap_or_default();
+        let log = call(Method::GET, "logs?stdout=true&stderr=true").await?;
+        let log = String::from_utf8_lossy(&log).trim().to_string();
+        if end["StatusCode"] != 0 {
+            return Err(format!("code {}, {log}", end["StatusCode"]));
+        }
+        if !log.is_empty() {
+            tracing::warn!("{sandbox} : {log}");
+        }
+        Ok(())
+    }
+
+    /// Supprime un conteneur, même en marche ; absent, c'est déjà fait.
+    async fn remove(&self, name: &str) {
+        let _ = self
+            .ask(Method::DELETE, &format!("/containers/{name}?force=true"), None)
+            .await;
     }
 
     async fn build_policy(&self) -> Result<Policy, String> {
@@ -333,8 +354,9 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
     };
     let api = strip_version(&path);
     let method = parts.method.as_str();
-    // Question d'EngineX au relais, pas à Docker : sait-il couper le réseau local ?
-    if (method, api) == ("GET", "/enginex/lan") {
+    // Question d'EngineX au relais, pas à Docker : sait-il couper le réseau local ? (Le premier
+    // relais à le faire répondait à `/enginex/lan` ; l'hôte y restait joignable.)
+    if (method, api) == ("GET", "/enginex/cut") {
         return match g.own_image().await {
             Ok(_) => axum::Json(json!({ "cut": true })).into_response(),
             Err(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &e),

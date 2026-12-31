@@ -441,8 +441,9 @@ async fn a_work_folder_replaced_by_a_link_is_never_mounted() {
 }
 
 /// Le réseau local, ouvert puis coupé, vu d'une vraie sandbox : une autre adresse privée de
-/// l'hôte répond d'abord, puis seulement là où c'est permis. EngineX reste joint. (Ici il
-/// tourne hors de Docker : la passerelle reste ouverte, ce qu'elle n'est pas en production.)
+/// l'hôte répond d'abord, puis seulement là où c'est permis, même à un programme qui nomme
+/// l'interface. EngineX reste joint. (Ici il tourne hors de Docker : la passerelle reste
+/// ouverte, ce qu'elle n'est pas en production.)
 #[tokio::test]
 #[ignore = "lancé par la CI (job sandbox-e2e, ENGINEX_TEST_DOCKER=1)"]
 async fn the_local_network_is_cut_in_a_real_docker_sandbox() {
@@ -460,31 +461,27 @@ async fn the_local_network_is_cut_in_a_real_docker_sandbox() {
     let (closed, allowed) = (device().await, device().await);
     let sid = new_session(&e, "auto").await;
     let base = format!("http://127.0.0.1:{port}");
-    let codes = async |want: &str| {
+    let codes = async |closed_answers: &str| {
         let path = format!("/api/sessions/{sid}/terminal");
         let mut ws = ws_connect(&base, &e.cookie, &path, Some(&base))
             .await
             .expect("terminal");
         let host = "host.docker.internal";
         let mut urls = format!("{host}:{closed} {host}:{allowed} {host}:{port}/api/health");
+        let mut want = vec![closed_answers, "200", "200"];
         if v6 {
             let gateway = "g=$(awk '$2==\"00\" && $5!~/^0+$/ {print $5; exit}' /proc/net/ipv6_route \
                            | sed 's/..../&:/g; s/:$//')\n";
             term_write(&mut ws, gateway).await;
             urls = format!("[$g]:{closed} {urls}");
+            want.insert(0, closed_answers);
         }
+        // Chaque adresse deux fois : comme tout le monde, puis en nommant l'interface.
         let curl = "curl -g -s -m 5 -o /dev/null -w '%{http_code} '";
-        term_write(
-            &mut ws,
-            &format!("r=$(for u in {urls}; do {curl} http://$u; done)\necho \"codes $r\"\n"),
-        )
-        .await;
-        let want = if v6 {
-            format!("{} {want}", &want[..3])
-        } else {
-            want.into()
-        };
-        term_read_until(&mut ws, &mut String::new(), &format!("codes {want}")).await;
+        let tries = format!("for u in {urls}; do {curl} http://$u; {curl} --interface eth0 http://$u; done");
+        term_write(&mut ws, &format!("r=$({tries})\necho \"codes $r\"\n")).await;
+        let want: Vec<&str> = want.iter().flat_map(|w| [*w, *w]).collect();
+        term_read_until(&mut ws, &mut String::new(), &format!("codes {}", want.join(" "))).await;
     };
 
     let set = async |v: Value| {
@@ -496,12 +493,12 @@ async fn the_local_network_is_cut_in_a_real_docker_sandbox() {
         set(json!({"lan_cut": false})).await,
         json!({"cut": false, "error": null})
     );
-    codes("200 200 200").await;
+    codes("200").await;
     // La même session, relancée par le changement de réglage.
     let allow = format!("host.docker.internal:{allowed}");
     let lan = set(json!({"lan_cut": true, "lan_allow": [allow]})).await;
     assert_eq!(lan, json!({"cut": true, "error": null}));
-    codes("000 200 200").await;
+    codes("000").await;
     // Le modèle le sait : il n'insiste pas et dit quoi régler.
     let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
     turn(&e, &sid, "Écris ok.txt").await;

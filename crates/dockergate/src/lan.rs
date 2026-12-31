@@ -9,6 +9,9 @@ use crate::netcut::Net;
 /// Adresse permise : la passerelle de la sandbox, donc l'hôte Docker (même nom
 /// que chez systemd-resolved). Pour un EngineX lancé hors de Docker.
 pub const GATEWAY: &str = "_gateway";
+/// Adresse permise : le réseau des sandboxes, où se trouve EngineX. Ajoutée par
+/// le relais quand ce réseau est un pont de Docker, donc sans appareil de la maison.
+pub const NEAR: &str = "_near";
 /// Mémoire du conteneur qui coupe.
 const MEMORY: u64 = 256 << 20;
 
@@ -27,7 +30,7 @@ pub fn asked(labels: &Value) -> Result<Option<Vec<String>>, String> {
 }
 
 /// Conteneur qui coupe : l'image du relais, dans le réseau de la sandbox
-/// `id`, avec la seule capacité d'y changer les routes. Aucun montage.
+/// `id`, avec la seule capacité de l'administrer. Aucun montage.
 pub fn cut_spec(image: &str, id: &str, allow: &[String]) -> Value {
     json!({
         "Image": image,
@@ -88,7 +91,7 @@ impl FromStr for Allowed {
             && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
             // `1.2.3` ou `300.1.1.1` : une adresse mal écrite, pas un nom.
             && host.bytes().any(|b| b.is_ascii_alphabetic());
-        if net.is_none() && !name_ok && host != GATEWAY {
+        if net.is_none() && !name_ok && host != GATEWAY && host != NEAR {
             return Err(bad());
         }
         Ok(Self {
