@@ -348,6 +348,10 @@ donc chaque demande :
   sauvegardes ;
 - Docker reçoit la demande réécrite d'après ce qui a été contrôlé, jamais le texte d'origine.
 
+Sa limite : il contrôle le chemin des dossiers montés, sans voir le disque de l'hôte. Si EngineX lui-même était piraté, un
+lien posé dans son dossier de données ferait monter un autre dossier de l'hôte, lu et écrit avec les droits de l'uid 1000.
+Une session, elle, ne le peut pas : EngineX ouvre chaque dossier sans suivre de lien et le conteneur vérifie ce qu'il voit.
+
 Le relais est sur un réseau interne que les sandboxes ne voient pas. Les sandboxes ont accès à Internet, pas au réseau
 local (voir plus bas), et joignent EngineX par `http://enginex:8090/v1`. Elles tournent en uid 1000, sans privilèges ni
 capacités, avec 8 Go de mémoire au plus, sans swap, et sur les cœurs de la machine moins 2 (`ENGINEX_SANDBOX_CPUS`)

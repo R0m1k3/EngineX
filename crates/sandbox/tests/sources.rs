@@ -2,7 +2,7 @@
 
 use std::{os::unix::fs::symlink, path::Path, process::Command};
 
-use enginex_sandbox::sources::{Sources, checked};
+use enginex_sandbox::sources::{Sources, checked, with_witness};
 
 /// Une session qui voit tout le topic remplace le dossier d'une autre par un lien.
 #[test]
@@ -66,4 +66,24 @@ fn the_container_compares_what_it_sees() {
     assert!(err.contains("/ n'est pas le dossier"), "{err}");
     // Rien de comparable (autre chemin vers les mêmes données) : on ne bloque pas.
     assert_eq!(run([Path::new("/"), Path::new("/")]).1, "lancé 0");
+}
+
+/// Un dossier monté seul (page Git) : sans rien d'autre à comparer, un lien passerait pour un
+/// autre chemin vers les mêmes données.
+#[test]
+fn a_lone_folder_comes_with_a_witness() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("workspace/projects/p/topics/t");
+    std::fs::create_dir_all(&repo).unwrap();
+    let binds = with_witness(d.path(), &[(repo.clone(), "REPO", true)]).unwrap();
+    let [(first, ..), (witness, _, writable)] = &binds[..] else {
+        panic!("{binds:?}")
+    };
+    assert_eq!((first, *writable), (&repo, false));
+    // Vide, et hors du topic, que la sandbox écrit.
+    assert_eq!(std::fs::read_dir(witness).unwrap().count(), 0);
+    assert!(!witness.starts_with(d.path().join("workspace")));
+    Sources::open(d.path(), binds.iter().map(|(p, ..)| p.as_path())).unwrap();
+    // Deux dossiers se comparent déjà entre eux.
+    assert_eq!(with_witness(d.path(), &binds).unwrap(), binds);
 }

@@ -8,6 +8,12 @@
 //! ([`policy::Policy`]). Si EngineX est compromis, il ne peut toujours créer
 //! que des sandboxes.
 //!
+//! Limite : le relais ne voit pas le disque de l'hôte. Il contrôle le chemin
+//! d'un montage, pas un lien qu'EngineX aurait lui-même posé dans son dossier
+//! de données : Docker le suivrait, et la sandbox verrait un autre dossier de
+//! l'hôte avec les droits de l'uid 1000. (Une sandbox ne peut pas s'en servir
+//! contre EngineX : `enginex_sandbox::sources`.)
+//!
 //! Lancé par `enginex dockergate` (même image qu'EngineX).
 
 pub mod lan;

@@ -83,7 +83,7 @@ pub fn is_git(topic: &TopicInfo) -> bool {
 async fn helper(
     state: &AppState,
     session_id: &str,
-    binds: Vec<(std::path::PathBuf, &'static str, bool)>,
+    binds: Vec<enginex_sandbox::Bind>,
     script: &'static str,
     env: Vec<(String, String)>,
     timeout: Duration,
