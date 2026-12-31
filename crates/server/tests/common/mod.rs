@@ -749,7 +749,11 @@ pub async fn env_sessions(script: &[Value]) -> (Env, FakeAs) {
 /// Le modèle peut-il poser une question dans cette session ? Lu dans la
 /// configuration et les consignes données à Codex.
 pub fn may_ask(e: &Env, fake: &FakeAs, sid: &str) -> bool {
-    let path = e.dir.path().join(format!("data/sessions/{sid}/codex/config.toml"));
+    let path = e
+        .state
+        .config()
+        .data_dir
+        .join(format!("sessions/{sid}/codex/config.toml"));
     let toml: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let on = toml["features"].get("default_mode_request_user_input").is_some();
     let start = &fake.received("thread/start")[0]["params"];
@@ -947,7 +951,11 @@ pub fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
 
 /// Fait du topic `inbox` un dépôt git avec un commit (`a.txt`) ; `origin` si donné.
 pub fn make_git_topic(e: &Env, origin: Option<&str>) -> PathBuf {
-    let dir = e.dir.path().join("data/workspace/projects/general/topics/inbox");
+    let dir = e
+        .state
+        .config()
+        .data_dir
+        .join("workspace/projects/general/topics/inbox");
     std::fs::create_dir_all(&dir).unwrap();
     git_in(&dir, &["init", "-q"]);
     std::fs::write(dir.join("a.txt"), "un\n").unwrap();
@@ -1010,7 +1018,11 @@ pub async fn mcp_tool(e: &Env, key: &str, name: &str, args: Value) -> (String, b
 /// Dossier de travail d'une session : son dossier propre
 /// (`<topic>/sessions/<work_dir>`), sinon le dossier du topic.
 pub async fn work_dir(e: &Env, sid: &str) -> PathBuf {
-    let topic = e.dir.path().join("data/workspace/projects/general/topics/inbox");
+    let topic = e
+        .state
+        .config()
+        .data_dir
+        .join("workspace/projects/general/topics/inbox");
     let b = e.get(&format!("/api/sessions/{sid}")).await.body;
     match b["session"]["work_dir"].as_str() {
         Some(n) => topic.join("sessions").join(n),

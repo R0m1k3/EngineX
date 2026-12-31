@@ -12,7 +12,7 @@
 
 pub mod policy;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use axum::{
 };
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use percent_encoding::percent_decode_str;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 
@@ -200,6 +200,18 @@ fn parse_query(q: &str) -> Result<HashMap<String, String>, String> {
     Ok(out)
 }
 
+/// Caractères codés dans un paramètre : tous sauf ceux qui n'ont aucun sens dans une adresse.
+const ENCODED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+/// L'inverse de [`parse_query`] : Docker reçoit les paramètres contrôlés, pas
+/// le texte d'origine qu'il pourrait découper autrement.
+fn write_query(q: &HashMap<String, String>) -> String {
+    let enc = |s: &str| utf8_percent_encode(s, ENCODED).to_string();
+    let sorted: BTreeMap<_, _> = q.iter().collect();
+    let pairs: Vec<String> = sorted.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
+    pairs.join("&")
+}
+
 /// `/v1.47/containers/x/json` → `/containers/x/json`.
 fn strip_version(path: &str) -> &str {
     let rest = path.strip_prefix("/v").unwrap_or("");
@@ -245,13 +257,16 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
             verdict = policy.check(method, api, &query, &body);
         }
     }
-    if let Err(e) = verdict {
-        tracing::warn!("refusé : {method} {api} : {e}");
-        return deny(StatusCode::FORBIDDEN, &e);
-    }
-    let uri = match parts.uri.query() {
-        Some(q) => format!("{path}?{q}"),
-        None => path.to_string(),
+    let body = match verdict {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("refusé : {method} {api} : {e}");
+            return deny(StatusCode::FORBIDDEN, &e);
+        }
+    };
+    let uri = match write_query(&query) {
+        q if q.is_empty() => path.to_string(),
+        q => format!("{path}?{q}"),
     };
     let mut out = hyper::Request::builder().method(parts.method.clone()).uri(uri);
     for (k, v) in &parts.headers {
@@ -263,7 +278,7 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
             out = out.header(k, v);
         }
     }
-    let Ok(out) = out.header(header::HOST, "docker").body(Full::new(body)) else {
+    let Ok(out) = out.header(header::HOST, "docker").body(Full::new(body.into())) else {
         return deny(StatusCode::BAD_REQUEST, "requête illisible");
     };
     match docker(&g.cfg.socket, out).await {
@@ -307,5 +322,9 @@ mod tests {
         assert_eq!(q["name"], "enginex-sbx-1");
         assert_eq!(q["filters"], r#"{"label":["a=b"]}"#);
         assert!(parse_query("name=enginex-sbx-1&name=autre").is_err());
+        // Réécrits : mêmes paramètres, plus rien à découper autrement (`;`, `&`).
+        let sent = write_query(&parse_query("name=enginex-sbx-1&t=a;b%26c+d").unwrap());
+        assert_eq!(sent, "name=enginex-sbx-1&t=a%3Bb%26c%20d");
+        assert_eq!(write_query(&parse_query("").unwrap()), "");
     }
 }

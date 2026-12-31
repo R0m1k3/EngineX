@@ -16,8 +16,11 @@ async fn fake_docker(dir: &std::path::Path, seen: Seen) -> std::path::PathBuf {
         let seen = seen.clone();
         async move {
             let line = format!("{} {}", req.method(), req.uri());
-            seen.lock().unwrap().push(line);
             let path = req.uri().path().to_string();
+            let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+            seen.lock()
+                .unwrap()
+                .push(format!("{line} {}", String::from_utf8_lossy(&body)));
             if path.ends_with("/containers/enginex/json") || path.ends_with("/containers/abcdef012345/json") {
                 return axum::Json(json!({
                     "Id": format!("abcdef012345{}", "0".repeat(52)),
@@ -27,8 +30,7 @@ async fn fake_docker(dir: &std::path::Path, seen: Seen) -> std::path::PathBuf {
                 .into_response();
             }
             if path.ends_with("/containers/create") {
-                let b = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
-                let v: Value = serde_json::from_slice(&b).unwrap();
+                let v: Value = serde_json::from_slice(&body).unwrap();
                 return (
                     axum::http::StatusCode::CREATED,
                     axum::Json(json!({"Id": "c1", "image": v["Image"]})),
@@ -145,5 +147,44 @@ async fn sandboxes_pass_and_the_rest_never_reaches_docker() {
     );
     for never in ["unraid-vm", "/info", "/exec", "all=true"] {
         assert!(!all.contains(never), "{never} est arrivé à Docker :\n{all}");
+    }
+}
+
+/// Docker fusionne un objet donné deux fois et lit les clés sans leur casse : il ne doit
+/// recevoir que l'objet contrôlé, et aucun corps hors des créations (`start` en acceptait un).
+#[tokio::test]
+async fn docker_receives_only_what_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen: Seen = Default::default();
+    let base = gate(fake_docker(dir.path(), seen.clone()).await).await;
+    let post = async |path: &str, body: String| {
+        let r = reqwest::Client::new().post(format!("{base}{path}"));
+        let r = r.header("content-type", "application/json").body(body);
+        r.send().await.unwrap().status().as_u16()
+    };
+    let evil = r#"{"Privileged":true,"PidMode":"host","Binds":["/:/hote:rw"]}"#;
+    let twice = spec()
+        .to_string()
+        .replacen(r#""HostConfig":"#, &format!(r#""HostConfig":{evil},"HostConfig":"#), 1);
+    post("/v1.47/containers/create?name=enginex-sbx-01234567", twice).await;
+    let other_case =
+        spec()
+            .to_string()
+            .replacen(r#""HostConfig":"#, &format!(r#""hostconfig":{evil},"HostConfig":"#), 1);
+    let status = post("/v1.47/containers/create?name=enginex-sbx-01234567", other_case).await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        post("/v1.23/containers/enginex-sbx-01234567/start", evil.into()).await,
+        200
+    );
+
+    let seen = seen.lock().unwrap().join("\n");
+    assert!(seen.contains("/containers/enginex-sbx-01234567/start"), "{seen}");
+    for never in ["PidMode", "/hote", "\"Privileged\":true"] {
+        assert!(!seen.contains(never), "{never} est arrivé à Docker :\n{seen}");
+    }
+    for l in seen.lines().filter(|l| l.contains("containers/create")) {
+        let body: Value = serde_json::from_str(l.splitn(3, ' ').nth(2).unwrap()).unwrap();
+        assert_eq!(body, spec());
     }
 }

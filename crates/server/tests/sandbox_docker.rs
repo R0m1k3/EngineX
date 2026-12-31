@@ -1,8 +1,8 @@
 //! Bout en bout Docker : vraie image devbox (vrai Codex dedans), vrai
-//! docker-socket-proxy, EngineX dans le processus du test, faux llama-server.
-//! Ignoré par défaut ; lancé par la CI (job `sandbox-e2e`), qui prépare le
-//! réseau `enginex-sandbox-test` et le proxy (`CONTAINERS=1 IMAGES=1 POST=1`,
-//! port 127.0.0.1:23750) et lance ce test sous l'uid 1000 :
+//! relais Docker (`enginex dockergate`), EngineX dans le processus du test, faux
+//! llama-server. Ignoré par défaut ; lancé par la CI (job `sandbox-e2e`), qui prépare
+//! le réseau `enginex-sandbox-test` et le relais (port 127.0.0.1:23750) et lance ce
+//! test sous l'uid 1000 :
 //!   ENGINEX_TEST_DOCKER=1 ENGINEX_DEVBOX_IMAGE=enginex-devbox:ci \
 //!     cargo test -p enginex-server --test sandbox_docker -- --ignored
 
@@ -11,10 +11,13 @@ mod common;
 use std::{os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
 
 use common::*;
-use enginex_server::config::SandboxBackend;
+use enginex_server::config::{Config, SandboxBackend};
 use serde_json::{Value, json};
 
 const PROXY: &str = "http://127.0.0.1:23750";
+/// Dossier de données que le relais connaît (`ENGINEX_HOST_DATA` dans `ci.yml`) : il ne
+/// monte rien d'autre. Vidé au début de chaque test (`--test-threads=1`).
+const HOST_DATA: &str = "/tmp/enginex-e2e";
 const SECRET: &str = "e2e-secret12";
 
 async fn until_long(ev: &mut Sse, name: &str, secs: u64) -> Value {
@@ -31,17 +34,20 @@ async fn until_long(ev: &mut Sse, name: &str, secs: u64) -> Value {
 /// EngineX avec le backend Docker, servi sur `0.0.0.0:port` (joignable depuis
 /// la sandbox par la passerelle de l'hôte).
 async fn docker_env(model: &str) -> (Env, u16, PathBuf, tempfile::TempDir) {
-    docker_env_with(model, None).await
+    docker_env_with(model, |c| c.data_dir = HOST_DATA.into()).await
 }
 
-/// `host_data` : dossier de l'hôte donné à Docker à la place de `<data>`.
-async fn docker_env_with(model: &str, host_data: Option<PathBuf>) -> (Env, u16, PathBuf, tempfile::TempDir) {
+/// `tweak` : dernier réglage de la configuration. Par défaut, `<data>` n'est pas le
+/// dossier de l'hôte que Docker monte.
+async fn docker_env_with(model: &str, tweak: impl FnOnce(&mut Config)) -> (Env, u16, PathBuf, tempfile::TempDir) {
     assert_eq!(
         std::env::var("ENGINEX_TEST_DOCKER").as_deref(),
         Ok("1"),
         "ENGINEX_TEST_DOCKER=1 attendu"
     );
     let image = std::env::var("ENGINEX_DEVBOX_IMAGE").unwrap_or_else(|_| "enginex-devbox:ci".into());
+    let _ = std::fs::remove_dir_all(HOST_DATA);
+    std::fs::create_dir_all(PathBuf::from(HOST_DATA).join("workspace")).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let chat_log = tmp.path().join("chat.log");
     let port = free_port();
@@ -56,13 +62,14 @@ async fn docker_env_with(model: &str, host_data: Option<PathBuf>) -> (Env, u16, 
             c.sandbox.backend = SandboxBackend::Docker;
             c.sandbox.docker_host = "tcp://127.0.0.1:23750".into();
             c.sandbox.network = "enginex-sandbox-test".into();
-            c.sandbox.host_data = Some(host_data.unwrap_or_else(|| c.data_dir.clone()));
+            c.sandbox.host_data = Some(HOST_DATA.into());
             c.sandbox.devbox_image = image;
             c.sandbox.api_url = format!("http://host.docker.internal:{port}/v1");
             c.sandbox.host_gateway = true;
             c.web.preview_bind = Some("127.0.0.1:0".parse().unwrap());
             c.timings.sandbox.ready_wait = Duration::from_secs(120);
             c.timings.sandbox.rpc_timeout = Duration::from_secs(60);
+            tweak(c);
         },
     )
     .await;
@@ -418,9 +425,7 @@ async fn copy_session_in_a_real_docker_sandbox() {
 async fn wrong_host_data_is_refused_before_any_sandbox() {
     // Dossier de l'hôte qui n'est pas `<data>` (ENGINEX_HOST_DATA faux) : EX
     // écrirait ailleurs, la sandbox ne démarre pas et la raison est donnée.
-    let other = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(other.path().join("workspace")).unwrap();
-    let (e, _port, _log, _tmp) = docker_env_with("model-e2e", Some(other.path().to_path_buf())).await;
+    let (e, _port, _log, _tmp) = docker_env_with("model-e2e", |_| {}).await;
     let sid = new_session(&e, "auto").await;
     let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
     let r = turn(&e, &sid, "Écris ok.txt").await;

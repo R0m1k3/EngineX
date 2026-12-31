@@ -1,5 +1,5 @@
-//! Backend Docker (bollard), par le docker-socket-proxy
-//! (`CONTAINERS=1 IMAGES=1 POST=1`). La spec vient de `spec::container_spec`.
+//! Backend Docker (bollard), par le relais filtrant (`enginex dockergate`). La
+//! spec vient de `spec::container_spec`.
 
 use std::{
     collections::HashMap,

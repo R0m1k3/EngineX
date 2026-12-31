@@ -1,5 +1,9 @@
 //! Ce qu'EngineX a le droit de demander à Docker. Tout le reste est refusé :
 //! la liste est fermée, une clé ou une route inconnue ne passe pas.
+//!
+//! Docker ne lit pas une requête comme nous (clé donnée deux fois : il
+//! fusionne ; casse des clés : il l'ignore). [`Policy::check`] rend donc le
+//! corps à transmettre, réécrit d'après ce qui a été contrôlé.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -8,6 +12,9 @@ use serde_json::Value;
 
 /// Noms des conteneurs d'EngineX (`spec::container_name`, `helper_name`).
 const NAME_PREFIXES: [&str; 2] = ["enginex-sbx-", "enginex-helper-"];
+/// Utilisateur des sandboxes et des conteneurs d'aide. Comparé tel quel :
+/// Docker lit `00` comme root.
+const USER: &str = "1000:1000";
 /// Clés permises à la racine de la création d'un conteneur.
 const TOP_KEYS: [&str; 8] = [
     "Image",
@@ -67,16 +74,31 @@ fn no(msg: impl Into<String>) -> Result<(), String> {
     Err(msg.into())
 }
 
-/// Clés présentes (non nulles) hors de `allowed`.
+/// Clés hors de `allowed`, même nulles : `"capdrop": null` efface `CapDrop`
+/// du côté de Docker.
 fn unknown_keys<'a>(v: &'a Value, allowed: &[&str]) -> Vec<&'a str> {
     v.as_object()
-        .map(|o| {
-            o.iter()
-                .filter(|(k, v)| !v.is_null() && !allowed.contains(&k.as_str()))
-                .map(|(k, _)| k.as_str())
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| !allowed.contains(k))
+        .collect()
+}
+
+/// Les dossiers qu'EngineX monte, donnés sous le dossier de données. Rien
+/// d'autre : la base, `master.key`, les sauvegardes, la mémoire et les jetons
+/// des autres sessions sont à côté.
+fn mountable(rel: &Path, rw: bool) -> bool {
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    match parts.as_deref() {
+        // Topic, ou dossier propre d'une session dans ce topic.
+        Some(["workspace", "projects", _, "topics", _, ..]) => true,
+        // Contrôle du dossier de l'hôte (`sandboxes::check_host_data`).
+        Some(["workspace"]) => !rw,
+        Some(["sessions", _, "codex" | "run" | "attachments" | "work"]) => true,
+        Some(["cache" | "snapshots", _]) => true,
+        _ => false,
+    }
 }
 
 fn strings<'a>(v: &'a Value, what: &str) -> Result<Vec<&'a str>, String> {
@@ -103,12 +125,8 @@ impl Policy {
         self.images.iter().any(|i| i == image)
     }
 
-    /// `source` est-il un sous-dossier montable du dossier de données ? Au
-    /// moins deux niveaux sous la racine : ni la racine (base, coffre,
-    /// `master.key`), ni un dossier entier comme `sessions` (jetons et
-    /// journaux de toutes les sessions). Seul `workspace` se monte en entier
-    /// (contrôle du dossier de l'hôte, `sandboxes::check_host_data`).
-    fn bind_source_ok(&self, source: &str) -> bool {
+    /// `source` est-il, sur l'hôte, un dossier qu'EngineX monte ?
+    fn bind_source_ok(&self, source: &str, rw: bool) -> bool {
         let p = Path::new(source);
         if !p.is_absolute()
             || !p
@@ -117,10 +135,7 @@ impl Policy {
         {
             return false;
         }
-        match p.strip_prefix(&self.host_data) {
-            Ok(rel) => rel.components().count() >= 2 || rel == Path::new("workspace"),
-            Err(_) => false,
-        }
+        p.strip_prefix(&self.host_data).is_ok_and(|rel| mountable(rel, rw))
     }
 
     /// Création d'un conteneur : le corps entier est contrôlé.
@@ -139,10 +154,8 @@ impl Policy {
         if !self.image_ok(image) {
             return no(format!("image refusée : {image}"));
         }
-        let user = body["User"].as_str().unwrap_or("");
-        let uid = user.split(':').next().unwrap_or("");
-        if uid.is_empty() || uid == "0" || uid == "root" || !uid.bytes().all(|b| b.is_ascii_digit()) {
-            return no("utilisateur refusé : un uid numérique autre que 0 est exigé");
+        if body["User"] != USER {
+            return no(format!("utilisateur refusé : {USER} est exigé"));
         }
         let h = &body["HostConfig"];
         if !h.is_object() {
@@ -152,7 +165,7 @@ impl Policy {
         if !extra.is_empty() {
             return no(format!("réglages d'hôte refusés : {}", extra.join(", ")));
         }
-        if h["Privileged"].as_bool().unwrap_or(false) {
+        if !matches!(h["Privileged"], Value::Null | Value::Bool(false)) {
             return no("conteneur privilégié refusé");
         }
         if !strings(&h["CapDrop"], "CapDrop")?.contains(&"ALL") {
@@ -169,9 +182,9 @@ impl Policy {
         for b in strings(&h["Binds"], "Binds")? {
             let parts: Vec<&str> = b.split(':').collect();
             let ok = parts.len() == 3
-                && self.bind_source_ok(parts[0])
-                && parts[1].starts_with('/')
-                && matches!(parts[2], "rw" | "ro");
+                && matches!(parts[2], "rw" | "ro")
+                && self.bind_source_ok(parts[0], parts[2] == "rw")
+                && parts[1].starts_with('/');
             if !ok {
                 return no(format!("montage refusé : {b}"));
             }
@@ -185,10 +198,34 @@ impl Policy {
     }
 
     /// Une requête de l'API Docker : `path` sans le préfixe de version, déjà
-    /// décodé ; `body` pour la création d'un conteneur.
-    pub fn check(&self, method: &str, path: &str, query: &HashMap<String, String>, body: &[u8]) -> Result<(), String> {
+    /// décodé. Rend le corps à transmettre : l'objet contrôlé pour la création
+    /// d'un conteneur, rien pour les autres appels (`start` acceptait autrefois
+    /// un `HostConfig`).
+    pub fn check(
+        &self,
+        method: &str,
+        path: &str,
+        query: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
-        match (method, seg.as_slice()) {
+        if (method, seg.as_slice()) == ("POST", &["containers", "create"]) {
+            let v: Value = serde_json::from_slice(body).map_err(|_| "corps de création illisible".to_string())?;
+            self.check_create(query.get("name").map(String::as_str).unwrap_or(""), &v)?;
+            return serde_json::to_vec(&v).map_err(|e| e.to_string());
+        }
+        self.check_call(method, path, &seg, query).map(|()| Vec::new())
+    }
+
+    /// Les appels sans corps.
+    fn check_call(
+        &self,
+        method: &str,
+        path: &str,
+        seg: &[&str],
+        query: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        match (method, seg) {
             ("GET" | "HEAD", ["_ping"]) | ("GET", ["version"]) => Ok(()),
             ("GET", ["containers", "json"]) => {
                 // La liste de tous les conteneurs de l'hôte ne sort pas :
@@ -204,10 +241,6 @@ impl Policy {
                 } else {
                     no("liste des conteneurs : filtre enginex.owner exigé")
                 }
-            }
-            ("POST", ["containers", "create"]) => {
-                let v: Value = serde_json::from_slice(body).map_err(|_| "corps de création illisible".to_string())?;
-                self.check_create(query.get("name").map(String::as_str).unwrap_or(""), &v)
             }
             ("GET", ["containers", id, "json"]) if sandbox_name(id) || self.is_app(id) => Ok(()),
             ("GET", ["containers", id, "logs"]) if sandbox_name(id) => Ok(()),
@@ -349,15 +382,17 @@ mod tests {
             ),
             (
                 "sortie par ..",
-                Box::new(|v| v["HostConfig"]["Binds"] = json!(["/mnt/user/appdata/enginex/a/../../../../etc:/e:ro"])),
+                Box::new(|v| {
+                    v["HostConfig"]["Binds"] = json!(["/mnt/user/appdata/enginex/cache/../../../../etc:/e:ro"])
+                }),
             ),
             (
                 "dossier voisin",
-                Box::new(|v| v["HostConfig"]["Binds"] = json!(["/mnt/user/appdata/enginex-autre/a/b:/e:ro"])),
+                Box::new(|v| v["HostConfig"]["Binds"] = json!(["/mnt/user/appdata/enginex-autre/cache/site:/e:ro"])),
             ),
             (
                 "option de montage",
-                Box::new(|v| v["HostConfig"]["Binds"] = json!(["/mnt/user/appdata/enginex/a/b:/e:rw,rshared"])),
+                Box::new(|v| v["HostConfig"]["Binds"] = json!(["/mnt/user/appdata/enginex/cache/site:/e:rw,rshared"])),
             ),
             (
                 "hôte ajouté",
@@ -370,6 +405,16 @@ mod tests {
             ),
             ("autre image", Box::new(|v| v["Image"] = json!("alpine:latest"))),
             ("root", Box::new(|v| v["User"] = json!("0:0"))),
+            ("root écrit autrement", Box::new(|v| v["User"] = json!("00:1000"))),
+            ("uid trop grand", Box::new(|v| v["User"] = json!("4294967296:1000"))),
+            // Docker lit les clés sans leur casse et la dernière gagne : ces deux-là
+            // effaceraient un réglage contrôlé.
+            ("HostConfig effacé", Box::new(|v| v["hostconfig"] = Value::Null)),
+            ("CapDrop effacé", Box::new(|v| v["HostConfig"]["capdrop"] = Value::Null)),
+            (
+                "privilégié en texte",
+                Box::new(|v| v["HostConfig"]["Privileged"] = json!("true")),
+            ),
             ("root par son nom", Box::new(|v| v["User"] = json!("root"))),
             ("sans utilisateur", Box::new(|v| v["User"] = Value::Null)),
             ("point d'entrée", Box::new(|v| v["Entrypoint"] = json!(["/bin/sh"]))),
@@ -384,6 +429,52 @@ mod tests {
         }
         assert!(p.check_create("unraid-vm", &base).is_err());
         assert!(p.check_create("", &base).is_err());
+    }
+
+    /// Seuls les dossiers qu'EngineX monte vraiment : ni la base, ni les clés, ni ce
+    /// qui les contient (sauvegardes, données mises de côté).
+    #[test]
+    fn only_the_folders_enginex_mounts() {
+        let p = policy();
+        let mount = |rel: &str, mode: &str| {
+            let mut v = fixture("helper-spec.json");
+            v["HostConfig"]["Binds"] = json!([format!("/mnt/user/appdata/enginex/{rel}:/x:{mode}")]);
+            p.check_create("enginex-helper-01234567-snap", &v)
+        };
+        for rel in [
+            "workspace/projects/site/topics/front",
+            "workspace/projects/site/topics/front/sessions/2026-12-31-01234567",
+            "sessions/0123456789abcdef/codex",
+            "sessions/0123456789abcdef/run",
+            "sessions/0123456789abcdef/attachments",
+            "sessions/0123456789abcdef/work",
+            "cache/site",
+            "snapshots/topic-7.git",
+        ] {
+            mount(rel, "rw").unwrap_or_else(|e| panic!("{rel} : {e}"));
+        }
+        for rel in [
+            "",
+            "master.key",
+            "enginex.db",
+            "backups/enginex-2026-12-31.tar.gz",
+            "before-restore-1/master.key",
+            "app/db-before-1.sqlite",
+            "tmp/backup",
+            "workspace/memory",
+            "workspace/projects",
+            "workspace/projects/site",
+            "workspace/projects/site/topics",
+            "sessions",
+            "sessions/0123456789abcdef",
+            "cache",
+            "snapshots",
+        ] {
+            assert!(mount(rel, "ro").is_err(), "« {rel} » devrait être refusé");
+        }
+        // Tout `workspace` : en lecture, pour le contrôle du dossier de l'hôte.
+        mount("workspace", "ro").unwrap();
+        assert!(mount("workspace", "rw").is_err());
     }
 
     #[test]

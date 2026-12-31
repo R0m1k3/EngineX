@@ -343,8 +343,10 @@ donc chaque demande :
   (`enginex-sbx-*`, `enginex-helper-*`), lire leurs journaux, tirer l'image de la devbox. Pas d'`exec`, de volumes, de
   réseaux, ni d'accès aux autres conteneurs de l'hôte ;
 - une création de conteneur est refusée si elle sort de la spec des sandboxes : privilégié, capacité ajoutée,
-  périphérique, réseau ou pid de l'hôte, montage hors d'un sous-dossier de `/data`, autre image, autre réseau,
-  utilisateur root.
+  périphérique, réseau ou pid de l'hôte, autre image, autre réseau, utilisateur root, ou montage d'un autre dossier
+  que ceux des sessions (topics, copies, pièces jointes, cache, instantanés) : ni la base, ni les clés, ni les
+  sauvegardes ;
+- Docker reçoit la demande réécrite d'après ce qui a été contrôlé, jamais le texte d'origine.
 
 Le relais est sur un réseau interne que les sandboxes ne voient pas. Les sandboxes ont accès à Internet (et au réseau
 local) et joignent EngineX par `http://enginex:8090/v1`. Elles tournent en uid 1000, sans privilèges ni capacités,
