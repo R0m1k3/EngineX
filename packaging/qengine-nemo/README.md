@@ -14,12 +14,15 @@ et ajoute :
   d'autant de moins. Un pas lit w1 en entier et 18 % seulement de w2 ;
 - `M5_PROMOTE_MS`, au lancement : durée maximale d'un échange d'experts, 4 ms sinon.
 
-`build.sh 2560 <dossier>` compile la bibliothèque pour deux cartes RTX 30xx ou 50xx, avec
-les outils CUDA 13.1 que `cuda.py` télécharge et vérifie. Compter un quart d'heure.
+`build.sh <lignes> <dossier>` compile la bibliothèque pour deux cartes RTX 30xx ou 50xx,
+avec les outils CUDA 13.1 que `cuda.py` télécharge et vérifie. Compter un quart d'heure.
+
+Partages publiés : 2 560 (62,5 %), autant d'experts en VRAM sur les deux cartes ; 2 688
+(65,6 %), moins d'octets à lire sur le lien étroit.
 
 ## Publier une nouvelle version
 
-1. Changer `version` : le flux `qengine-nemo` compile et publie sous ce nom. Une version
-   publiée n'est jamais remplacée, les EngineX installés vérifient sa somme.
+1. Changer `version` avec la recette : le flux `qengine-nemo` compile et publie sous ce
+   nom. Une version publiée n'est jamais remplacée, les EngineX installés vérifient sa somme.
 2. Reporter le nom dans `native::version`, l'adresse, la taille et la somme dans
    `crates/server/src/motors.json`, et le partage dans `qengine::SHARES`.

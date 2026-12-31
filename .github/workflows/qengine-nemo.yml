@@ -1,34 +1,70 @@
 name: qengine-nemo
 
-# Bibliothèque NemoChonk de QEngine pour deux cartes inégales : compilée quand sa
-# version change (ou à la main), publiée une seule fois sous ce nom.
+# Bibliothèques NemoChonk de QEngine pour deux cartes inégales : compilées quand la
+# recette change (ou à la main), publiées ensemble, une seule fois par version.
 on:
   push:
     paths:
+      - .github/workflows/qengine-nemo.yml
+      - packaging/qengine-nemo/build.sh
+      - packaging/qengine-nemo/cuda.py
+      - packaging/qengine-nemo/share.patch
       - packaging/qengine-nemo/version
   workflow_dispatch:
 
+env:
+  GH_TOKEN: ${{ github.token }}
+
 jobs:
-  build:
+  version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
+    outputs:
+      tag: ${{ steps.read.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Version pas encore publiée
+      - id: read
+        name: Version pas encore publiée
         run: |
           tag=$(cat packaging/qengine-nemo/version)
           if gh release view "$tag" > /dev/null 2>&1; then
             echo "::error::$tag est déjà publiée : changer packaging/qengine-nemo/version"
             exit 1
           fi
-          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        rows: [2560, 2688]
+    steps:
+      - uses: actions/checkout@v4
       - name: Compilation
-        run: packaging/qengine-nemo/build.sh 2560 dist
+        run: packaging/qengine-nemo/build.sh ${{ matrix.rows }} dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: share-${{ matrix.rows }}
+          path: dist
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publication
         run: |
-          printf 'Bibliothèque NemoChonk de QEngine 2.7.3 (licence MIT) pour deux cartes inégales, téléchargée par EngineX.\n\nRecette : packaging/qengine-nemo, révision %s.\n' "$GITHUB_SHA" > notes.txt
+          (cd dist && sha256sum -c ./*.sha256)
+          printf 'Bibliothèques NemoChonk de QEngine 2.7.3 (licence MIT) pour deux cartes inégales, téléchargées par EngineX.\n\nRecette : packaging/qengine-nemo, révision %s.\n' "$GITHUB_SHA" > notes.txt
           gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --latest=false --notes-file notes.txt dist/*
