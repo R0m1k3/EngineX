@@ -393,6 +393,10 @@ async fn a_trial_gives_the_engine_back_by_default() {
     // Sans archive, QEngine relit toute la conversation à chaque appel.
     let archive: f64 = n.var("QE_KV_ARCHIVE_GB").unwrap().parse().unwrap();
     assert!(archive >= 1.0, "{archive}");
+    // Avec sa réserve d'origine (8 Go libres), il la vide dès qu'un gros modèle
+    // remplit la mémoire vive, et relit tout là aussi.
+    let reserve: f64 = n.var("QE_MEM_MARGIN_GB").expect("réserve").parse().unwrap();
+    assert!((2.0..=4.0).contains(&reserve), "{reserve}");
 }
 
 /// QEngine démarre quand même s'il manque de place, avec un contexte plus
@@ -443,6 +447,41 @@ async fn an_engine_that_dies_after_the_checks_is_not_kept() {
         n.e.until("/api/engine", |v| v["trial"] == false && v["loaded"].is_object())
             .await;
     assert_eq!(engine["loaded"]["id"], n.before);
+}
+
+/// Cartes de tailles différentes : une bibliothèque compilée pour un partage
+/// inégal des experts, et des réglages fins, choisis par preset.
+#[tokio::test]
+async fn an_uneven_share_runs_its_own_library() {
+    let set = json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true,"share":2560,
+        "tune":{"M5_PROMOTE_EVERY":8,"M5_PROMOTE_LOG":1}});
+    let n = native(set, None).await;
+    let lib =
+        n.e.state
+            .config()
+            .engines_dir()
+            .join("native/qengine-nemo-share-1/libqmistral5-2560.so");
+    std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+    std::fs::write(&lib, "bibliothèque").unwrap();
+    let t = n.trial(json!({})).await;
+    assert_eq!(t["status"], "done", "{t}");
+    assert!(
+        n.argv().contains(&format!("--engine-lib {}", lib.display())),
+        "{}",
+        n.argv()
+    );
+    assert_eq!(n.var("M5_PROMOTE_EVERY").as_deref(), Some("8"));
+    assert_eq!(n.var("M5_PROMOTE_LOG").as_deref(), Some("1"));
+    // Une nouvelle compilation de cette bibliothèque redemandera un essai.
+    assert_eq!(t["configuration"]["build"], "qengine-nemo-share-1", "{t}");
+}
+
+#[tokio::test]
+async fn an_equal_share_keeps_the_original_library() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    n.trial(json!({})).await;
+    assert!(!n.argv().contains("--engine-lib"), "{}", n.argv());
+    assert_eq!(n.var("M5_PROMOTE_EVERY"), None);
 }
 
 /// Une carte seule : QEngine calcule lui-même la place des experts.

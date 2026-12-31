@@ -272,5 +272,19 @@
       "size": 148277847,
       "sha": "2461f341662cdfe9c286bfdc0c697d1ef3e31b196ef3d95990494c27902e537a"
     }
+  ],
+  "qengine-nemo-share": [
+    {
+      "url": "https://github.com/R0m1k3/EngineX/releases/download/qengine-nemo-share-1/libqmistral5-2560.so.tar.gz",
+      "kind": "share",
+      "size": 76802268,
+      "sha": "9aa709a209dc84af35ec72c7e2454b38fd633220d446f3c14d1e7842786e8346"
+    },
+    {
+      "url": "https://github.com/R0m1k3/EngineX/releases/download/qengine-nemo-share-1/libqmistral5-2688.so.tar.gz",
+      "kind": "share",
+      "size": 76803112,
+      "sha": "d087a3c0f50af63670acb6b3db75edde1bb499260c595fcafe719e24a0e4ec34"
+    }
   ]
 }

@@ -49,6 +49,14 @@ pub(crate) async fn configuration(state: &AppState, p: &PresetRow) -> Result<Val
                 .fetch_optional(state.db())
                 .await?
         }
+        // Le partage inégal des experts tourne sur une bibliothèque à part.
+        "qengine" => {
+            let q = serde_json::from_str::<crate::drivers::Options>(&p.driver_options)?.qengine;
+            q.share
+                .and_then(|_| crate::native::version(crate::native::share::PACKAGE))
+                .map(str::to_string)
+                .or_else(|| Some(tag.clone()))
+        }
         _ => Some(tag.clone()),
     };
     Ok(

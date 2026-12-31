@@ -188,7 +188,10 @@ pub(super) fn nemo_env(q: &crate::qengine::Options) -> Vec<(String, String)> {
             ("M5_COLD_KEEP_GB", format!("{keep:.2}")),
         ]);
     }
-    env.into_iter().map(|(k, v)| (k.into(), v)).collect()
+    let mut env: Vec<(String, String)> = env.into_iter().map(|(k, v)| (k.into(), v)).collect();
+    env.retain(|(k, _)| !q.tune.contains_key(k));
+    env.extend(q.tune.iter().map(|(k, v)| (k.clone(), v.to_string())));
+    env
 }
 pub async fn spec(
     s: &AppState,
@@ -303,8 +306,10 @@ pub async fn spec(
                 let free = f64::from(mib) * 1_048_576. / 1e9;
                 args.extend(["--free-vram".into(), format!("{free:.3}")]);
             }
-            // Conversations gardées en mémoire vive (Gio). À zéro, QEngine relit
-            // tout le contexte à chaque appel. Il s'arrête avant la réserve du système.
+            // Conversations gardées en mémoire vive (Gio). À zéro, QEngine relit tout
+            // le contexte à chaque appel. Il les jette dès que le serveur a moins de
+            // mémoire libre que sa réserve : 8 Go par défaut, or NemoChonk n'en laisse
+            // pas plus sur 64 Go. L'archive étant bornée, 3 Go suffisent.
             let archive = if matches!(package, super::QWEN27 | super::venus::PACKAGE) {
                 args.extend(qwen_args(&q));
                 "6"
@@ -313,6 +318,10 @@ pub async fn spec(
                     args.extend(["--mtp-k".into(), "0".into()]);
                 }
                 env.extend(nemo_env(&q));
+                if let Some(rows) = q.share {
+                    let lib = super::share::library(s, rows).await?;
+                    args.extend(["--engine-lib".into(), lib.display().to_string()]);
+                }
                 "3"
             };
             for (key, value) in [
@@ -320,6 +329,7 @@ pub async fn spec(
                 ("QE_MAX_SEQS", "1"),
                 ("QE_READ_AHEAD", "0"),
                 ("QE_KV_ARCHIVE_GB", archive),
+                ("QE_MEM_MARGIN_GB", "3"),
             ] {
                 env.push((key.into(), value.into()))
             }

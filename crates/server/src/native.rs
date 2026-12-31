@@ -41,6 +41,7 @@ static CATALOG: LazyLock<HashMap<String, Vec<Artifact>>> =
     LazyLock::new(|| serde_json::from_str(include_str!("motors.json")).expect("catalogue des moteurs"));
 pub mod copy;
 pub mod nemo;
+pub mod share;
 pub mod venus;
 pub const QWEN27: &str = "qengine-qwen38";
 pub fn package(p: &crate::presets::PresetRow) -> &str {
@@ -66,6 +67,7 @@ pub fn version(name: &str) -> Option<&'static str> {
         "qengine" => Some("qengine-mistral5-1"),
         venus::PACKAGE => Some("qengine-venus-kf4-2b637f6e"),
         QWEN27 => Some("qengine-qwen38-27b-23af0959"),
+        share::PACKAGE => Some("qengine-nemo-share-1"),
         _ => None,
     }
 }
@@ -216,6 +218,7 @@ fn destination(kind: &str, path: &Path) -> Option<PathBuf> {
         "q35" if text == "app/build/libqflash_q35.so" => PathBuf::from("build/libqflash_q35.so"),
         "qwen27" if text == "app/build/libqengine.so" => PathBuf::from("build/libqengine.so"),
         "mistral" if text == "app/build_mistral5/libqmistral5.so" => PathBuf::from("build_mistral5/libqmistral5.so"),
+        "share" if text.starts_with("libqmistral5-") && text.ends_with(".so") => text.into(),
         "server" => Path::new("server").join(path.strip_prefix("app/server").ok()?),
         _ => return None,
     };
@@ -407,7 +410,7 @@ mod tests {
     use runtime::valid_call;
     #[test]
     fn catalogue() {
-        assert_eq!(CATALOG.len(), 5);
+        assert_eq!(CATALOG.len(), 6);
         for (name, files) in CATALOG.iter() {
             assert!(version(name).is_some());
             for f in files {

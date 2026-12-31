@@ -6,6 +6,26 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Partages inégaux publiés : lignes d'un expert, sur 4 096, gardées par la
+/// première carte. Chacun a sa bibliothèque (`packaging/qengine-nemo`).
+pub const SHARES: [u16; 2] = [2560, 2688];
+/// Réglages fins de NemoChonk : variables de QEngine acceptées et leurs bornes.
+/// Uniquement des nombres, jamais un chemin ni un texte.
+const TUNES: [(&str, f64, f64); 11] = [
+    ("M5_COLD_AHEAD", 0., 400.),
+    ("M5_COLD_KEEP_GB", 0.5, 4.),
+    ("M5_LOOP_LOG", 0., 1.),
+    ("M5_PROMOTE_EVERY", 1., 1024.),
+    ("M5_PROMOTE_LOG", 0., 1.),
+    ("M5_PROMOTE_MARGIN", 0., 1000.),
+    ("M5_PROMOTE_MAX", 1., 4096.),
+    ("M5_PROMOTE_MS", 0.5, 100.),
+    ("M5_PROMOTE_PRIOR", 0., 1000.),
+    ("M5_PROMOTE_WINDOW", 16., 100_000.),
+    ("M5_W1_MORE", 0., 400.),
+];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,6 +42,13 @@ pub struct Options {
     /// Mio laissés libres sur chaque carte ; la marge de QEngine sinon.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) margin_mib: Option<u32>,
+    /// Part de la première carte dans chaque expert de NemoChonk (`SHARES`) ;
+    /// la moitié sinon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) share: Option<u16>,
+    /// Réglages fins de NemoChonk (`TUNES`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) tune: BTreeMap<String, f64>,
 }
 
 impl Default for Options {
@@ -34,6 +61,8 @@ impl Default for Options {
             kv4: false,
             mtp: false,
             margin_mib: None,
+            share: None,
+            tune: BTreeMap::new(),
         }
     }
 }
@@ -49,6 +78,22 @@ impl Options {
             return Err(ApiError::Invalid(
                 "La marge par carte de QEngine va de 256 à 4096 Mio.".into(),
             ));
+        }
+        if self
+            .share
+            .is_some_and(|rows| self.secondary.is_none() || !SHARES.contains(&rows))
+        {
+            return Err(ApiError::Invalid(
+                "Le partage inégal des experts demande deux cartes et un partage proposé par EngineX.".into(),
+            ));
+        }
+        for (name, value) in &self.tune {
+            let known = TUNES.iter().find(|(n, ..)| n == name);
+            if !known.is_some_and(|(_, min, max)| (*min..=*max).contains(value)) {
+                return Err(ApiError::Invalid(format!(
+                    "Réglage fin de QEngine inconnu ou hors limites : {name}."
+                )));
+            }
         }
         Ok(())
     }
@@ -118,6 +163,25 @@ mod tests {
         let back: Options = serde_json::from_str(&saved).unwrap();
         assert!(back.mtp);
         assert_eq!(back.margin_mib, Some(512));
+    }
+
+    /// Partage inégal et réglages fins : valeurs connues seulement, rien d'autre
+    /// qu'un nombre n'arrive au moteur.
+    #[test]
+    fn share_and_tune_are_closed_lists() {
+        let read = |v: serde_json::Value| serde_json::from_value::<Options>(v).map(|o| o.validate().is_ok());
+        let ok = |v| read(v).unwrap_or(false);
+        assert!(ok(serde_json::json!({"share": 2560})));
+        assert!(!ok(serde_json::json!({"share": 2048})), "partage égal : champ absent");
+        assert!(!ok(serde_json::json!({"share": 2560, "secondary": null})));
+        assert!(ok(
+            serde_json::json!({"tune": {"M5_PROMOTE_EVERY": 8, "M5_PROMOTE_LOG": 1}})
+        ));
+        assert!(!ok(serde_json::json!({"tune": {"M5_PROMOTE_EVERY": 0}})));
+        assert!(!ok(serde_json::json!({"tune": {"M5_PROMOTE_EVERY": "8; id"}})));
+        assert!(!ok(serde_json::json!({"tune": {"QE_STEER": 1}})));
+        let saved = serde_json::to_value(Options::default()).unwrap();
+        assert!(saved.get("share").is_none() && saved.get("tune").is_none(), "{saved}");
     }
 
     /// Une marge trop faible ferait échouer le chargement, un quart d'heure plus tard.

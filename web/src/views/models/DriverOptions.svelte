@@ -13,6 +13,12 @@
   } = $props();
   const qe = $derived(options.qengine);
   const contexts = [32768, 65536, 131072];
+  // Lignes de chaque expert, sur 4 096, gardées par la carte principale.
+  const shares = [
+    { value: 0, label: 'La moitié de chaque expert' },
+    { value: 2560, label: '62,5 %, si elle est la plus grande' },
+    { value: 2688, label: '65,6 %, si la seconde attend encore' },
+  ];
   let explain = $state('');
   const protectedPreset = $derived(preset.active || preset.default || !!preset.loaded_engine);
   function choose(name: Driver) {
@@ -58,9 +64,12 @@
   <div class="fields">
     <Input label="Carte principale" type="number" min="0" max="255" bind:value={qe.primary} />
     <Input label="Seconde carte" type="number" min="0" max="255" placeholder="Aucune" value={qe.secondary ?? ''}
-      oninput={e => qe.secondary = num(e.currentTarget.value)} />
+      oninput={e => { qe.secondary = num(e.currentTarget.value); if (qe.secondary == null) qe.share = undefined; }} />
     <Select label="Contexte" bind:value={qe.ctx} options={contexts.map(value => ({value, label: value.toLocaleString('fr-FR') + ' jetons'}))} />
     <Input label="Marge par carte" unit="Mio" type="number" min="256" max="4096" placeholder="Auto" value={qe.margin_mib ?? ''} oninput={e => qe.margin_mib = num(e.currentTarget.value) ?? undefined} />
+    {#if arch === 'nemochonk' && qe.secondary != null}
+      <Select label="Part de la carte principale" value={qe.share ?? 0} options={shares} onchange={e => qe.share = Number(e.currentTarget.value) || undefined} />
+    {/if}
     {#if arch === 'nemochonk'}
       <Switch bind:checked={qe.original}>Projections en BF16</Switch>
     {:else}
