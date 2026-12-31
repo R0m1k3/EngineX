@@ -18,20 +18,19 @@ pub fn fake_bin() -> PathBuf {
         })
 }
 
-/// Un port libre sur 127.0.0.1.
-/// Jamais deux fois le même dans un binaire de test (un port rendu par le
-/// noyau peut être redonné au test voisin avant d'être écouté).
+/// Port libre hors de la plage éphémère de Linux (32768-60999), comme dans les tests du
+/// serveur : une connexion d'un test voisin pouvait le prendre avant son ouverture
+/// (AddrInUse en CI). Jamais deux fois le même dans un binaire de test.
 pub fn free_port() -> u16 {
-    use std::sync::Mutex;
+    use std::{
+        hash::{BuildHasher, RandomState},
+        sync::Mutex,
+    };
     static GIVEN: Mutex<Vec<u16>> = Mutex::new(Vec::new());
     let mut given = GIVEN.lock().unwrap();
     loop {
-        let p = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if !given.contains(&p) {
+        let p = 20_000 + (RandomState::new().hash_one(0) % 12_000) as u16;
+        if !given.contains(&p) && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() {
             given.push(p);
             return p;
         }

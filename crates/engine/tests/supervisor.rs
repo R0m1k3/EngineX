@@ -369,6 +369,7 @@ fn a_loaded_engine_survives_an_exec() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "replaced_by_its_next_version", "--ignored", "--nocapture"])
         .env("EXEC_DIR", dir.path())
+        .env("EXEC_PORT", common::free_port().to_string())
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
@@ -384,9 +385,9 @@ fn a_loaded_engine_survives_an_exec() {
 async fn replaced_by_its_next_version() {
     use std::os::unix::process::CommandExt;
     let dir = std::path::PathBuf::from(std::env::var("EXEC_DIR").unwrap());
-    let (port_file, pid_file) = (dir.join("port"), dir.join("pid"));
+    let port = std::env::var("EXEC_PORT").unwrap().parse().unwrap();
+    let pid_file = dir.join("pid");
     let Ok(engine) = std::env::var("EXEC_ENGINE") else {
-        let port = common::free_port();
         // Un moteur bavard : ses lignes doivent encore arriver après la relance.
         let bin = common::wrapper(&dir.join("bin"), "");
         let talk = std::fs::read_to_string(&bin)
@@ -396,7 +397,6 @@ async fn replaced_by_its_next_version() {
         let s = sup(&dir, port, Duration::from_secs(10));
         s.start(spec(bin, port)).await.unwrap();
         std::fs::write(pid_file, ready_pid(&s).await.to_string()).unwrap();
-        std::fs::write(port_file, port.to_string()).unwrap();
         let engine = s.handoff().await.expect("moteur prêt, à transmettre");
         let err = std::process::Command::new(std::env::current_exe().unwrap())
             .args(std::env::args().skip(1))
@@ -404,7 +404,6 @@ async fn replaced_by_its_next_version() {
             .exec();
         panic!("exec : {err}");
     };
-    let port = std::fs::read_to_string(port_file).unwrap().parse().unwrap();
     let before: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
     let s = sup(&dir, port, Duration::from_secs(10));
     s.adopt(&engine);
