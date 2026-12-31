@@ -627,25 +627,28 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         host_error = Some(e);
     }
     let backend = sb.backend_state();
-    let (docker, image_present, codex) = match &backend {
-        Some(Ok(b)) => match &**b {
-            Backend::Docker(d) => {
-                // Le nombre de sandboxes vivantes vient du serveur, même
-                // lorsque Docker tarde à répondre pendant un transfert.
-                let check = async {
-                    let s = d.status().await;
-                    let codex = if s.image_present { d.codex_version().await } else { None };
-                    (json!({"reachable":s.reachable,"error":s.error}), s.image_present, codex)
-                };
-                tokio::time::timeout(std::time::Duration::from_secs(8),check).await.unwrap_or_else(|_|(
+    let docker = async {
+        match &backend {
+            Some(Ok(b)) => match &**b {
+                Backend::Docker(d) => {
+                    // Le nombre de sandboxes vivantes vient du serveur, même
+                    // lorsque Docker tarde à répondre pendant un transfert.
+                    let check = async {
+                        let s = d.status().await;
+                        let codex = if s.image_present { d.codex_version().await } else { None };
+                        (json!({"reachable":s.reachable,"error":s.error}), s.image_present, codex)
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(8),check).await.unwrap_or_else(|_|(
                     json!({"reachable":false,"error":"Docker ne répond pas après 8 secondes. Présence de la devbox non vérifiée."}),false,None
                 ))
-            }
-            Backend::Local(_) => (json!({"reachable": false, "error": null}), false, None),
-        },
-        Some(Err(e)) => (json!({"reachable": false, "error": e}), false, None),
-        None => (json!({"reachable": false, "error": null}), false, None),
+                }
+                Backend::Local(_) => (json!({"reachable": false, "error": null}), false, None),
+            },
+            Some(Err(e)) => (json!({"reachable": false, "error": e}), false, None),
+            None => (json!({"reachable": false, "error": null}), false, None),
+        }
     };
+    let ((docker, image_present, codex), lan) = tokio::join!(docker, crate::lan::status(&state));
     let last_at: Option<i64> = setting(&state, "devbox.last_pull_at")
         .await?
         .and_then(|v| v.parse().ok());
@@ -659,7 +662,7 @@ pub async fn status(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         "image": {"name": cfg.devbox_image, "present": image_present, "codex": codex, "latest": latest,
                   "last_pull_at": last_at, "last_pull_error": last_err},
         "live": sb.live.lock().expect("verrou").len(),
-        "lan": crate::lan::status(&state).await,
+        "lan": lan,
     })))
 }
 
