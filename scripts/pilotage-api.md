@@ -32,6 +32,18 @@ Dans Paramètres, ouvrez Moteur puis Installer. Par API, envoyez `POST /api/engi
 
 Avec ik_llama.cpp et NemoChonk, le gabarit accepte uniquement `low`, `high` et `max`. EngineX utilise `low` si vous demandez de couper la réflexion, y compris pour un compactage. Le modèle peut donc encore produire une réflexion courte. Cette conversion ne modifie aucun réglage enregistré.
 
+Avec QEngine, la réflexion choisie dans la session devient le niveau du modèle :
+
+| Session | NemoChonk | Qwen3.8-27B | Agent-Venus |
+|---|---|---|---|
+| Réflexion courte | `low` | `low` | `low` |
+| Réflexion normale | `high` | `medium` | `high` |
+| Réflexion longue | `max` | `xhigh` | `xhigh` |
+
+EngineX n’ajoute aucune limite de longueur. « Sans réflexion » la coupe avec Qwen3.8-27B et Agent-Venus. NemoChonk ne sait pas la couper et reste à `low`. Un client de l’API qui envoie `reasoning_effort` suit la même table ; `xhigh`, `max` et `ultra` y valent « longue ».
+
+QEngine écrit ce niveau avant la conversation : en changer en cours de route la fait relire une fois en entier. Les résumés et le tour de mémoire gardent donc le niveau de la session. La réflexion d’un résumé s’arrête après 64 jetons.
+
 Pour Qwen3.8-27B, utilisez `POST /api/engines/qengine/install` avec `{"weights":true,"model":"qwen38-27b"}`. Ce profil télécharge séparément 19,5 Go de poids INT4 et 836 Mo de programme. Aucun téléchargement de NemoChonk n’est nécessaire. Dupliquez un preset de Qwen3.8-27B du dépôt GGUF officiel ou Unsloth. Vérifiez le programme avec `POST /api/engines/qengine/check` et `{"tag":"qwen38-27b"}`. Le champ `qengine_weights` de l’inventaire indique les profils installés. L’export du banc externe reste réservé à NemoChonk et Qwen4.
 
 Suivez `job` sur `GET /api/engine/versions`. Le téléchargement vérifie le SHA-256 de chaque fichier du catalogue intégré. Relancer la même installation reprend les poids interrompus. Le modèle chargé reste en service. Le contrôle `POST /api/engines/{nom}/check` avec `{}` vérifie le démarrage du programme. Il ne prouve pas qu’un modèle tient en mémoire.

@@ -913,8 +913,15 @@ impl Hub {
             let _ = sessions::set_session_field(&state, &self.id, "memory_seen", Some(sha)).await;
         }
         // Effort repris à chaque tour (Codex le garde d'un tour à l'autre) ; le
-        // tour de mémoire réfléchit peu.
-        let effort = if self.turn_origin() == Some("memory") {
+        // tour de mémoire réfléchit peu, sauf si changer de niveau fait relire
+        // toute la conversation.
+        let short = self.turn_origin() == Some("memory")
+            && !v1::active(&state)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|p| crate::native::effort_in_head(&p.package));
+        let effort = if short {
             "low".to_string()
         } else {
             session.effort.clone().unwrap_or_else(|| "medium".into())

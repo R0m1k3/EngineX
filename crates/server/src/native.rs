@@ -65,9 +65,26 @@ pub fn bans_tool_calls(package: &str) -> bool {
 pub fn reads_any_call(package: &str) -> bool {
     package == "qengine"
 }
-/// Gabarits qui écrivent l'effort de réflexion en tête du texte.
+/// QEngine écrit le niveau de réflexion avant la conversation : en changer la lui
+/// fait relire en entier.
 pub fn effort_in_head(package: &str) -> bool {
-    matches!(package, "qengine" | venus::PACKAGE)
+    is_qengine(package)
+}
+/// Niveau du modèle pour la réflexion d'une session. Chaque modèle de QEngine en a
+/// trois, comme elle (courte, normale, longue), mais `/props` ne les annonce pas.
+pub fn effort_level(package: &str, effort: &str) -> Option<&'static str> {
+    let [low, medium, high] = match package {
+        "qengine" => ["low", "high", "max"],
+        QWEN27 => ["low", "medium", "xhigh"],
+        venus::PACKAGE => ["low", "high", "xhigh"],
+        _ => return None,
+    };
+    match effort {
+        "low" => Some(low),
+        "medium" => Some(medium),
+        "high" | "xhigh" | "max" | "ultra" => Some(high),
+        _ => None,
+    }
 }
 pub fn qwen27(p: &crate::presets::PresetRow) -> bool {
     p.arch == "qwen35"
@@ -424,6 +441,15 @@ pub(crate) use runtime::{allowed, compatible, diagnostic, exercise, qualified, s
 mod tests {
     use super::*;
     use runtime::valid_call;
+    /// Vérifié avec le serveur et les gabarits de QEngine 2.7.3 : à un autre niveau,
+    /// les trois modèles ne retrouvent rien de la conversation en cache.
+    #[test]
+    fn every_qengine_model_writes_its_effort_first() {
+        for package in ["qengine", QWEN27, venus::PACKAGE] {
+            assert!(effort_in_head(package), "{package}");
+        }
+        assert!(!effort_in_head("llama.cpp"));
+    }
     #[test]
     fn catalogue() {
         assert_eq!(CATALOG.len(), 6);

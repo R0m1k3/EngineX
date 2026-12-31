@@ -145,13 +145,30 @@ async fn native(options: serde_json::Value, served: Option<u32>) -> Native {
 /// `last` : réponse à la mesure de vitesse, après les deux contrôles.
 async fn measured(options: serde_json::Value, served: Option<u32>, last: serde_json::Value) -> Native {
     let dir = tempfile::tempdir().unwrap();
-    let smi = dir.path().join("nvidia-smi");
+    let smi = two_cards(dir.path());
+    let e = common::env_cfg("", |c| c.nvidia_smi = smi).await;
+    installed(e, dir, options, served, last).await
+}
+
+/// `nvidia-smi` factice : une RTX 5060 Ti et une RTX 3060.
+fn two_cards(dir: &std::path::Path) -> std::path::PathBuf {
+    let smi = dir.join("nvidia-smi");
     executable(
         &smi,
         "#!/bin/sh\necho '0, NVIDIA GeForce RTX 5060 Ti, 16311, 500, 40, 620.70.06'\n\
          echo '1, NVIDIA GeForce RTX 3060, 12288, 300, 45, 620.70.06'\n",
     );
-    let e = common::env_cfg("", |c| c.nvidia_smi = smi).await;
+    smi
+}
+
+/// QEngine et ses poids posés dans `e`, avec un preset prêt à essayer.
+async fn installed(
+    e: common::Env,
+    dir: tempfile::TempDir,
+    options: serde_json::Value,
+    served: Option<u32>,
+    last: serde_json::Value,
+) -> Native {
     let before = common::make_active_preset(&e).await;
     sqlx::query("UPDATE models SET meta=json_set(meta,'$.arch','nemochonk')")
         .execute(e.state.db())
@@ -226,6 +243,14 @@ impl Native {
     fn argv(&self) -> String {
         let seen = std::fs::read_to_string(&self.seen).unwrap();
         seen.lines().find_map(|l| l.strip_prefix("argv ")).unwrap().to_string()
+    }
+    /// Essaie le preset, le garde en service et rend une clé pour lui parler.
+    async fn serve(&self) -> String {
+        assert_eq!(self.trial(json!({"keep":true})).await["status"], "done");
+        self.e
+            .until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+            .await;
+        common::new_key(&self.e, "codex").await
     }
     /// Dernière demande reçue par le moteur.
     fn asked(&self) -> serde_json::Value {
@@ -732,6 +757,45 @@ async fn a_new_preset_on_nemochonk_weights_uses_qengine() {
     }
 }
 
+/// QEngine n'annonce pas ses niveaux de réflexion et démarre avec `--think 0` : un
+/// niveau envoyé seul y reste sans effet, comme le choix de la session.
+#[tokio::test]
+async fn the_reasoning_chosen_in_a_session_reaches_the_model() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    let key = n.serve().await;
+    let ask = async |effort: &str| {
+        let body = json!({"model":"x","stream":true,"reasoning":{"effort":effort},"input":"Bonjour"});
+        n.respond(&key, body).await
+    };
+    for (effort, level) in [("low", "low"), ("medium", "high"), ("high", "max")] {
+        let got = ask(effort).await;
+        assert_eq!(got["reasoning_effort"], level, "{effort} : {got}");
+        assert_eq!(got["enable_thinking"], true, "{effort} : {got}");
+        assert!(got["thinking_budget"].is_null(), "limite cachée : {got}");
+    }
+    let got = ask("none").await;
+    assert_eq!(got["reasoning_effort"], "none");
+    assert!(got["enable_thinking"].is_null(), "{got}");
+}
+
+/// L'écran d'un preset QEngine n'a pas d'onglet « Réponses » : ce que ses réglages
+/// gardent du GGUF ne coupe pas la réflexion sans que personne ne le voie.
+#[tokio::test]
+async fn hidden_reasoning_settings_do_not_apply_to_qengine() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    sqlx::query("UPDATE presets SET settings=json_set(settings,'$.reasoning','off','$.reasoning_budget',512)")
+        .execute(n.e.state.db())
+        .await
+        .unwrap();
+    let key = n.serve().await;
+    let body = json!({"model":"x","stream":true,"reasoning":{"effort":"medium"},"input":"Bonjour"});
+    let got = n.respond(&key, body).await;
+    assert_eq!(got["reasoning_effort"], "high", "{got}");
+    // Codex résume assez tôt pour laisser sa place à cette réflexion.
+    let toml = n.e.get("/api/codex-config").await.body["toml"].to_string();
+    assert!(toml.contains("model_auto_compact_token_limit = 38912"), "{toml}");
+}
+
 /// Codex demande son résumé sans les outils. Or QEngine les écrit, avec l'effort,
 /// en tête du texte : il relirait toute la conversation (30 s à 49 000 jetons).
 #[tokio::test]
@@ -756,12 +820,41 @@ async fn a_summary_starts_like_its_conversation() {
     let asked = ask("fil", json!([]), summary).await;
     assert_eq!(asked["tools"], talk["tools"], "{asked}");
     assert_eq!(asked["tool_choice"], "none", "un résumé n'agit pas");
-    assert_eq!(asked["reasoning_effort"], talk["reasoning_effort"]);
+    assert_eq!(talk["reasoning_effort"], "max", "{talk}");
+    for same in ["reasoning_effort", "enable_thinking"] {
+        assert_eq!(asked[same], talk[same], "{same}");
+    }
     assert_eq!(asked["messages"][1], talk["messages"][1]);
+    // Même niveau, mais fermé tout de suite : un résumé n'a pas à réfléchir.
+    assert_eq!(asked["thinking_budget"], 64, "{asked}");
+    assert!(talk["thinking_budget"].is_null(), "{talk}");
 
     // Conversation inconnue (EngineX redémarré) : la demande part telle quelle.
     let asked = ask("autre", json!([]), summary).await;
     assert!(asked["tools"].is_null() && asked["tool_choice"].is_null(), "{asked}");
+}
+
+/// Dix minutes sans message, et un tour de mémoire suit dans la même conversation.
+/// À un autre niveau, elle serait relue en entier, puis encore au retour.
+#[tokio::test]
+async fn the_memory_turn_keeps_the_reasoning_of_its_conversation() {
+    let steps = common::script_with("text", |_| {});
+    let end = common::step_pos(&steps, 0, common::is_send("turn/completed"));
+    let dir = tempfile::tempdir().unwrap();
+    let smi = two_cards(dir.path());
+    let (e, codex) = common::env_sessions_cfg(&steps[..=end], "", |c| c.nvidia_smi = smi).await;
+    let options = json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true});
+    let n = installed(e, dir, options, None, json!({"content":"Le renard saute."})).await;
+    n.serve().await;
+    let sid = common::new_session(&n.e, "auto").await;
+    let choice = json!({"preset_id":n.candidate,"effort":"high"});
+    let r = n.e.send("PATCH", &format!("/api/sessions/{sid}"), choice).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let mut ev = common::sse(&n.e, &format!("/api/sessions/{sid}/events")).await;
+    assert!(enginex_server::bridge::hub(&n.e.state, &sid).start_memory_turn(&n.e.state));
+    ev.until("turn_stored", |v| v["turn"]["origin"] == "memory").await;
+    let start = &codex.received("turn/start")[0]["params"];
+    assert_eq!(start["effort"], "high", "{start}");
 }
 
 /// Raccourcir une ancienne étape fait relire tout ce qui la suit : tant que le

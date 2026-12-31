@@ -757,6 +757,7 @@ async fn idle_session_runs_a_memory_turn_then_stops() {
     );
     let start = &fake.received("turn/start")[1]["params"];
     assert_eq!(start["approvalPolicy"], "untrusted", "{start}");
+    assert_eq!(start["effort"], "low", "{start}");
     assert_eq!(inputs(&fake, 1).last().unwrap(), enginex_server::memory::END_PROMPT);
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verifications")
         .fetch_one(e.state.db())
