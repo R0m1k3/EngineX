@@ -1,0 +1,342 @@
+diff --git a/src/models/mistral5/engine_other.cu b/src/models/mistral5/engine_other.cu
+new file mode 100644
+index 0000000..4867ca0
+--- /dev/null
++++ b/src/models/mistral5/engine_other.cu
+@@ -0,0 +1,8 @@
++// The numbers of cards that a build for two cards leaves out
++#include "engine_base.cuh"
++namespace m5 {
++[[noreturn]] static void two_only() { throw std::runtime_error("mistral5: this library holds the kernels for two cards only"); }
++std::unique_ptr<Engine::Impl> cards_new1(const Config&) { two_only(); }
++std::unique_ptr<Engine::Impl> cards_new3(const Config&) { two_only(); }
++std::unique_ptr<Engine::Impl> cards_new4(const Config&) { two_only(); }
++}  // namespace m5
+diff --git a/src/models/mistral5/kernels/prefill_gemm8.cuh b/src/models/mistral5/kernels/prefill_gemm8.cuh
+index b11f23f..f8d7f2a 100644
+--- a/src/models/mistral5/kernels/prefill_gemm8.cuh
++++ b/src/models/mistral5/kernels/prefill_gemm8.cuh
+@@ -11,14 +11,14 @@
+ // Layout of 8-bit activations (xp8): 32 columns are two slots of 16 bytes (column bit 4), four bytes a lane t (bits 1, 2) in each, in them bit 0, then bit 3: the order of the codes.
+ // In shared memory the slots of a token are turned by its number (x8_at): eight neighbouring tokens, one slot each, then lie on different banks
+ constexpr int XS8 = 128;                                 // = the rows of a block of w1
+-// Two limits of these kernels that hold up to 2,048 rows of an expert (two cards' share): a token has 16 exponent records between w1 and w2, one per slab of XS8 rows; and w2's int32 sums
++// Two limits of these kernels: a token has Shape::YE8 exponent records between w1 and w2, one per slab of XS8 rows (16 up to 2,048 rows, else 32); and w2's int32 sums
+ // cannot overflow: columns x 255 (input) x 96 (code magnitude, shifted) x 32 (moves of the unit) < 2^31. One card has 4,096 rows: it runs an expert's rows in EXH halves, as two cards
+ // run their shares, and adds the halves as they add them (Prefill, one card). Shape::EXH, EXR, EXPC: pieces, rows of one at most, its pieces of 32 rows
+ constexpr bool exp8_holds() {
+-    for (int n = 1; n <= MAXCARDS; n++) { const Shape s = shape_of(n); if ((s.EXR + XS8 - 1) / XS8 > 16 || (long long)s.EXR * 255 * 96 * 32 >= (1ll << 31)) return false; }
++    for (int n = 1; n <= MAXCARDS; n++) { const Shape s = shape_of(n); if ((s.EXR + XS8 - 1) / XS8 > s.YE8 || s.YE8 > 32 || (long long)s.EXR * 255 * 96 * 32 >= (1ll << 31)) return false; }
+     return true;
+ }
+-static_assert(exp8_holds(), "16 exponent records a token: at most 16 slabs of an expert's rows in a launch; w2's int32 sums: the bound that excludes an overflow");
++static_assert(exp8_holds(), "the exponent records of a token: at most so many slabs of an expert's rows in a launch; w2's int32 sums: the bound that excludes an overflow");
+ HD constexpr int xp8(int c) { return (c & ~15) | ((c >> 1) & 3) << 2 | (c & 1) << 1 | ((c >> 3) & 1); }
+ // The latents, w1's inputs, have an order of their own: the slot is bit 0, in a lane's bytes bits 3 and 4. It is the order of w1's codes, in which decode takes both halves of a word alike
+ HD constexpr int xl8(int c) { return (c & ~31) | (c & 1) << 4 | ((c >> 1) & 3) << 2 | ((c >> 3) & 3); }
+@@ -236,7 +236,7 @@ template <int C, int N, int NB, int LDY, int PER> __global__ void __launch_bound
+             const float w = fs[k].y * 256.f;
+             m *= w;                                      // the largest product: rounding keeps the order
+             const unsigned e = m > 1e-30f ? (__float_as_uint(m * (256.f / 255.f)) >> 23) - 7u : 1u;   // m <= 255 * 2^(e - 127)
+-            p.ye[(size_t)(o + k) * 16 + part] = (unsigned char)e;
++            p.ye[(size_t)(o + k) * SHAPE<C>.YE8 + part] = (unsigned char)e;
+             fs[k] = make_float2(e8(254u - e, 0), w);
+         }
+         if (__syncthreads_or(high) && low) continue;
+@@ -297,7 +297,8 @@ template <int C, int N, int NB, int LDX, int PER> __global__ void __launch_bound
+     using M = Exp2S<N, NB>;
+     constexpr int WB = M::WB, TOK = N * 8, T = WB * 32, XB = M::XB, SB = M::SB, NS = M::NS, PB = 2 * cpiece(F4);
+     static_assert(M::END * PER <= 102400);               // PER blocks fit in the shared memory of an SM
+-    static_assert(NS <= 16 && NB % 4 != 1 && N % 4 == 0);
++    constexpr int YE = SHAPE<C>.YE8;
++    static_assert(NS <= YE && NB % 4 != 1 && N % 4 == 0);
+     static_assert((long long)NB * 32 * 255 * 96 * 32 < (1ll << 31), "w2's int32 sums cannot overflow");
+     const int q0 = threadIdx.x, lane = q0 & 31, warp = q0 >> 5, g = lane >> 2, t = lane & 3, unit = blockIdx.x / p.slabs, part = blockIdx.x % p.slabs, nb = p.nb;   // nb: 4 n + 2, + 3 or + 4
+     const unsigned un = ldgv(p.nu), ex = ldgv(p.ul + 3 * unit), o = ldgv(p.ul + 3 * unit + 1);
+@@ -328,12 +329,17 @@ template <int C, int N, int NB, int LDX, int PER> __global__ void __launch_bound
+     const unsigned r3 = __byte_perm(g & 4 ? u.y : u.x, g & 4 ? u.w : u.z, (g & 3) * 0x1111u + 0x4040u) + 0x03030303u;   // rows g and g + 8, twice, + 3
+     const unsigned lr = __byte_perm(t & 2 ? u.y : u.x, t & 2 ? u.w : u.z, (t & 1) * 0x2222u + 0x5410u);   // of a lane's output rows 2t, 2t + 1, 8 + 2t, 9 + 2t
+     if (q0 < TOK) {                                      // [slab][token]: 32 - (exponent of the slab before - this one's); behind the last slab its exponent
+-        const uint4 z = q0 < cnt ? ((const uint4*)p.xe)[o + q0] : make_uint4(0, 0, 0, 0);
+-        const unsigned v[4] = {z.x, z.y, z.z, z.w};
++        unsigned v[YE / 4];
++#pragma unroll
++        for (int i = 0; i < YE / 16; i++) {
++            const uint4 z = q0 < cnt ? ((const uint4*)p.xe)[(size_t)(o + q0) * (YE / 16) + i] : make_uint4(0, 0, 0, 0);
++            v[4 * i] = z.x, v[4 * i + 1] = z.y, v[4 * i + 2] = z.z, v[4 * i + 3] = z.w;
++        }
++        const int ns = YE > 16 ? (nb + 3) / 4 : NS;       // slabs that this card has: behind them the last one's exponent stays
+         unsigned char* e = (unsigned char*)sm + M::E + q0;
+         int b = v[0] & 255u;
+ #pragma unroll
+-        for (int s = 0; s < NS; s++) { const int a = v[s >> 2] >> (8 * (s & 3)) & 255u; e[s * TOK] = (unsigned char)(32 + a - b), b = a; }
++        for (int s = 0; s < NS; s++) { const int a = s < ns ? (int)(v[s >> 2] >> (8 * (s & 3)) & 255u) : b; e[s * TOK] = (unsigned char)(32 + a - b), b = a; }
+         e[NS * TOK] = (unsigned char)b;
+     }
+     int c[N / 2][2][4];                                  // [16 tokens][8 rows]{token g: rows 2t, 2t + 1; token g + 8: the same}
+@@ -431,16 +437,18 @@ template <int C, int N, int NB, int LDX, int PER> __global__ void __launch_bound
+     }
+ }
+ // Between w1 and w2: steps more than 5 bits below the largest one of a token are raised to that, their values shifted. A warp per row
+-template <int = 0> __global__ void k_pf_level(char* y, int ld, unsigned char* ye, int n, int cols) {
++// YE: exponent records of a token (Shape::YE8)
++template <int YE> __global__ void k_pf_level(char* y, int ld, unsigned char* ye, int n, int cols) {
+     const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, ns = (cols + XS8 - 1) / XS8;
+     if (r >= n) return;
+-    unsigned char* e = ye + (size_t)r * 16;
+-    const uint4 z = *(const uint4*)e;
+-    const unsigned u[4] = {z.x, z.y, z.z, z.w};
++    unsigned char* e = ye + (size_t)r * YE;
++    unsigned u[YE / 4];
++#pragma unroll
++    for (int i = 0; i < YE / 16; i++) { const uint4 z = ((const uint4*)e)[i]; u[4 * i] = z.x, u[4 * i + 1] = z.y, u[4 * i + 2] = z.z, u[4 * i + 3] = z.w; }
+     auto at = [&](int s) { return (int)((u[s >> 2] >> (8 * (s & 3))) & 255u); };
+     int m = 0;
+ #pragma unroll
+-    for (int s = 0; s < 16; s++) if (s < ns) m = max(m, at(s));
++    for (int s = 0; s < YE; s++) if (s < ns) m = max(m, at(s));
+     for (int s = 0; s < ns; s++) {
+         const int d = m - 5 - at(s);
+         if (d <= 0) continue;
+diff --git a/src/models/mistral5/load.cuh b/src/models/mistral5/load.cuh
+index 0a9b189..46a9795 100644
+--- a/src/models/mistral5/load.cuh
++++ b/src/models/mistral5/load.cuh
+@@ -68,7 +68,8 @@ struct Ckpt {
+     }
+ };
+ // perm: slot -> expert of the checkpoint (moe_heat.h, nullptr: the same order); xr: nullptr: cudaMalloc, else a VMM range per tensor that only this card sees (experts_own_memory), its first `hot` experts in VRAM and the rest, if any, in host memory
+-static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string& f, int r, bool exp8, const unsigned short* perm, std::vector<qe_vmm::Range>* xr, int hot, int numa);
++// (hot1 of w1, hot2 of w2: M5_W1_MORE)
++static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string& f, int r, bool exp8, const unsigned short* perm, std::vector<qe_vmm::Range>* xr, int hot1, int hot2, int numa);
+ #include "load_basis.cuh"
+ // rows [r0, r0 + rows) and columns [c0, c0 + 32 nb) of a bf16 matrix of C columns at `data` (F8: its scales at `qd`) into the rows of m from `at` on
+ static void put_rows(Stager& sg, const Mat& m, int at, const char* data, const char* qd, long long C, int r0, int rows, int c0) {
+@@ -273,7 +274,7 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
+         return;
+     }
+     // the routed experts: the MTP layer's in VRAM, then the main layers', the least routed of each layer in host memory as far as VRAM is short
+-    for (const Later& x : later) if (x.li < 0) load_experts(sg, ck, mt[r].L[0], x.f, r, x.low, nullptr, nullptr, NEXP, 0);
++    for (const Later& x : later) if (x.li < 0) load_experts(sg, ck, mt[r].L[0], x.f, r, x.low, nullptr, nullptr, NEXP, NEXP, 0);
+     CU(cudaStreamSynchronize(k.s));
+     const u64 per = (u64)sh.ER[r] * (LAT / 2 + LAT / 32) + (u64)LAT * (sh.ER[r] / 2 + sh.ER[r] / 32);   // bytes of one expert's w1 and w2 slices (MXFP4 + scales)
+     int hot = NEXP;
+@@ -297,25 +298,30 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
+                "at the start, MemAvailable %.1f GB now): not enough host memory", r, NEXP - hot, NEXP, hb / 1e9, pins.taken / 1e9, pins.room / 1e9, qe_hostmem::available() / 1e9);
+     }
+     const bool own = experts_own_memory(ng, link.peers, qe_vmm::supported(dev_of(r)), hot, NEXP);
+-    for (const Later& x : later) if (x.li >= 0) load_experts(sg, ck, k.L[x.li], x.f, r, x.low, heat ? HEAT[x.mi] : nullptr, own ? &xr[r] : nullptr, hot, numa);
++    // EngineX: in the same VRAM the w1 slices of so many experts more and the w2 slices of as many fewer (two cards). A decode step reads w1 of its experts as a whole but of w2 only the columns with a
++    // non-zero input, 18 % (kernels/moe_keep.cuh): over a narrow link a w1 slice in host RAM costs more than five w2 slices. The exchanges (moe_promote.cuh) go by w1
++    const int more = heat && cold_by_room(ng) ? std::clamp(env_int("M5_W1_MORE", 0), 0, std::min(hot, NEXP - hot)) : 0, hot1 = hot + more, hot2 = hot - more;
++    for (const Later& x : later) if (x.li >= 0) load_experts(sg, ck, k.L[x.li], x.f, r, x.low, heat ? HEAT[x.mi] : nullptr, own ? &xr[r] : nullptr, hot1, hot2, numa);
+     CU(cudaStreamSynchronize(k.s));
+-    ncold[r] = NEXP - hot, coldb[r] = (u64)(NEXP - hot) * per * nmoe, cold0[r] = NEXP;
++    ncold[r] = NEXP - hot1, coldb[r] = (u64)(NEXP - hot) * per * nmoe, cold0[r] = NEXP;
+     if (hot < NEXP) for (const Mat* m : {&k.L[later.front().li].ew1, &k.L[later.front().li].ew2}) {   // whole chunks of the ranges are VRAM: the first experts behind `hot` can lie in one, or across its edge
+-        const u64 ch = xr[r].back().chunk, e = m->bytes(), first = ((e * hot + ch - 1) / ch * ch + e - 1) / e;
++        const u64 ch = xr[r].back().chunk, e = m->bytes(), first = ((e * (m->tc == 2 ? hot2 : hot1) + ch - 1) / ch * ch + e - 1) / e;
+         cold0[r] = std::min(NEXP, std::max(cold0[r] == NEXP ? 0 : cold0[r], (int)first));
+     }
+     if (heat) fprintf(stderr, "mistral5: card %d: %d of %d routed experts per layer in host RAM (%.2f GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)\n", r, NEXP - hot, NEXP,
+                       (double)(NEXP - hot) * per * nmoe / 1073741824.);
++    if (more) fprintf(stderr, "mistral5: card %d: of a layer the w1 slices of %d experts and the w2 slices of %d lie in VRAM (M5_W1_MORE)\n", r, hot1, hot2);
+ }
+ 
+ // Routed experts. The one place that knows how w1 and w2 are stored (with the expert jobs of step_launch.cuh and PfW<F4C>):
+ // w1 in fragment order by rows, w2 by column, 512 copies side by side.
+-static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string& f, int r, bool exp8, const unsigned short* perm, std::vector<qe_vmm::Range>* xr, int hot, int numa) {
++static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string& f, int r, bool exp8, const unsigned short* perm, std::vector<qe_vmm::Range>* xr, int hot1, int hot2, int numa) {
+     const Shape& sh = *sg.c.shape;
+     Card& k = sg.c;
+     const int Er = sh.ER[r], Eb = Er / 32;
+     l.ew1.rows = Er, l.ew1.nb = LAT / 32, l.ew2.rows = LAT, l.ew2.nb = Eb;
+     for (Mat* m : {&l.ew1, &l.ew2}) {
++        const int hot = m == &l.ew2 ? hot2 : hot1;
+         m->fmt = F4, m->tc = m == &l.ew2 ? 2 : 1;
+         if (!xr) { m->p = k.mal<char>(m->bytes() * NEXP); continue; }
+         xr->emplace_back();                                            // the first `hot` experts in VRAM (whole 2 MB chunks), the rest host memory mapped for this card
+diff --git a/src/models/mistral5/moe_promote.cuh b/src/models/mistral5/moe_promote.cuh
+index 93840c0..8f4bff4 100644
+--- a/src/models/mistral5/moe_promote.cuh
++++ b/src/models/mistral5/moe_promote.cuh
+@@ -20,7 +20,7 @@ struct Engine::Impl::Promo {
+     unsigned *hits = nullptr, *seen = nullptr;             // card 0; pinned
+     cudaEvent_t ev0[MAXCARDS] = {}, ev[MAXCARDS] = {};                 // around the last pass
+     int moved = 0; double pair_ms = 0;                     // pairs of the last pass; how long one took, on the slower card
+-    static constexpr double PAUSE_MS = 4;                  // a pass moves no more pairs than fit into this: 60 on a PCIe 4.0 x16 slot, 15 on x4
++    double pause_ms = 4;                                   // a pass moves no more pairs than fit into this: 60 on a PCIe 4.0 x16 slot, 15 on x4 (M5_PROMOTE_MS)
+     static constexpr int RING = 4;
+     explicit Promo(Impl& e_) : e(e_) {}
+     ~Promo() {
+@@ -70,7 +70,7 @@ struct Engine::Impl::Promo {
+         int shift = 0;
+         if (asked) {
+             PromoCfg q = cfg;
+-            if (pair_ms > 0) q.most = std::clamp((int)(PAUSE_MS / pair_ms), 1, cfg.most);
++            if (pair_ms > 0) q.most = std::clamp((int)(pause_ms / pair_ms), 1, cfg.most);
+             v = promo_pick(seen, first.data(), nl, NEXP, hot, q);
+             u64 sum = 0, far = 0, all = 0;
+             for (int i = 0; i < NEXP; i++) sum += seen[i];
+@@ -125,6 +125,7 @@ void Engine::Impl::promo_init() {
+     p.cfg.margin = std::max(0, env_int("M5_PROMOTE_MARGIN", p.cfg.margin));       // picks more than the expert that goes
+     p.cfg.prior = std::max(0, env_int("M5_PROMOTE_PRIOR", p.cfg.prior));          // percent of the picks that an expert's rank in moe_heat.h lets expect, added to its own
+     p.cfg.window = std::max(16, env_int("M5_PROMOTE_WINDOW", p.cfg.window));      // rows whose picks count
++    p.pause_ms = std::clamp(env_double("M5_PROMOTE_MS", p.pause_ms), 0.5, 100.);      // EngineX: milliseconds of a pass at most
+     p.log = env_int("M5_PROMOTE_LOG", 0);                                         // 1: a line for every pass
+     try { p.init(); }
+     catch (const std::exception& x) {                      // no start fails for it: the places stay as loaded
+diff --git a/src/models/mistral5/prefill.cuh b/src/models/mistral5/prefill.cuh
+index 17634b2..11c2383 100644
+--- a/src/models/mistral5/prefill.cuh
++++ b/src/models/mistral5/prefill.cuh
+@@ -201,7 +201,7 @@ struct Engine::Impl::Prefill {
+         asz = std::max({T * 4 * (sh.YS + 4 * sh.GHC + sh.GOR) + (T + GC) / GC * sh.GHC * PSW * 4 + T * sh.XOS * 2,
+                         mqa, T * (sh.DFR * 2 + H * 4),      // the dense FFN with the sums of its first half
+                         T * 2 * LAT + T * 4 + T * TOPK * (2 * sh.ER[0] + 4 * LAT + 12 * 4) + 12 * (T * TOPK * 2 / PF_TOK + NEXP),
+-                        e.cfg.exp8 ? C * LAT + C * 4 + C * TOPK * (sh.EX8 + sh.EXH * (2 * LAT + 16) + 6 * 4) + 12 * (C * TOPK * 2 / PF_TOK + NEXP) + 12 * NEXP * PF_TOK + (u64)lane_rows((int)C, true) * sh.EXH * 2 * LAT : 0}) + 16 * 256;   // INT8 experts: the whole chunk
++                        e.cfg.exp8 ? C * LAT + C * 4 + C * TOPK * (sh.EX8 + sh.EXH * (2 * LAT + sh.YE8) + 6 * 4) + 12 * (C * TOPK * 2 / PF_TOK + NEXP) + 12 * NEXP * PF_TOK + (u64)lane_rows((int)C, true) * sh.EXH * 2 * LAT : 0}) + 16 * 256;   // INT8 experts: the whole chunk
+     }
+     void buffers(Card& k, PfCard& p) {
+         const u64 C = chunk, N = e.cfg.ctx;
+@@ -445,6 +445,10 @@ struct Engine::Impl::Prefill {
+         else { static_assert(PfGemms::has(pf_id(F, EP, JOIN)), "PfGemms: the list of the forms that the kernels of a number of cards have"); run->gemm_cards(pf_id(F, EP, JOIN), k, p, st); }
+     }
+     static constexpr bool W1 = false, W2 = true;         // of PfRun::exp8: the INT8 experts' w1 or w2
++    void level8(Card& k, char* y, unsigned char* ye, int n, int cols) {
++        if (sh.YE8 > 16) k_pf_level<32><<<grid(n, 8), 256, 0, k.s>>>(y, sh.EX8, ye, n, cols);
++        else k_pf_level<16><<<grid(n, 8), 256, 0, k.s>>>(y, sh.EX8, ye, n, cols);
++    }
+     // ny: rows from a piece of w2's output to the next (0: N; the processor lane's rows lie behind the card's N, prefill_lane.cuh)
+     void experts8(int r, Card& k, PfG g1, PfG g2, const Layer& L, int N, const char* x8, char* y8, unsigned char* ye, bool w1 = true, int ldx = LAT, int ny = 0) {   // w1 = false: w2 alone (bench)
+         g1.x8 = x8, g1.ldx8 = ldx, g1.y8 = y8, g1.ldy = sh.EX8, g1.ye = ye, g1.lo = L.lo1;
+@@ -453,15 +457,15 @@ struct Engine::Impl::Prefill {
+             const u64 hb = g1.estride / sh.EXH;
+             for (int h = 0; h < sh.EXH && w1; h++) {
+                 PfG a = g1;
+-                a.w = g1.w + h * hb, a.rows = sh.EXR, a.y8 = y8 + h * sh.EXR, a.ye = ye + (u64)h * N * 16, a.lo = L.lo1 + (u64)h * NEXP * sh.EXR;
++                a.w = g1.w + h * hb, a.rows = sh.EXR, a.y8 = y8 + h * sh.EXR, a.ye = ye + (u64)h * N * sh.YE8, a.lo = L.lo1 + (u64)h * NEXP * sh.EXR;
+                 run->exp8(W1, k, a);
+-                k_pf_level<><<<grid(N, 8), 256, 0, k.s>>>(a.y8, sh.EX8, a.ye, N, sh.EXR);
++                level8(k, a.y8, a.ye, N, sh.EXR);
+             }
+             ok();
+             mark(r, 0, "expert w1");
+             for (int h = 0; h < sh.EXH; h++) {
+                 PfG b = g2;
+-                b.x8 = y8 + h * sh.EXR, b.xe = ye + (u64)h * N * 16, b.nb = sh.EXPC, b.an = h, b.lo = L.lo2 + (u64)h * NEXP * LAT, b.y = (bf16*)g2.y + (u64)h * (ny ? ny : N) * LAT;
++                b.x8 = y8 + h * sh.EXR, b.xe = ye + (u64)h * N * sh.YE8, b.nb = sh.EXPC, b.an = h, b.lo = L.lo2 + (u64)h * NEXP * LAT, b.y = (bf16*)g2.y + (u64)h * (ny ? ny : N) * LAT;
+                 run->exp8(W2, k, b);
+             }
+             mark(r, 0, "expert w2");
+@@ -469,7 +473,7 @@ struct Engine::Impl::Prefill {
+         }
+         if (w1) {
+             run->exp8(W1, k, g1);
+-            k_pf_level<><<<grid(N, 8), 256, 0, k.s>>>(y8, sh.EX8, ye, N, g1.rows);
++            level8(k, y8, ye, N, g1.rows);
+         }
+         ok();
+         mark(r, 0, "expert w1");
+@@ -1441,7 +1445,7 @@ struct Engine::Impl::Prefill {
+             bf16 *lat = a.get<bf16>((u64)T * LAT / (i8 ? 2 : 1)), *a1 = a.get<bf16>(i8 ? (u64)N * sh.EX8 / 2 : (u64)N * sh.ER[r]);
+             const int LN = i8 && !ahead ? lane_rows(T) : 0;   // rows of the processor lane behind the card's N in each piece of the experts' output (0: no lane for this chunk)
+             float *o2 = a.get<float>((u64)(N + LN) * LAT / (i8 ? 2 : 1) * (i8 ? sh.EXH : 1)), *ew = a.get<float>(N), *w = i8 ? nullptr : a.get<float>(N), *ls = a.get<float>(T);
+-            unsigned char* ye = a.get<unsigned char>((u64)N * 16 * sh.EXH);
++            unsigned char* ye = a.get<unsigned char>((u64)N * sh.YE8 * sh.EXH);
+             const u64 NU = i8 ? (u64)(N / ut + NEXP) * ut : N;   // places in lists by unit
+             int *ids = a.get<int>(N), *row = a.get<int>(NU), *inv = a.get<int>(N), *ul = a.get<int>(3 * (N / ut + NEXP)), *nu = a.get<int>(1);
+             float2* fu = i8 ? a.get<float2>(NU) : nullptr;
+diff --git a/src/models/mistral5/prefill_check.cuh b/src/models/mistral5/prefill_check.cuh
+index 4e4dcab..7b40f80 100644
+--- a/src/models/mistral5/prefill_check.cuh
++++ b/src/models/mistral5/prefill_check.cuh
+@@ -84,7 +84,7 @@ void Engine::Impl::Prefill::bench() {
+     PfCut a2 = cut(0);                                   // experts: every expert as often as any other
+     bf16 *lat = a2.get<bf16>((u64)T * LAT), *a1 = a2.get<bf16>((u64)T * TOPK * sh.ER[0]);
+     float *o2 = a2.get<float>((u64)T * TOPK * LAT), *w = a2.get<float>(T * TOPK), *ew = a2.get<float>(T * TOPK), *ls = a2.get<float>(T);
+-    unsigned char* ye = a2.get<unsigned char>((u64)T * TOPK * 8);
++    unsigned char* ye = a2.get<unsigned char>((u64)T * TOPK * sh.YE8);
+     std::vector<char> x8((size_t)T * LAT);
+     int *rid = a2.get<int>(T * TOPK), *row = a2.get<int>(T * TOPK), *inv = a2.get<int>(T * TOPK), *ul = a2.get<int>(3 * (T * TOPK / PF_TOK + NEXP)), *nu = a2.get<int>(1);
+     std::vector<int> ri(T * TOPK);
+@@ -174,7 +174,7 @@ void Engine::Impl::Prefill::bench8(int b) {
+         char *l8 = a.get<char>((u64)Q * LAT), *a8 = a.get<char>((u64)N * sh.EX8);
+         bf16* o2 = a.get<bf16>((u64)N * LAT);
+         float* ls = a.get<float>(Q);
+-        unsigned char* ye = a.get<unsigned char>((u64)N * 16);
++        unsigned char* ye = a.get<unsigned char>((u64)N * sh.YE8);
+         CU(cudaMemcpy(l8, x8.data(), x8.size(), cudaMemcpyHostToDevice));
+         CU(cudaMemcpy(ls, st.data(), (size_t)Q * 4, cudaMemcpyHostToDevice));
+         float2* fu;
+diff --git a/src/models/mistral5/state_split.h b/src/models/mistral5/state_split.h
+index 1550fdc..4cade98 100644
+--- a/src/models/mistral5/state_split.h
++++ b/src/models/mistral5/state_split.h
+@@ -21,12 +21,20 @@ constexpr int max_c(int a, int b) { return a > b ? a : b; }
+ // Where the share of card g begins (g = ng: where the last one ends): `all` in whole units, as equal as they come. What the units do not divide goes to the first cards (up) or to the last ones
+ constexpr int share_at(int all, int unit, int g, int ng, bool up) { const int n = all / unit; return (up ? (n * g + ng - 1) / ng : n * g / ng) * unit; }
+ 
++// EngineX: rows of an expert (and of a shared one) that card 0 holds of two; the other card has the rest. 2,048: equal shares, as upstream. Cards of different sizes behind links of different widths:
++// the larger one takes more, so both have about the same number of experts in VRAM, and an expert that is read from host RAM takes both links about the same time. Whole slabs of 128 rows (XS8), at
++// most 2,688: w2's int32 sums (kernels/prefill_gemm8.cuh)
++#ifndef M5_ER2
++#define M5_ER2 2048
++#endif
++static_assert(M5_ER2 % 128 == 0 && M5_ER2 >= XROWS / 2 && M5_ER2 <= 2688, "the expert rows of card 0 of two");
++
+ struct Shape {
+     int ng;
+     // the shares: rows of the experts and shared experts, MQA query heads, router rows, head rows of a card, and the first of each; the units each is a multiple of: shape_of
+     int ER[MAXCARDS], ER0[MAXCARDS], NHQ[MAXCARDS], NHQ0[MAXCARDS], RTR[MAXCARDS], RTR0[MAXCARDS], VR[MAXCARDS], VR0[MAXCARDS];
+     int LATR, GHC;                                        // the same on every card: latents (down rows, up columns), GDP heads
+-    bool EVEN;                                            // every card has the same share of everything
++    bool EVEN;                                            // every card has the same share of everything but the experts' rows (the kernels take those as a number of the launch)
+     int ERM, HEADM, RTRM, VRM;                            // the most that a card has
+     int EPC;                                              // pieces of 32 expert rows
+     // rows of a card: projections of the GDP with a conv (q, k x 3, v x 3), q, gate (= wo's inputs), dense FFN; MTP input columns
+@@ -41,7 +49,7 @@ struct Shape {
+     unsigned long long RB0, RB1, RB2, RB3, RB4, RBT, HXB;
+     int NGRP;                                             // groups of heads of the split attention's partials (Attn<SP>, AttnW, MergeS)
+     int NPS;                                              // partial sums of the shared or dense w2 (psh)
+-    int EXH, EXR, EXPC, EX8;                              // INT8 experts of a prompt: pieces of an expert's rows, the rows of one, its pieces of 32 rows, bytes of a row of w1's output
++    int EXH, EXR, EXPC, EX8, YE8;                         // INT8 experts of a prompt: pieces of an expert's rows, the rows of one, its pieces of 32 rows, bytes of a row of w1's output, exponent records of a token
+     // Properties of the kernels that hang on what the cards can hold, not on how many there are for its own sake
+     bool places;                                          // the routed experts lie by a table of places (moe_place.h): the one card has room for a part of them only and exchanges them
+     bool swaps;                                           // experts in host RAM change places with those in VRAM and stay a while after their use (moe_promote.h, kernels/moe_keep.cuh)
+@@ -62,10 +70,11 @@ constexpr Shape shape_of(int ng) {
+         auto cut = [&](int (&n)[MAXCARDS], int (&at)[MAXCARDS], int all, int unit, bool up) { at[g] = share_at(all, unit, g, ng, up), n[g] = share_at(all, unit, g + 1, ng, up) - at[g]; };
+         cut(s.ER, s.ER0, XROWS, 32, true), cut(s.NHQ, s.NHQ0, XHEADS, 1, true), cut(s.RTR, s.RTR0, NEXP, 4, true), cut(s.VR, s.VR0, VOCAB, 4, false);
+     }
++    if (ng == 2) s.ER[0] = s.ER0[1] = M5_ER2, s.ER[1] = XROWS - M5_ER2;
+     s.LATR = LAT / ng, s.GHC = GHEADS / ng;
+     s.EVEN = true;
+     for (int g = 0; g < ng; g++) {
+-        s.EVEN = s.EVEN && s.ER[g] == s.ER[0] && s.NHQ[g] == s.NHQ[0] && s.RTR[g] == s.RTR[0] && s.VR[g] == s.VR[0];
++        s.EVEN = s.EVEN && (ng == 2 || s.ER[g] == s.ER[0]) && s.NHQ[g] == s.NHQ[0] && s.RTR[g] == s.RTR[0] && s.VR[g] == s.VR[0];
+         s.ERM = max_c(s.ERM, s.ER[g]), s.HEADM = max_c(s.HEADM, s.NHQ[g]), s.RTRM = max_c(s.RTRM, s.RTR[g]), s.VRM = max_c(s.VRM, s.VR[g]);
+     }
+     s.EPC = (s.ERM + 31) / 32;
+@@ -89,7 +98,8 @@ constexpr Shape shape_of(int ng) {
+     // a card's own heads where that is more than 4 and at most the 6 that an attention block holds (3 cards: 6, 5, 5 heads), else groups of 4
+     s.NGRP = s.HEADM > 4 && s.HEADM <= 6 ? ng : XHEADS / 4;
+     s.NPS = ng == 1 ? 12 : 8;                             // 6 on two cards; one card: 11 (shared, 128 blocks of columns) and 12 (dense, 384). Asserted in engine_cards.cuh
+-    s.EXH = s.ERM > 2048 ? s.ERM / 2048 : 1, s.EXR = s.ERM / s.EXH, s.EXPC = s.EPC / s.EXH, s.EX8 = sp_up(s.ERM, 64);   // the kernels hold for 2,048 rows
++    s.EXH = s.ERM > 2688 ? s.ERM / 2048 : 1, s.EXR = s.ERM / s.EXH, s.EXPC = s.EPC / s.EXH, s.EX8 = sp_up(s.ERM, 64);   // the kernels hold for 2,688 rows
++    s.YE8 = s.EXR > 2048 ? 32 : 16;                       // one of a slab of 128 rows, whole words of 16
+     return s;
+ }
+ // the shares lie side by side, are whole units and add up; what the buffers rely on
+diff --git a/tests/mistral5_layout_unit.cpp b/tests/mistral5_layout_unit.cpp
+index 306ed41..af9bdb6 100644
+--- a/tests/mistral5_layout_unit.cpp
++++ b/tests/mistral5_layout_unit.cpp
+@@ -1000,7 +1000,7 @@ static void pieces_of_rows() {
+ static void shares() {
+     struct Old { int ng, er[4], nhq[4], rtr[4], vr[4], latr, kvpg, spg, sly, kwin, ngrp; };
+     const Old old[] = {{1, {4096}, {16}, {512}, {262144}, 768, 1024, 16, 2, 264192, 4},
+-                       {2, {2048, 2048}, {8, 8}, {256, 256}, {131072, 131072}, 384, 2048, 7, 5, 264192, 4},
++                       {2, {M5_ER2, 4096 - M5_ER2}, {8, 8}, {256, 256}, {131072, 131072}, 384, 2048, 7, 5, 264192, 4},
+                        {3, {1376, 1376, 1344}, {6, 5, 5}, {172, 172, 168}, {87380, 87380, 87384}, 256, 3072, 4, 8, 396288, 3},
+                        {4, {1024, 1024, 1024, 1024}, {4, 4, 4, 4}, {128, 128, 128, 128}, {65536, 65536, 65536, 65536}, 192, 4096, 3, 11, 397312, 4}};
+     for (const Old& o : old) {
