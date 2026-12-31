@@ -89,6 +89,7 @@
   let green = $state<string | null>(null);
   let draft = $state('');
   let images = $state<Waiting['images']>([]);
+  let composer = $state<Composer>();
   // Messages écrits pendant que le modèle travaille.
   let waiting = $state<Waiting[]>([]);
   let reverting = $state<string | null>(null);
@@ -425,6 +426,7 @@
       (live && liveSince ? Math.max(0, (clock - liveSince) / 1000) : 0),
   );
   const compacting = $derived(live?.items[0]?.origin === 'compact');
+  const verifying = $derived(Object.values(turns).some((t) => t.verifications?.some((v) => v.status === 'running')));
   const sessionTps = $derived(avgTps(histData));
   const liveTps = $derived(avgTps(live?.items ?? []));
 
@@ -485,6 +487,7 @@
       await removeWaiting(id, m.id);
       draft = draft.trim() ? `${m.text}\n\n${draft}` : m.text;
       images = [...m.images, ...images];
+      composer?.focus();
     });
 
   async function interrupt() {
@@ -887,7 +890,7 @@
     <WaitingList items={waiting} running={!!live} readable={!!live?.id && !sdk && !compacting && !wait}
       send={(m) => onWaiting(() => sendWaiting(id, m.id))} edit={editWaiting} remove={(m) => onWaiting(() => removeWaiting(id, m.id))} />
   {/if}
-  <Composer {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} {usage} {compact} bind:text={draft} bind:images />
+  <Composer bind:this={composer} {verifying} {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} {usage} {compact} bind:text={draft} bind:images />
   {#if reverting}<Revert close={() => (reverting = null)} choose={revert} />{/if}
 </section>
 
