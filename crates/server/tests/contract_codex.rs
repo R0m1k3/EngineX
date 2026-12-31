@@ -865,6 +865,33 @@ async fn bridge_question() {
     b.check_fixture("question", &sid);
 }
 
+/// Bouton « Résumer » : Codex résume le fil entre deux messages, puis reprend
+/// avec ce résumé.
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_compact() {
+    let b = bridge_env("compact", "", false).await;
+    let sid = new_session(&b.e, "auto").await;
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Dis bonjour").await;
+    ev.until("turn_stored", |_| true).await;
+    let r =
+        b.e.send("POST", &format!("/api/sessions/{sid}/compact"), json!({}))
+            .await;
+    assert_eq!(r.status, 202, "{}", r.text);
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    assert_eq!(t["turn"]["origin"], "compact");
+    let items = b.items(&sid).await;
+    assert!(items.iter().any(|i| i["kind"] == "contextCompaction"), "{items:?}");
+    turn(&b.e, &sid, "Continue").await;
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    let asked = last_chat_request(&b);
+    assert!(asked.contains("attendre la prochaine demande"), "{asked}");
+    b.check_fixture("compact", &sid);
+}
+
 #[tokio::test]
 #[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
 async fn bridge_interrupt() {

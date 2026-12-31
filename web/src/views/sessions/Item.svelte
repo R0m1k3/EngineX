@@ -134,7 +134,7 @@
 {:else if item.type === 'notice'}
   <p class="notice"><Icon icon={Info} size={16} /><span>{item.text}</span></p>
 {:else if item.type === 'contextCompaction'}
-  <p class="compact"><span>Contexte résumé pour rester dans la fenêtre du modèle</span></p>
+  <p class="compact"><span>{item.completedAtMs === null ? 'Résumé en cours…' : 'Contexte résumé pour rester dans la fenêtre du modèle'}</span></p>
 {:else}
   <details class="fold tool toolrow">
     <summary>{@render chev()}<Icon icon={Code} size={16} /><span class="cmd">{item.type ?? 'élément'}</span></summary>

@@ -241,8 +241,8 @@ pub async fn after_turn(
     origin: &str,
     changes: Option<&Value>,
 ) {
-    // Pas de vérification après la mise à jour de la mémoire.
-    if matches!(origin, "memory" | "bench") {
+    // Pas de vérification après la mise à jour de la mémoire ou un résumé.
+    if matches!(origin, "memory" | "compact" | "bench") {
         return;
     }
     if status != "completed" {

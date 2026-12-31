@@ -210,6 +210,15 @@ Les images, les clés du coffre, les outils MCP et le mode prudent sont réserv�
 Les agents et les planifications conservent Codex. Si la devbox installée ne contient pas les deux SDK,
 mettez-la à jour dans **Paramètres → Sessions** avant de créer votre session.
 
+Dans une session Codex, l'anneau à côté du bouton d'envoi montre la place prise par la conversation. À 100 %, Codex la
+résume et continue avec ce résumé : vos messages et les fichiers restent, les commandes déjà lancées et leurs sorties
+sont oubliées. Ce seuil est aux trois quarts du contexte au plus, plus bas si la réflexion du preset demande de la
+place. Cliquez sur l'anneau puis sur **Résumer maintenant** pour le faire au moment que vous choisissez, par exemple
+avant de changer de sujet.
+
+Codex peut vous poser une question quand un choix vous revient. Vous répondez dans le fil et il reprend. Les agents, les
+tâches planifiées et les tests n'en posent pas, faute de lecteur.
+
 Un petit modèle peut tourner en rond. Quand il relance une action déjà faite et obtient le même résultat, Codex et
 mini-SWE-agent le lui signalent à partir de la troisième fois. Au bout de douze actions répétées de suite, EngineX
 interrompt le tour, garde les fichiers et le dit dans le fil. Une action de plus de cinq secondes passe pour une

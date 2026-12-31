@@ -337,6 +337,13 @@ async fn check_host_data(state: &AppState, backend: &Backend) -> anyhow::Result<
     r.map_err(anyhow::Error::msg)
 }
 
+/// Contexte réellement chargé et seuil du résumé automatique, en jetons.
+pub(crate) fn window(state: &AppState, active: &Active) -> (u64, u64) {
+    let ctx = crate::engine_api::effective_ctx(state, active.id, active.settings.ctx);
+    let reserve = crate::codex_config::reserve_for(&active.settings);
+    (ctx, crate::codex_config::compact_limit(ctx, reserve))
+}
+
 /// URL du serveur MCP vue de la sandbox : `api_url` sans `/v1`, plus `/mcp`.
 pub fn mcp_url(api_url: &str) -> String {
     let base = api_url.trim_end_matches('/');
@@ -406,7 +413,7 @@ pub(crate) async fn start(
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
-    let ctx = crate::engine_api::effective_ctx(state, active.id, active.settings.ctx);
+    let (ctx, _) = window(state, active);
     let bench = policy.is_some();
     let live_sdk = row.harness != "codex";
     let mut toml = crate::codex_config::render(

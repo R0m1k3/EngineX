@@ -123,8 +123,7 @@ impl Hub {
             return Err(FAILED);
         }
         let p = v1::active(state).await.ok().flatten().ok_or(FAILED)?;
-        let ctx = crate::engine_api::effective_ctx(state, p.id, p.settings.ctx);
-        let limit = crate::codex_config::compact_limit(ctx, crate::codex_config::reserve_for(&p.settings));
+        let (ctx, limit) = sandboxes::window(state, &p);
         let order = json!({"task": context(state, row, text, ctx).await?, "compact": limit});
         let (client, cwd) = self.client_cwd().ok_or(MISSING)?;
         let tid = format!("ex-live-{}", Uuid::new_v4());

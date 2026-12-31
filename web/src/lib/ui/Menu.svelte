@@ -12,7 +12,16 @@
     items,
     side = 'right',
     label,
-  }: { open?: boolean; anchor: HTMLElement | undefined; items: MenuItem[]; side?: 'right' | 'top' | 'bottom-end'; label: string } = $props();
+    note,
+  }: {
+    open?: boolean;
+    anchor: HTMLElement | undefined;
+    items: MenuItem[];
+    side?: 'right' | 'top' | 'bottom-end';
+    label: string;
+    /** Texte au-dessus des choix. */
+    note?: string;
+  } = $props();
 
   let el: HTMLDivElement | undefined = $state();
   let pos = $state({ x: 0, y: 0 });
@@ -74,6 +83,7 @@
 
 {#if open}
   <div bind:this={el} class="menu" role="menu" aria-label={label} tabindex="-1" style:transform="translate({pos.x}px, {pos.y}px)" onkeydown={move}>
+    {#if note}<p class="note num">{note}</p>{/if}
     {#each items as it (it.label)}
       {#if it.href}
         <a role="menuitem" href={it.href} class:danger={it.danger} onclick={() => (open = false)}>{#if it.icon}<Icon icon={it.icon} size={16} />{/if}{it.label}</a>
@@ -125,6 +135,7 @@
   button:disabled { color: var(--faint); opacity: 1; cursor: default; }
   .menu :global(.ui-icon) { color: var(--faint); flex: none; }
   .danger, .danger :global(.ui-icon) { color: var(--danger); }
+  .note { margin: 0; max-width: 260px; padding: var(--s2) var(--s3); color: var(--muted); font-size: var(--fs-sm); line-height: 1.45; }
   @media (max-width: 767px) {
     a, button { height: var(--touch); font-size: var(--fs-md); }
   }

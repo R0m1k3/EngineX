@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { uploadAttachment, message, type Attachment } from '../../lib/api';
+  import { uploadAttachment, message, type Attachment, type Usage } from '../../lib/api';
   import { tick } from 'svelte';
   import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import Square from '@lucide/svelte/icons/square';
@@ -11,6 +11,7 @@
   import IconButton from '../../lib/ui/IconButton.svelte';
   import Icon from '../../lib/ui/Icon.svelte';
   import { tooltip } from '../../lib/ui/tooltip';
+  import ContextGauge from './ContextGauge.svelte';
   import { screen } from './phone.svelte';
 
   let {
@@ -25,7 +26,12 @@
     efforts,
     effortHint = '',
     onEffort,
+    usage,
+    compact,
   }: {
+    /** Dernière mesure du contexte ; `null` avant la première réponse. */
+    usage: Usage | null;
+    compact: () => void;
     effort: string;
     efforts: { value: string; label: string }[];
     effortHint?: string;
@@ -173,6 +179,7 @@
           <Icon icon={ChevronDown} size={14} />
         </label>
       <span class="grow"></span>
+      {#if usage}<ContextGauge {usage} busy={running || disabled} {compact} />{/if}
       {#if running}
         <button class="round stop" aria-label="Arrêter le tour" use:tooltip={'Arrêter'} onclick={interrupt}><Icon icon={Square} size={14} /></button>
       {:else}

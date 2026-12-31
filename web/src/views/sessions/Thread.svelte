@@ -2,7 +2,7 @@
   import type { SideTab } from '../../lib/api';
   import { onDestroy, tick, untrack } from 'svelte';
   import {
-    harnessName, sessionDetail, postTurn, interruptTurn, patchSession, presets, message,
+    harnessName, sessionDetail, postTurn, interruptTurn, compactSession, patchSession, presets, message,
     revertTurn, restoreUndo, restoreGreen, runVerify, bringBack,
     type Session, type Effort, type StoredItem, type TurnInfo, type ItemData, type PendingRequest, type Usage, type Approval as Mode,
     type Verification, type Preset, type QueueWait,
@@ -215,7 +215,7 @@
         // L'instantané contient déjà les textes reçus jusque-là.
         buffered = {};
         live = s.turn
-          ? { id: s.turn.id, items: s.turn.items ?? [], partial: s.turn.partial ?? {}, usage: null }
+          ? { id: s.turn.id, items: s.turn.items ?? [], partial: s.turn.partial ?? {}, usage: s.turn.usage ?? null }
           : null;
         const reset = !!generation && generation !== s.stream_id;
         generation = s.stream_id;
@@ -411,11 +411,12 @@
     Object.values(turns).reduce((a, t) => a + (t.completed_at && t.started_at ? t.completed_at - t.started_at : 0), 0) +
       (live && liveSince ? Math.max(0, (clock - liveSince) / 1000) : 0),
   );
+  const compacting = $derived(live?.items[0]?.origin === 'compact');
   const sessionTps = $derived(avgTps(histData));
   const liveTps = $derived(avgTps(live?.items ?? []));
 
   const tokens = (u: Usage | null) =>
-    u?.last ? `${u.last.inputTokens.toLocaleString('fr-FR')} jetons lus, ${u.last.outputTokens.toLocaleString('fr-FR')} écrits` : '';
+    u?.last?.inputTokens ? `${u.last.inputTokens.toLocaleString('fr-FR')} jetons lus, ${u.last.outputTokens.toLocaleString('fr-FR')} écrits` : '';
 
   const SANDBOX: Record<string, string> = {
     stopped: 'Sandbox arrêtée',
@@ -455,6 +456,26 @@
       error = message(e);
     }
   }
+
+  async function compact() {
+    error = '';
+    try {
+      await compactSession(id);
+    } catch (e) {
+      error = message(e);
+    }
+  }
+
+  // Dernière mesure du contexte : tour en cours, sinon dernier tour qui en a une.
+  const usage = $derived.by(() => {
+    if (live?.usage) return live.usage;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const tid = history[i].turn_id;
+      const u = tid ? turns[tid]?.usage : null;
+      if (u) return u;
+    }
+    return null;
+  });
 
   async function setPreset(v: string) {
     const preset_id = v === '' ? null : Number(v);
@@ -756,7 +777,9 @@
         </div>
       {/if}
       {#each rows as { it, end }, ri (it.item_id)}
-        {#if it.kind === 'userMessage' && AUTO_LABEL[autoOrigin(it) ?? '']}
+        {#if it.kind === 'userMessage' && autoOrigin(it) === 'compact'}
+          <!-- Bouton « Résumer » : la ligne « Contexte résumé » suffit. -->
+        {:else if it.kind === 'userMessage' && AUTO_LABEL[autoOrigin(it) ?? '']}
           <details class="auto">
             <summary><Icon icon={ChevronRight} size={16} class="chev" />{AUTO_LABEL[autoOrigin(it) ?? '']}</summary>
             <div class="pre">{it.data.text}</div>
@@ -801,11 +824,11 @@
         {/if}
       {/each}
       {#each liveItems as it, li (it.id)}
-        <Item item={it} sessionId={id} />
+        {#if it.origin !== 'compact'}<Item item={it} sessionId={id} />{/if}
         {#if lastOfCall(liveItems, li)}<p class="tps num">{callInfo(it.gen)}</p>{/if}
       {/each}
       {#if live}
-        <p class="working num"><Icon icon={LoaderCircle} size={16} class="spin" />EX travaille…{tokens(live.usage) ? ` ${tokens(live.usage)}` : ''}{liveTps ? ` · moyenne ${fmtTps(liveTps)}` : ''}</p>
+        <p class="working num"><Icon icon={LoaderCircle} size={16} class="spin" />{compacting ? 'Résumé de la conversation…' : 'EX travaille…'}{tokens(live.usage) ? ` ${tokens(live.usage)}` : ''}{liveTps ? ` · moyenne ${fmtTps(liveTps)}` : ''}</p>
       {/if}
       {#each requests as r (r.rid)}
         <Approval req={r} sessionId={id} />
@@ -821,7 +844,7 @@
     </p>
   {/if}
   {#if error}<p class="err" role="alert"><Icon icon={CircleX} size={16} />{error}</p>{/if}
-  <Composer {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} bind:text={draft} />
+  <Composer {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} {usage} {compact} bind:text={draft} />
   {#if reverting}<Revert close={() => (reverting = null)} choose={revert} />{/if}
 </section>
 

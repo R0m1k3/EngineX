@@ -40,6 +40,9 @@ struct Conn {
     /// Jeton de la sandbox (app-server et relais d'aperçu).
     token: String,
     preset: String,
+    /// Contexte du modèle et seuil du résumé automatique, en jetons, tels
+    /// qu'écrits dans la configuration de Codex.
+    window: (u64, u64),
 }
 
 struct TurnState {
@@ -53,8 +56,9 @@ struct TurnState {
     streams: HashMap<(String, &'static str), Stream>,
     usage: Option<Value>,
     started_at: i64,
-    /// `user` (message de Michael), `verify` (correction demandée par EngineX)
-    /// ou `memory` (mise à jour de la mémoire en fin de session).
+    /// `user` (message de Michael), `verify` (correction demandée par EngineX),
+    /// `memory` (mise à jour de la mémoire en fin de session) ou `compact`
+    /// (bouton « Résumer »).
     origin: &'static str,
     /// Instantané d'avant le tour (avant que Codex ne connaisse l'id du tour).
     snap_pre: Option<String>,
@@ -630,7 +634,7 @@ impl Hub {
         let turn = st.turn.as_ref().map(|t| {
             let mut items = vec![t.user.clone()];
             items.extend(t.items.iter().cloned());
-            json!({"id": t.id, "status": "inProgress", "items": items, "partial": t.partial})
+            json!({"id": t.id, "status": "inProgress", "items": items, "partial": t.partial, "usage": t.usage})
         });
         let requests: Vec<Value> = st
             .requests
@@ -796,6 +800,8 @@ impl Hub {
             self.fail_turn(&state, &e).await;
             return;
         }
+        // Un résumé ne touche à aucun fichier : ni instantané, ni note, ni mémoire.
+        let compact = self.turn_origin() == Some("compact");
         // Instantané d'avant le tour, en parallèle du démarrage de la sandbox
         // (Codex ne lance rien avant `turn/start`).
         let folder = match sessions::row(&state, &self.id).await {
@@ -804,9 +810,10 @@ impl Hub {
         };
         let pre = async {
             match &folder {
+                _ if compact => Ok(None),
                 Some(f) => snapshots::snapshot(&state, f, "avant le message", SnapOpts::default())
                     .await
-                    .map(|s| s.sha)
+                    .map(|s| Some(s.sha))
                     .map_err(|e| format!("{e:#}")),
                 None => Err("dossier de travail introuvable".to_string()),
             }
@@ -815,7 +822,7 @@ impl Hub {
         match pre {
             Ok(sha) => {
                 if let Some(t) = self.st.lock().expect("verrou").turn.as_mut() {
-                    t.snap_pre = Some(sha);
+                    t.snap_pre = sha;
                 }
             }
             Err(e) => tracing::warn!("session {} : instantané d'avant le tour impossible : {e}", self.id),
@@ -840,12 +847,13 @@ impl Hub {
             return;
         };
         let sdk = session.harness != "codex";
-        let note = session.pending_note.clone();
+        let note = session.pending_note.clone().filter(|_| !compact);
         // Mémoire modifiée depuis le dernier envoi : bloc joint en tête du tour.
         let mut refresh = None;
         // Session Tester : jamais de mémoire, même quand elle change.
         if !bench
             && !sdk
+            && !compact
             && let Ok(t) = workspace::topic(&state, session.topic_id).await
         {
             let (bloc, sha) = crate::memory::session_block(&state, &t.project_slug, &t.slug).await;
@@ -957,6 +965,16 @@ impl Hub {
             }
         }
         self.wait_tools(&state).await;
+        if compact {
+            // Le tour est connu par `turn/started` : la réponse est vide.
+            if let Err(e) = client
+                .request("thread/compact/start", types::compact_start(&thread_id))
+                .await
+            {
+                self.fail_turn(&state, &format!("thread/compact/start : {e}")).await;
+            }
+            return;
+        }
         match client
             .request("turn/start", types::turn_start(&thread_id, input, policy, &effort))
             .await
@@ -1301,6 +1319,7 @@ impl Hub {
         let (handle, token) = sandboxes::start(state, &self.id, &topic, &active, &progress)
             .await
             .map_err(|e| format!("démarrage de la sandbox : {e:#}"))?;
+        let window = sandboxes::window(state, &active);
         self.set_sandbox("starting", None);
         let t = &state.config().timings.sandbox;
         if !wait_ready(state, &handle.readyz_url, t.ready_wait).await {
@@ -1415,6 +1434,7 @@ impl Hub {
                 handle: handle.clone(),
                 token: token.clone(),
                 preset: label,
+                window,
             });
             st.last_activity = Instant::now();
             st.last_read.clear();
@@ -1648,7 +1668,13 @@ impl Hub {
                 }
             }
             "thread/tokenUsage/updated" => {
-                if let Some(t) = self.st.lock().expect("verrou").turn.as_mut() {
+                let mut st = self.st.lock().expect("verrou");
+                if let Some((window, limit)) = st.conn.as_ref().map(|c| c.window) {
+                    // La fenêtre donnée par Codex est réduite de 5 %.
+                    params["tokenUsage"]["contextWindow"] = json!(window);
+                    params["tokenUsage"]["compactAt"] = json!(limit);
+                }
+                if let Some(t) = st.turn.as_mut() {
                     t.usage = Some(params["tokenUsage"].clone());
                 }
             }

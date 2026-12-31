@@ -115,6 +115,12 @@ pub fn turn_start(thread_id: &str, input: Vec<Value>, approval: &str, effort: &s
     json!({"threadId": thread_id, "input": input, "approvalPolicy": approval, "effort": effort})
 }
 
+/// `thread/compact/start` : résume le fil sans attendre le seuil. La réponse
+/// est vide, le tour s'annonce par `turn/started`.
+pub fn compact_start(thread_id: &str) -> Value {
+    json!({"threadId": thread_id})
+}
+
 /// `result.thread.id` de `thread/start` et `thread/resume`.
 pub fn thread_id(result: &Value) -> Option<&str> {
     result.pointer("/thread/id").and_then(Value::as_str)

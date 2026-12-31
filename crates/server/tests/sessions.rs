@@ -113,6 +113,65 @@ async fn approval_policy_follows_the_mode_on_each_turn() {
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
 
+/// Bouton « Résumer » : un tour à part, sans instantané, et la note en attente
+/// part avec le message suivant.
+#[tokio::test]
+async fn the_summary_button_compacts_between_two_messages() {
+    let (e, fake) = env_sessions(&script_with("compact", |_| {})).await;
+    make_active_preset(&e).await;
+    let sid = new_session(&e, "auto").await;
+    let compact = format!("/api/sessions/{sid}/compact");
+    // Rien à résumer avant le premier message.
+    let r = e.send("POST", &compact, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "Dis bonjour").await;
+    let t = ev.until("turn_stored", |_| true).await;
+    // La jauge de l'écran : contexte du modèle et seuil du résumé automatique.
+    let usage = &t["turn"]["usage"];
+    assert_eq!(usage["last"]["totalTokens"], 120, "{usage}");
+    assert_eq!(
+        (&usage["contextWindow"], &usage["compactAt"]),
+        (&json!(40960), &json!(20480))
+    );
+    sqlx::query("UPDATE chat_sessions SET pending_note = 'fichiers remis en arrière' WHERE id = ?")
+        .bind(&sid)
+        .execute(e.state.db())
+        .await
+        .unwrap();
+
+    let r = e.send("POST", &compact, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let again = e.send("POST", &compact, json!({})).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.text);
+    let t = ev.until("turn_stored", |_| true).await;
+    let (id, done) = (t["turn"]["id"].as_str().unwrap(), &t["turn"]);
+    assert_eq!(
+        (&done["status"], &done["origin"]),
+        (&json!("completed"), &json!("compact"))
+    );
+    assert_eq!(done["usage"]["last"]["totalTokens"], 6524, "la jauge redescend");
+    let asked = &fake.received("thread/compact/start")[0]["params"];
+    let thread = &fake.received("turn/start")[0]["params"]["threadId"];
+    assert_eq!(asked["threadId"], *thread);
+    let s = e.get(&format!("/api/sessions/{sid}")).await.body;
+    let row = s["turns"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap();
+    assert_eq!(row["has_snapshot"], false, "{row}");
+    assert!(
+        s["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["kind"] == "contextCompaction")
+    );
+
+    turn(&e, &sid, "Continue").await;
+    ev.until("turn_stored", |_| true).await;
+    let next = &fake.received("turn/start")[1]["params"]["input"];
+    assert_eq!(next[0]["text"], "fichiers remis en arrière", "{next}");
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
 #[tokio::test]
 async fn opening_a_session_starts_no_sandbox() {
     let (e, fake) = env_sessions(&text_script()).await;

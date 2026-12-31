@@ -860,11 +860,11 @@ pub async fn check_disk(state: &AppState) {
 // ---- Émetteurs ----
 
 /// Un tour vient de finir. Les crons et les agents postent leur propre résultat ; les
-/// tours de mémoire ne disent rien ; les tours de Michael seulement s'ils ont
-/// duré (il n'est sans doute plus devant l'écran).
+/// tours de mémoire et les résumés demandés ne disent rien ; les tours de
+/// Michael seulement s'ils ont duré (il n'est sans doute plus devant l'écran).
 pub fn turn_done(state: &AppState, sid: &str, origin: &str, status: &str, started: i64, error: Option<&str>) {
     const LONG: i64 = 120;
-    if matches!(origin, "cron" | "memory" | "agent" | "bench") || status == "interrupted" {
+    if matches!(origin, "cron" | "memory" | "compact" | "agent" | "bench") || status == "interrupted" {
         return;
     }
     if matches!(origin, "user" | "verify") && now() - started < LONG {

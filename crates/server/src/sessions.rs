@@ -689,6 +689,29 @@ pub async fn post_turn(
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true,"item_id":item }))).into_response())
 }
 
+/// Bouton « Résumer » : Codex résume la conversation sans attendre le seuil.
+/// Même file et mêmes contrôles qu'un message.
+pub async fn compact(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> Result<Response, ApiError> {
+    let r = row(&state, &id).await?;
+    if r.harness != "codex" {
+        return Err(ApiError::Invalid("Ce harnais ne garde pas de fil à résumer.".into()));
+    }
+    if r.thread_id.is_none() {
+        return Err(ApiError::Invalid(
+            "Rien à résumer : la conversation n’a pas commencé.".into(),
+        ));
+    }
+    let b = TurnBody {
+        text: "Résume la conversation.".into(),
+        attachments: Vec::new(),
+        client_id: None,
+    };
+    let item = tokio::spawn(async move { admit(&state, &id, b, "compact").await })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true, "item_id": item }))).into_response())
+}
+
 /// Lance un tour (message de Michael, ou consigne d'un cron) : contrôles,
 /// place parmi les sandboxes, puis le tour tourne en tâche de fond.
 pub async fn start_turn(
@@ -808,12 +831,15 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
         .iter()
         .map(|a| json!({"name": a, "url": attachments::url(&id, a)}))
         .collect();
-    let user = json!({
+    let mut user = json!({
         "type": "userMessage",
         "id": format!("ex-{}", uuid::Uuid::new_v4()),
         "text": masker.mask(&text),
         "images": images,
     });
+    if origin == "compact" {
+        user["origin"] = json!(origin);
+    }
     let item = user["id"].as_str().expect("identifiant").to_owned();
     let _admit = state.0.admissions.lock().await;
     if state.0.trial.load(std::sync::atomic::Ordering::SeqCst)

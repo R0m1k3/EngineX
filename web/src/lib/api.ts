@@ -894,6 +894,9 @@ export interface Usage {
   last?: { inputTokens: number; outputTokens: number; cachedInputTokens: number; totalTokens: number };
   total?: { totalTokens: number };
   modelContextWindow?: number | null;
+  /** Contexte du modèle et seuil du résumé automatique (ajoutés par EngineX). */
+  contextWindow?: number;
+  compactAt?: number;
 }
 
 export interface SessionDetail {
@@ -1056,6 +1059,8 @@ export async function postTurn(id: string, text: string, attachments: string[]) 
   }
 }
 export const interruptTurn = (id: string) => request('POST', `/api/sessions/${id}/interrupt`);
+/** Résume la conversation sans attendre le seuil automatique. */
+export const compactSession = (id: string) => request('POST', `/api/sessions/${id}/compact`, {});
 export const answerRequest = (id: string, rid: string, body: { decision?: string; answers?: unknown }) =>
   request('POST', `/api/sessions/${id}/requests/${q(rid)}`, body);
 

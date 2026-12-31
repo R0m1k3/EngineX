@@ -224,6 +224,7 @@ pub fn app(state: AppState) -> Router {
             get(sessions::get).patch(sessions::patch).delete(sessions::delete),
         )
         .route("/api/sessions/{id}/turns", post(sessions::post_turn))
+        .route("/api/sessions/{id}/compact", post(sessions::compact))
         .route("/api/sessions/{id}/interrupt", post(sessions::interrupt))
         .route("/api/sessions/{id}/requests/{rid}", post(sessions::answer))
         .route(
