@@ -8,10 +8,11 @@ use std::sync::{
     atomic::{AtomicU16, Ordering},
 };
 
-use axum::{Router, extract::Request, http::StatusCode, response::IntoResponse};
+use axum::{Router, extract::Request, http::StatusCode};
 use common::*;
 use enginex_server::{config::SandboxBackend, lan, mcp_servers::Server};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 const SETTINGS: &str = "/api/settings/sessions";
 
@@ -114,31 +115,70 @@ async fn a_change_applies_to_the_next_message() {
     assert_eq!(t["turn"]["status"], "completed", "{t}");
 }
 
-/// Relais Docker : `code` à la question « sais-tu couper le réseau local ? ».
-async fn relay(code: Arc<AtomicU16>) -> String {
-    let app = Router::new().fallback(move |req: Request| {
-        let code = StatusCode::from_u16(code.load(Ordering::SeqCst)).unwrap();
-        async move {
-            match req.uri().path() {
-                "/enginex/cut" => (code, axum::Json(json!({"message": "dockergate : image inconnue"}))),
-                _ => (StatusCode::OK, axum::Json(json!([]))),
-            }
-            .into_response()
-        }
-    });
-    serve_tcp(app).await.replacen("http://", "tcp://", 1)
+/// EngineX devant un faux relais Docker, qui répond `code` à la question
+/// « peux-tu couper le réseau local ? », note chaque sandbox demandée et la
+/// refuse.
+struct Relay {
+    e: Env,
+    code: Arc<AtomicU16>,
+    created: mpsc::UnboundedReceiver<Value>,
 }
 
-#[tokio::test]
-async fn a_relay_that_cannot_cut_is_told_once() {
-    let code = Arc::new(AtomicU16::new(403));
-    let docker_host = relay(code.clone()).await;
+async fn relay(code: u16) -> Relay {
+    let code = Arc::new(AtomicU16::new(code));
+    let (tx, created) = mpsc::unbounded_channel();
+    let answer = code.clone();
+    let app = Router::new().fallback(move |req: Request| {
+        let code = StatusCode::from_u16(answer.load(Ordering::SeqCst)).unwrap();
+        let tx = tx.clone();
+        async move {
+            let url = req.uri().to_string();
+            if url == "/enginex/cut" {
+                return (code, axum::Json(json!({"message": "dockergate : raison"})));
+            }
+            if url.contains("/containers/create?name=enginex-sbx-") {
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+                tx.send(serde_json::from_slice(&body).unwrap()).unwrap();
+                return (StatusCode::CONFLICT, axum::Json(json!({"message": "essai"})));
+            }
+            (StatusCode::OK, axum::Json(json!({})))
+        }
+    });
+    let docker_host = serve_tcp(app).await.replacen("http://", "tcp://", 1);
     let e = env_cfg("", |c| {
         c.sandbox.backend = SandboxBackend::Docker;
         c.sandbox.docker_host = docker_host;
         c.sandbox.host_data = Some(c.data_dir.clone());
     })
     .await;
+    Relay { e, code, created }
+}
+
+/// Demander la coupure à un relais qui ne sait pas la faire arrêterait la sandbox.
+#[tokio::test]
+async fn the_cut_is_only_asked_of_a_relay_that_can() {
+    let mut r = relay(200).await;
+    make_active_preset(&r.e).await;
+    for (code, asked) in [
+        (200, json!("cut")),
+        // Relais d'avant, puis noyau sans XFRM : la session part réseau local ouvert.
+        (403, Value::Null),
+        (501, Value::Null),
+        // Il devrait savoir : il refuse la sandbox plutôt que de la laisser ouverte.
+        (500, json!("cut")),
+    ] {
+        r.code.store(code, Ordering::SeqCst);
+        let sid = new_session(&r.e, "auto").await;
+        turn(&r.e, &sid, "Bonjour").await;
+        let wait = std::time::Duration::from_secs(20);
+        let spec = tokio::time::timeout(wait, r.created.recv()).await.unwrap().unwrap();
+        assert_eq!(spec["Labels"]["enginex.lan"], asked, "relais : {code}");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_that_cannot_cut_is_told_once() {
+    let Relay { e, code, .. } = relay(403).await;
     let lan_state = async || e.get("/api/sandbox/status").await.body["lan"].clone();
     let notes = async || {
         let f = e.get("/api/feed").await.body;
@@ -161,10 +201,17 @@ async fn a_relay_that_cannot_cut_is_told_once() {
     assert!(lan::relay_cuts(&e.state).await);
     assert_eq!(lan_state().await, json!({"cut": true, "error": null}));
 
-    // À jour, mais il ne peut pas (image inconnue, noyau sans XFRM) : sa raison est donnée.
+    // En échec : il refusera les sandboxes, qui ne restent donc pas ouvertes.
     code.store(500, Ordering::SeqCst);
+    assert!(lan::relay_cuts(&e.state).await);
+    assert_eq!(lan_state().await, json!({"cut": false, "error": "raison"}));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(notes().await, 1);
+
+    // Noyau sans XFRM : il ne peut pas, sa raison est donnée.
+    code.store(501, Ordering::SeqCst);
     assert!(!lan::relay_cuts(&e.state).await);
-    assert_eq!(lan_state().await, json!({"cut": false, "error": "image inconnue"}));
+    assert_eq!(lan_state().await, json!({"cut": false, "error": "raison"}));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(notes().await, 2);
 

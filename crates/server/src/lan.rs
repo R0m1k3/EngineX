@@ -113,15 +113,24 @@ pub async fn plan(state: &AppState, secrets: &[(String, String)], servers: &[Ser
     Some(out)
 }
 
-/// Le relais Docker sait-il couper ? `None` : pas de Docker, ou relais
-/// injoignable (Docker l'est alors aussi, et le dit).
-async fn relay(state: &AppState) -> Option<Result<(), String>> {
+/// Réponse du relais Docker à « peux-tu couper le réseau local ? ».
+enum Relay {
+    Cuts,
+    /// Il ne sait pas le faire (trop ancien), ou ce noyau ne le permet pas.
+    Cannot(String),
+    /// Il le devrait. À une sandbox qui le demande, il refusera de démarrer.
+    Fails(String),
+}
+
+/// `None` : pas de Docker, ou relais injoignable (Docker l'est alors aussi, et
+/// le dit).
+async fn relay(state: &AppState) -> Option<Relay> {
     let cfg = &state.config().sandbox;
     if cfg.backend != SandboxBackend::Docker {
         return None;
     }
     let Some(host) = cfg.docker_host.strip_prefix("tcp://") else {
-        return Some(Err("EngineX parle à Docker sans le relais filtrant".into()));
+        return Some(Relay::Cannot("EngineX parle à Docker sans le relais filtrant".into()));
     };
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5));
     let res = client
@@ -131,31 +140,34 @@ async fn relay(state: &AppState) -> Option<Result<(), String>> {
         .send()
         .await;
     let res = res.ok()?;
-    Some(match res.status() {
-        StatusCode::OK => Ok(()),
+    let status = res.status();
+    if status == StatusCode::OK {
+        return Some(Relay::Cuts);
+    }
+    if status == StatusCode::FORBIDDEN {
         // Relais d'avant : la question n'est pas dans sa liste.
-        StatusCode::FORBIDDEN => Err(
-            "le relais Docker est trop ancien, mettez à jour le conteneur docker-proxy (même image qu’EngineX)".into(),
-        ),
-        _ => {
-            let v: Value = res.json().await.unwrap_or_default();
-            let why = v["message"].as_str().unwrap_or("le relais Docker a échoué");
-            Err(why.trim_start_matches("dockergate : ").into())
-        }
+        let old = "le relais Docker est trop ancien, mettez à jour le conteneur docker-proxy (même image qu’EngineX)";
+        return Some(Relay::Cannot(old.into()));
+    }
+    let v: Value = res.json().await.unwrap_or_default();
+    let why = v["message"].as_str().unwrap_or("le relais Docker a échoué");
+    let why = why.trim_start_matches("dockergate : ").to_string();
+    Some(match status {
+        StatusCode::NOT_IMPLEMENTED => Relay::Cannot(why),
+        _ => Relay::Fails(why),
     })
 }
 
-/// La coupure sera-t-elle faite ? Sinon une note du fil le dit, une seule fois.
+/// Faut-il demander la coupure ? Pas à un relais qui ne peut pas la faire : il
+/// arrêterait la sandbox. Elle part alors réseau local ouvert, et une note du
+/// fil le dit, une seule fois. Dans le doute, oui : elle ne démarre que coupée.
 pub async fn relay_cuts(state: &AppState) -> bool {
+    if state.config().sandbox.backend != SandboxBackend::Docker {
+        return false;
+    }
     let told = setting(state, TOLD).await.ok().flatten().is_some();
     match relay(state).await {
-        Some(Ok(())) => {
-            if told {
-                let _ = set_setting(state, TOLD, None).await;
-            }
-            true
-        }
-        Some(Err(e)) => {
+        Some(Relay::Cannot(e)) => {
             if !told {
                 let _ = set_setting(state, TOLD, Some("1")).await;
                 let note = Note::new("app", "warning", "Réseau local encore ouvert aux sessions")
@@ -163,10 +175,14 @@ pub async fn relay_cuts(state: &AppState) -> bool {
                     .link("#settings/sessions");
                 feed::emit(state, note);
             }
-            false
+            return false;
         }
-        None => false,
+        Some(Relay::Cuts) if told => {
+            let _ = set_setting(state, TOLD, None).await;
+        }
+        _ => (),
     }
+    true
 }
 
 /// État pour Paramètres → Sessions.
@@ -175,6 +191,10 @@ pub async fn status(state: &AppState) -> Value {
         true => relay(state).await,
         false => None,
     };
-    let error = relay.as_ref().and_then(|r| r.as_ref().err());
-    json!({"cut": matches!(relay, Some(Ok(()))), "error": error})
+    let cut = matches!(relay, Some(Relay::Cuts));
+    let error = match relay {
+        Some(Relay::Cannot(e) | Relay::Fails(e)) => Some(e),
+        _ => None,
+    };
+    json!({"cut": cut, "error": error})
 }
