@@ -560,6 +560,15 @@ async fn run_task(state: AppState, run_id: i64, preset: i64, cases_list: Vec<(i6
             break;
         }
         run_case(&state, run_id, preset, case_id, case, &topic, alternate).await;
+        // Message écrit par Michael pendant le test, quelle qu'en soit l'issue.
+        let sid: Option<Option<String>> = sqlx::query_scalar("SELECT session_id FROM bench_cases WHERE id = ?")
+            .bind(case_id)
+            .fetch_optional(state.db())
+            .await
+            .unwrap_or_default();
+        if let Some(sid) = sid.flatten() {
+            crate::outbox::wake(&state, &bridge::hub(&state, &sid)).await;
+        }
     }
     finish_run(&state, run_id, if stopped { "stopped" } else { "done" }).await;
     let word = if run_status(&state, run_id).await == "stopped" {

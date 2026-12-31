@@ -20,6 +20,7 @@
   const PAUSED: Record<string, string> = {
     interrupted: 'En pause : tour arrêté',
     failed: 'En pause : tour en échec',
+    blocked: 'En pause : le message d’avant n’est pas parti',
     restart: 'En pause : EngineX a redémarré',
   };
   function state(m: Waiting): string {

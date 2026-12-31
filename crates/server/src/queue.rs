@@ -412,7 +412,7 @@ fn spawn_swap(state: AppState, preset: i64) {
 /// Priorité d'un tour selon son origine.
 pub fn priority_of(origin: Option<&str>) -> u8 {
     match origin {
-        Some("user") | Some("verify") => USER,
+        Some("user" | "verify" | "compact") => USER,
         _ => BACKGROUND,
     }
 }

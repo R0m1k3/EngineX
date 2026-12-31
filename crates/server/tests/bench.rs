@@ -162,6 +162,7 @@ async fn a_test_runs_and_is_checked_with_points() {
     assert_eq!(s["turns"].as_array().unwrap().len(), 1, "{s}");
     assert_eq!(s["turns"][0]["origin"], "bench", "{s}");
     assert!(enginex_server::bench::is_bench_session(&e.state, sid).await.unwrap());
+    assert!(!may_ask(&e, &fake, sid), "personne ne lit l'écran d'un test");
     let other = new_session(&e, "auto").await;
     assert!(!enginex_server::bench::is_bench_session(&e.state, &other).await.unwrap());
     let text = fake.received("turn/start")[0]["params"]["input"][0]["text"]
@@ -219,6 +220,38 @@ async fn a_test_runs_and_is_checked_with_points() {
         e.get(&format!("/api/sessions/{sid}")).await.status,
         StatusCode::NOT_FOUND
     );
+}
+
+/// Un message écrit pendant un test part quand ses contrôles sont finis.
+#[tokio::test]
+async fn a_message_written_during_a_test_leaves_after_its_checks() {
+    let mut script = script(&[(0, ""), (0, "OK"), (0, "OK\nBENCH_SCORE 10/10\n"), (0, "")]);
+    let answer = step_pos(&script, 0, is_send("item/agentMessage/delta"));
+    script.insert(answer, json!({"sleep_ms": 900}));
+    script.extend(turn_steps("text", 2));
+    let (e, fake) = env_sessions(&script).await;
+    make_active_preset(&e).await;
+    let r = e.send("POST", "/api/bench/runs", json!({"cases": ["bugfix"]})).await;
+    let id = r.body["id"].as_i64().unwrap();
+    let url = format!("/api/bench/runs/{id}");
+    let run = e.until(&url, |v| v["cases"][0]["session_id"].is_string()).await;
+    let sid = run["cases"][0]["session_id"].as_str().unwrap();
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    ev.until("codex", |v| v["method"] == "turn/started").await;
+    let r = e
+        .send(
+            "POST",
+            &format!("/api/sessions/{sid}/outbox"),
+            json!({"text": "Pourquoi ce choix ?"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let run = run_done(&e, id).await;
+    assert_eq!(run["cases"][0]["points"].as_f64(), Some(18.0), "{run}");
+    ev.until("turn_stored", |v| v["turn"]["id"] == "turn-2").await;
+    let last = &fake.received("turn/start")[1]["params"]["input"][0]["text"];
+    assert_eq!(last, "Pourquoi ce choix ?");
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
 
 /// Un run `bugfix` complet, avec la compétence `regle` toujours active.

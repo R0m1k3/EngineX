@@ -318,6 +318,11 @@ impl Hub {
             .insert(rel.to_string(), sha.to_string());
     }
 
+    /// Preset du tour en cours.
+    pub(crate) fn turn_preset(&self) -> Option<i64> {
+        self.st.lock().expect("verrou").turn.as_ref().and_then(|t| t.preset)
+    }
+
     /// Origine du tour en cours.
     pub fn turn_origin(&self) -> Option<&'static str> {
         self.st.lock().expect("verrou").turn.as_ref().map(|t| t.origin)
@@ -385,7 +390,7 @@ impl Hub {
     /// `Err` : chargement du modèle impossible ou tour retiré de la file.
     async fn take_lease(self: &Arc<Self>, state: &AppState) -> Result<(), String> {
         let row = sessions::row(state, &self.id).await.ok();
-        let pinned = self.st.lock().expect("verrou").turn.as_ref().and_then(|t| t.preset);
+        let pinned = self.turn_preset();
         let want = match &row {
             _ if pinned.is_some() => pinned,
             Some(r) => sessions::preset_for(state, r).await,
