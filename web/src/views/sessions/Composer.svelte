@@ -19,6 +19,7 @@
     sessionId,
     sdk, harnessLabel,
     running,
+    verifying,
     disabled = false,
     send,
     interrupt,
@@ -42,6 +43,7 @@
     sdk: boolean;
     harnessLabel: string;
     running: boolean;
+    verifying: boolean;
     disabled?: boolean;
     send: (text: string, attachments: string[]) => Promise<boolean>;
     interrupt: () => void;
@@ -54,6 +56,12 @@
   const sid = untrack(() => sessionId);
   ({ text, images } = loadDraft(sid));
   $effect(() => saveDraft(sid, { text, images }));
+
+  /** Reprend la saisie, après un texte mis ici par un bouton du fil. */
+  export async function focus() {
+    await tick();
+    area?.focus();
+  }
 
   let uploading = $state(0);
   let sending = $state(false);
@@ -102,6 +110,8 @@
     const ok = await send(text, images.map((i) => i.name));
     sending = false;
     if (ok) {
+      // L’écran a pu passer à une autre session pendant l’envoi.
+      saveDraft(sid, { text: '', images: [] });
       text = '';
       images = [];
     }
@@ -187,7 +197,7 @@
           <Icon icon={ChevronDown} size={14} />
         </label>
       <span class="grow"></span>
-      {#if usage}<ContextGauge {usage} busy={running || disabled} {compact} />{/if}
+      {#if usage}<ContextGauge {usage} busy={running || verifying || disabled} {compact} />{/if}
       {#if running}
         <button class="round stop" aria-label="Arrêter le tour" use:tooltip={'Arrêter'} onclick={interrupt}><Icon icon={Square} size={14} /></button>
       {/if}
@@ -246,6 +256,7 @@
   .row { display: flex; align-items: center; gap: var(--s1); padding: 0 var(--s2) var(--s2); }
   .grow { flex: 1; }
   .eff {
+    min-width: 0;
     position: relative;
     display: inline-flex;
     flex-direction: row;
@@ -268,7 +279,9 @@
     font: inherit;
     padding: 0;
     width: auto;
+    min-width: 0;
     min-height: 0;
+    text-overflow: ellipsis;
     font-size: var(--fs-sm);
     cursor: pointer;
     outline: none;

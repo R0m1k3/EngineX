@@ -68,14 +68,17 @@
   });
   $effect(() => area?.focus());
 
-  function pick(key: number) {
+  let opener: HTMLElement;
+  function pick(key: number, button: HTMLElement) {
     to = key;
     from ??= key;
+    opener = button;
     area?.focus();
   }
   function close() {
     from = null;
     note = '';
+    opener.focus();
   }
   function add() {
     if (!note.trim()) return;
@@ -109,7 +112,7 @@
         <div class="meta">{l.text}</div>
       {:else if l.t === 'add' || l.t === 'del' || l.t === 'ctx'}
         <div class="ln {l.t}" class:sel={chosen.includes(l)}>
-          {#if comment}<button class="no" aria-label="Commenter la ligne {l.n}{l.t === 'del' ? ' supprimée' : ''}" onclick={() => pick(l.key)}>{l.n}</button
+          {#if comment}<button class="no" aria-label="Commenter la ligne {l.n}{l.t === 'del' ? ' supprimée' : ''}" onclick={(e) => pick(l.key, e.currentTarget)}>{l.n}</button
           >{:else}<span class="no">{l.n}</span>{/if}<span
             class="sg">{l.t === 'add' ? '+' : l.t === 'del' ? '−' : ''}</span><span class="tx">{l.text}</span>
         </div>
