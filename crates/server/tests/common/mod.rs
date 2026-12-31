@@ -704,6 +704,21 @@ pub async fn env_sessions(script: &[Value]) -> (Env, FakeAs) {
     env_sessions_cfg(script, "", |_| {}).await
 }
 
+/// Le modèle peut-il poser une question dans cette session ? Lu dans la
+/// configuration et les consignes données à Codex.
+pub fn may_ask(e: &Env, fake: &FakeAs, sid: &str) -> bool {
+    let path = e.dir.path().join(format!("data/sessions/{sid}/codex/config.toml"));
+    let toml: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let on = toml["features"].get("default_mode_request_user_input").is_some();
+    let start = &fake.received("thread/start")[0]["params"];
+    let told = start["developerInstructions"]
+        .as_str()
+        .unwrap()
+        .contains("request_user_input");
+    assert_eq!(on, told, "réglage et consigne vont ensemble");
+    on
+}
+
 /// Id du topic `general/inbox`.
 pub async fn inbox(e: &Env) -> i64 {
     let p = e.get("/api/projects").await.body;

@@ -136,6 +136,7 @@ async fn run_opens_a_new_session_and_counts_tokens() {
     let s = e.get(&format!("/api/sessions/{sid}")).await.body;
     assert_eq!(s["session"]["title"], "Agent : Rapport");
     assert_eq!(s["turns"][0]["origin"], "agent", "{s}");
+    assert!(!may_ask(&e, &fake, sid), "personne ne lit l'écran d'un agent");
     let start = &fake.received("turn/start")[0]["params"];
     let text = start["input"][0]["text"].as_str().unwrap();
     assert!(text.contains("Tu es l'agent « Rapport »"), "{text}");

@@ -212,6 +212,7 @@ async fn as_env(scenario: &str, fake_env: &str, vision: bool) -> AsEnv {
             0,
             &format!("{base}/v1"),
             None,
+            false,
         ),
     )
     .unwrap();
@@ -831,6 +832,37 @@ async fn bridge_approval() {
     let topic = work_dir(&b.e, &sid).await.join("made.txt");
     assert!(topic.exists());
     b.check_fixture("approval", &sid);
+}
+
+/// Codex réserve les questions au mode Plan, qu'EngineX n'utilise pas : sans son
+/// réglage, le modèle reçoit un refus et personne ne voit la question.
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_question() {
+    let b = bridge_env("question", "", false).await;
+    let sid = new_session(&b.e, "auto").await;
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Ajoute une base de données").await;
+    let req = ev.until("request", |_| true).await;
+    assert_eq!(req["method"], "item/tool/requestUserInput", "{req}");
+    let q = &req["params"]["questions"][0];
+    assert_eq!(q["question"], "Quelle base de données ?");
+    assert_eq!(q["options"][1]["label"], "PostgreSQL");
+    // L'écran ajoute alors une réponse libre.
+    assert_eq!(q["isOther"], true, "{q}");
+    let url = format!("/api/sessions/{sid}/requests/{}", req["rid"].as_str().unwrap());
+    let r =
+        b.e.send("POST", &url, json!({"answers": {"base": {"answers": ["PostgreSQL"]}}}))
+            .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    assert!(
+        last_chat_request(&b).contains("PostgreSQL\\\"]"),
+        "{}",
+        last_chat_request(&b)
+    );
+    b.check_fixture("question", &sid);
 }
 
 #[tokio::test]

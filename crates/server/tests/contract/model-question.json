@@ -1,0 +1,4 @@
+[
+ {"tool_calls": [{"name": "message_user__request_user_input", "arguments": "{\"questions\": [{\"id\": \"base\", \"header\": \"Base\", \"question\": \"Quelle base de données ?\", \"options\": [{\"label\": \"SQLite (Recommended)\", \"description\": \"Un seul fichier.\"}, {\"label\": \"PostgreSQL\", \"description\": \"Un serveur à part.\"}]}]}", "id": "call_ask"}]},
+ {"content": "Va pour PostgreSQL."}
+]

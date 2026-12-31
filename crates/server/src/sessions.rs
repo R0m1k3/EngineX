@@ -78,6 +78,19 @@ pub async fn row(state: &AppState, id: &str) -> Result<SessionRow, ApiError> {
         .ok_or(ApiError::NotFound)
 }
 
+/// Quelqu'un lit-il l'écran de cette session ? Pas pour celles d'un agent, d'une
+/// tâche planifiée ou d'un test : une question y resterait sans réponse.
+pub async fn attended(state: &AppState, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM agent_runs WHERE session_id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM cron_runs WHERE session_id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM bench_cases WHERE session_id = ?1)",
+    )
+    .bind(id)
+    .fetch_one(state.db())
+    .await
+}
+
 /// Preset voulu par la session : le sien, sinon le preset par défaut.
 pub async fn preset_for(state: &AppState, r: &SessionRow) -> Option<i64> {
     match r.preset_id {

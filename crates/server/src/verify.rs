@@ -51,6 +51,11 @@ dans le même message. ",
     work_rules!()
 );
 
+/// Ajouté quand quelqu'un peut répondre (`sessions::attended`).
+pub const ASK_INSTRUCTIONS: &str = "Si un choix appartient à Michael et change ton travail, et que ni sa demande ni le \
+dossier n'y répondent, pose-lui la question avec l'outil request_user_input : une seule question, deux ou trois \
+réponses possibles. Sinon, choisis toi-même et dis-le.";
+
 pub const RECIPE: &str = ".enginex/verify.toml";
 const RECIPE_MAX: usize = 64 * 1024;
 const MAX_STEPS: usize = 20;

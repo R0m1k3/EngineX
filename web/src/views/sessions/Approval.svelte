@@ -71,7 +71,7 @@
             </label>
           {/each}
           {#if !q.options?.length || q.isOther}
-            <input type={q.isSecret ? 'password' : 'text'} bind:value={values[q.id]} placeholder="Votre réponse" aria-label={q.question} />
+            <input type={q.isSecret ? 'password' : 'text'} bind:value={values[q.id]} placeholder={q.options?.length ? 'Autre réponse' : 'Votre réponse'} aria-label={q.question} />
           {/if}
         </fieldset>
       {/each}

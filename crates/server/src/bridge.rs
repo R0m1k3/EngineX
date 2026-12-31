@@ -1343,7 +1343,12 @@ impl Hub {
                 if let Some(skills) = crate::bench::policy(state, &self.id).await.map_err(|e| e.to_string())? {
                     (crate::memory::bench_instructions(state, skills).await, String::new())
                 } else {
-                    crate::memory::instructions(state, &topic.project_slug, &topic.slug).await
+                    let (mut text, sha) = crate::memory::instructions(state, &topic.project_slug, &topic.slug).await;
+                    if sessions::attended(state, &self.id).await.map_err(|e| e.to_string())? {
+                        text.push_str("\n\n");
+                        text.push_str(crate::verify::ASK_INSTRUCTIONS);
+                    }
+                    (text, sha)
                 };
             let mut lost_context = false;
             let thread_id = match &session.thread_id {

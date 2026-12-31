@@ -476,7 +476,7 @@ mod codex_check {
     /// `codex mcp list --json`) et vérifie qu'elle reste un TOML valide.
     #[test]
     fn full_config_parses() {
-        let mut t = crate::codex_config::render("qwen", 65536, 0, "http://x/v1", Some("http://m/mcp"));
+        let mut t = crate::codex_config::render("qwen", 65536, 0, "http://x/v1", Some("http://m/mcp"), true);
         t.push_str(&super::render(&[super::Server {
             name: "everything".into(),
             url: None,

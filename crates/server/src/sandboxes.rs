@@ -415,6 +415,7 @@ pub(crate) async fn start(
         crate::codex_config::reserve_for(&active.settings),
         api_url,
         (!live_sdk).then_some(mcp_url.as_str()),
+        crate::sessions::attended(state, session_id).await?,
     );
     //    Serveurs MCP de Paramètres → MCP (pas pour le Tester : mêmes
     //    conditions d'une série à l'autre).

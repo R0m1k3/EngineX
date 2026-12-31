@@ -82,9 +82,20 @@ const TRIM: &str = "[features]\n\
 
 /// Texte du `config.toml` (sans la clé, lue dans `ENGINEX_API_KEY`).
 /// Config Codex ; `mcp` : URL du serveur MCP d'EngineX (sandboxes seulement,
-/// il exige leur clé interne).
-pub fn render(model: &str, ctx: u64, reserve: u64, base_url: &str, mcp: Option<&str>) -> String {
+/// il exige leur clé interne) ; `ask` : le modèle peut poser une question.
+/// Codex réserve son outil au mode Plan, qu'EngineX n'utilise pas, et prévient à
+/// chaque démarrage que l'ouvrir au mode courant est encore à l'essai.
+pub fn render(model: &str, ctx: u64, reserve: u64, base_url: &str, mcp: Option<&str>, ask: bool) -> String {
     let compact = compact_limit(ctx, reserve);
+    let (quiet, trim) = if ask {
+        let on = "[features]\ndefault_mode_request_user_input = true\n";
+        (
+            "suppress_unstable_features_warning = true\n",
+            TRIM.replacen("[features]\n", on, 1),
+        )
+    } else {
+        ("", TRIM.to_string())
+    };
     let mut out = format!(
         "model = {model}\n\
          model_provider = \"enginex\"\n\
@@ -94,13 +105,14 @@ pub fn render(model: &str, ctx: u64, reserve: u64, base_url: &str, mcp: Option<&
          show_raw_agent_reasoning = true\n\
          web_search = \"disabled\"\n\
          compact_prompt = {prompt}\n\
+         {quiet}\
          \n\
          [model_providers.enginex]\n\
          name = \"EngineX\"\n\
          base_url = {base}\n\
          env_key = \"{ENV_KEY}\"\n\
          \n\
-         {TRIM}",
+         {trim}",
         model = toml_str(model),
         base = toml_str(base_url),
         prompt = toml_str(COMPACT_PROMPT),
@@ -137,6 +149,7 @@ pub async fn codex_config(State(state): State<AppState>, headers: HeaderMap) -> 
             reserve_for(&s),
             &base_url,
             None,
+            false,
         ),
         "env_key": ENV_KEY,
     })))
@@ -180,7 +193,7 @@ mod tests {
 
     #[test]
     fn toml_drops_tools_useless_on_one_local_slot() {
-        let t = super::render("qwen", 65536, 0, "http://x/v1", Some("http://m/mcp"));
+        let t = super::render("qwen", 65536, 0, "http://x/v1", Some("http://m/mcp"), true);
         let v: toml::Value = toml::from_str(&t).expect("TOML valide");
         assert_eq!(v["features"]["multi_agent"].as_bool(), Some(false));
         assert_eq!(v["features"]["goals"].as_bool(), Some(false));
@@ -190,7 +203,7 @@ mod tests {
 
     #[test]
     fn toml_has_compact_prompt() {
-        let t = super::render("qwen", 65536, 0, "http://x/v1", None);
+        let t = super::render("qwen", 65536, 0, "http://x/v1", None, false);
         let v: toml::Value = toml::from_str(&t).expect("TOML valide");
         assert_eq!(v["model_auto_compact_token_limit"].as_integer(), Some(49152));
         assert!(

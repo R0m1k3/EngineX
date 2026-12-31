@@ -122,6 +122,7 @@ async fn prompt_cron_runs_a_turn_in_its_own_session() {
     let s = e.get(&format!("/api/sessions/{sid}")).await.body;
     assert_eq!(s["session"]["title"], "Cron : Salut");
     assert_eq!(s["turns"][0]["origin"], "cron", "{s}");
+    assert!(!may_ask(&e, &fake, sid), "personne ne lit l'écran d'un cron");
     let start = &fake.received("turn/start")[0]["params"];
     assert_eq!(start["input"][0]["text"], "Dis bonjour");
     assert_eq!(e.get("/api/crons").await.body[0]["session_id"], sid);

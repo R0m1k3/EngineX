@@ -332,6 +332,7 @@ async fn restart_revokes_the_old_key_and_a_new_preset_restarts_the_sandbox() {
     assert_eq!(k2.len(), 1, "ancienne clé non révoquée : {k2:?}");
     assert_ne!(k1[0].0, k2[0].0);
     assert_eq!(std::fs::read_to_string(&fake.state).unwrap().trim(), "2");
+    assert!(common::may_ask(&e, &fake, &sid));
     // Le config.toml suit le nouveau contexte.
     let toml = std::fs::read_to_string(e.dir.path().join(format!("data/sessions/{sid}/codex/config.toml"))).unwrap();
     assert!(
