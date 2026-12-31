@@ -139,7 +139,8 @@ async fn relay(state: &AppState) -> Option<Result<(), String>> {
         ),
         _ => {
             let v: Value = res.json().await.unwrap_or_default();
-            Err(v["message"].as_str().unwrap_or("le relais Docker a échoué").into())
+            let why = v["message"].as_str().unwrap_or("le relais Docker a échoué");
+            Err(why.trim_start_matches("dockergate : ").into())
         }
     })
 }

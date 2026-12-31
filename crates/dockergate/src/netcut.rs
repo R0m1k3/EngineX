@@ -318,6 +318,13 @@ fn open_to(a: impl Into<IpAddr>, port: u16, dev: Option<&str>) -> bool {
     s.connect((a, port)).is_ok()
 }
 
+/// Le noyau de cette machine sait-il couper ? Ouvrir la prise netlink suffit :
+/// il charge son module s'il l'a, et ne demande aucun droit pour cela.
+pub fn supported() -> Result<(), String> {
+    let missing = |e| format!("le noyau de cette machine n’a pas les politiques XFRM (CONFIG_XFRM_USER : {e})");
+    Policies::connect().map(drop).map_err(missing)
+}
+
 /// Coupe le réseau local, sauf `allow`, puis vérifie que la coupure tient.
 pub fn cut(allow: &[Allowed]) -> anyhow::Result<()> {
     // Sans passerelle, rien à couper : la sandbox ne sort pas de son réseau.
@@ -339,7 +346,7 @@ pub fn cut(allow: &[Allowed]) -> anyhow::Result<()> {
     let v4 = rules(&net.near, net.gateway, &open, near_open);
     let v6 = has_v6(&read_to_string("/proc/net/if_inet6").unwrap_or_default());
 
-    let policies = Policies::connect().context("noyau sans politiques XFRM (CONFIG_XFRM_USER)")?;
+    let policies = Policies::connect().context("politiques XFRM")?;
     policies.add_all(libc::AF_INET, &v4)?;
     if v6 {
         policies.add_all(libc::AF_INET6, &rules_v6())?;
