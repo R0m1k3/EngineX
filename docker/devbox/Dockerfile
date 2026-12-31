@@ -45,9 +45,11 @@ RUN v=$(curl -fsSL --retry 5 --retry-all-errors 'https://go.dev/VERSION?m=text' 
     && tar -C /usr/local -xzf /tmp/go.tgz && rm /tmp/go.tgz
 ENV PATH=/usr/local/go/bin:$PATH
 
-# Codex CLI.
+# Codex CLI. Ses consignes demandent au modèle d'utiliser `apply_patch` : c'est
+# ce même binaire, appelé sous ce nom.
 RUN npm i -g --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" && npm cache clean --force \
-    && codex --version
+    && codex --version \
+    && ln -s "$(find /usr/local/lib/node_modules/@openai -path '*/vendor/*/bin/codex' -type f | head -n1)" /usr/local/bin/apply_patch
 # Version affichée dans Paramètres → Sessions.
 LABEL org.enginex.codex-version=${CODEX_VERSION}
 
@@ -66,6 +68,10 @@ ENV HOME=/home/dev \
     GOMODCACHE=/cache/go/mod \
     GOCACHE=/cache/go/build \
     PATH=/cache/cargo/bin:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Codex, les tests d'après tour et les crons lancent `bash -lc` : /etc/profile y
+# remplace le PATH ci-dessus, sans cargo ni go.
+RUN echo 'export PATH=/cache/cargo/bin:/usr/local/go/bin:/usr/local/cargo/bin:$PATH' > /etc/profile.d/enginex.sh
 
 USER 1000:1000
 WORKDIR /workspace

@@ -117,6 +117,8 @@ jobs:
           build-args: CODEX_VERSION=${{ needs.contract.outputs.codex_version }}
           cache-from: type=gha,scope=devbox
           cache-to: type=gha,scope=devbox,mode=max
+      - name: Commandes que le modèle trouve dans la sandbox
+        run: docker run --rm -i --network none enginex-devbox:ci bash -l < scripts/test-devbox.sh
       - name: Harnais du Tester avec un modèle simulé hors ligne
         run: |
           docker run --rm -i --network none -e CODEX_BIN=/usr/local/bin/codex enginex-devbox:ci \
