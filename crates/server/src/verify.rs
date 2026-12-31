@@ -19,7 +19,23 @@ use crate::{
     system::setting,
 };
 
-pub const DEVELOPER_INSTRUCTIONS: &str = "Après chaque tour qui modifie des fichiers, EngineX lance la \
+/// Travail refait le plus souvent par un agent : mêmes tests relancés, fichiers
+/// relus, scripts en double. Sur huit essais publiés, ces règles et quatre autres
+/// baissent le coût d'une tâche de 11 à 41 % dans cinq cas (arXiv 2609.30725).
+macro_rules! work_rules {
+    () => {
+        "Ne refais pas un travail déjà fait. Envoie toute la sortie d'un test ou d'une compilation dans un fichier \
+(`npm test > /tmp/test.log 2>&1; echo $?`), puis lis-y ce qu'il te faut avec grep ou tail, sans relancer la commande. \
+Avant de relire un fichier ou de refaire une recherche, sers-toi de ce qui est encore dans le fil. Garde un seul \
+script par besoin : corrige-le au lieu d'en créer une variante."
+    };
+}
+
+/// Les mêmes pour Codex, mini-SWE-agent et OpenHands.
+pub const WORK_RULES: &str = work_rules!();
+
+pub const DEVELOPER_INSTRUCTIONS: &str = concat!(
+    "Après chaque tour qui modifie des fichiers, EngineX lance la \
 vérification décrite dans `.enginex/verify.toml` (ou une recette détectée) et te renvoie les échecs. Écris \
 ou adapte les tests du code que tu modifies et lance-les avant de dire que c'est fini. Tu peux créer ou \
 modifier `.enginex/verify.toml` (format : [[step]] name, run, timeout). Gros \
@@ -31,7 +47,9 @@ ta réflexion : écris-le directement avec tes outils. Ne relis pas un fichier q
 vérifier une partie, utilise wc -l, grep -n ou sed -n 'a,bp' par tranches de 200 lignes. Dans le fil, EngineX \
 résume les écritures passées (`enginex_resume`) : le fichier est bien écrit en entier, ne le réécris pas et ne \
 recopie jamais ce résumé. Un message sans appel d'outil termine ton tour : quand tu annonces une action, lance-la \
-dans le même message.";
+dans le même message. ",
+    work_rules!()
+);
 
 pub const RECIPE: &str = ".enginex/verify.toml";
 const RECIPE_MAX: usize = 64 * 1024;

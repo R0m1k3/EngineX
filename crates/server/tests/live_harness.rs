@@ -140,6 +140,11 @@ async fn live_turns_resume_from_sqlite_after_sandbox_restart() {
         .map(|b| serde_json::from_slice(&b).unwrap())
         .collect();
     let [first, second] = [0, 1].map(|i| orders[i]["task"].as_str().unwrap());
+    // Les consignes de Codex sur le travail refait valent pour tous, en tête : le
+    // moteur garde ainsi le début du texte d'un tour à l'autre.
+    let rules = enginex_server::verify::WORK_RULES;
+    assert!(enginex_server::verify::DEVELOPER_INSTRUCTIONS.contains(rules));
+    assert!(first.starts_with(rules) && second.starts_with(rules), "{first}");
     // Même début mot pour mot : le moteur reprend ce qu'il a déjà lu.
     assert!(second.starts_with(first), "{first}\n---\n{second}");
     let added = &second[first.len()..];

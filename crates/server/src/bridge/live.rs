@@ -16,7 +16,7 @@ pub(super) struct Live {
     pub effort: String,
 }
 
-/// Ce que le harnais reçoit à chaque tour : la mémoire, le fil, le message. Le
+/// Ce que le harnais reçoit à chaque tour : les consignes, la mémoire, le fil, le message. Le
 /// texte d'un tour prolonge celui du précédent, sans quoi le moteur relirait
 /// tout le fil à chaque message.
 async fn context(state: &AppState, row: &SessionRow, text: &str, ctx: u64) -> Result<String, &'static str> {
@@ -48,7 +48,7 @@ async fn context(state: &AppState, row: &SessionRow, text: &str, ctx: u64) -> Re
         // Un seul message ne prend jamais plus de la moitié de la place.
         lines = thread(budget / 2);
     }
-    let mut task = String::new();
+    let mut task = format!("{}\n\n", crate::verify::WORK_RULES);
     if !memory.is_empty() {
         task.push_str(&format!("Mémoire du projet en lecture seule\n{memory}\n\n"));
     }
