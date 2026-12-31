@@ -249,6 +249,7 @@ impl AppState {
     /// Demande l'arrêt propre puis la relance du processus. `keep_engine` : le modèle reste
     /// chargé pour la suite, qui doit donc savoir le reprendre (version plus récente).
     pub fn request_restart(&self, keep_engine: bool) {
+        self.0.supervisor.close();
         self.0.keep_engine.store(keep_engine, Ordering::SeqCst);
         self.0.restart.store(true, Ordering::SeqCst);
         self.0.restart_notify.notify_one();

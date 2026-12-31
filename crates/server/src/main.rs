@@ -76,19 +76,20 @@ fn exec_version(path: &Path, image_build: u64, engine: Option<String>) {
 
 /// Relance demandée. Modèle resté chargé : la version suivante le reprend, lancée d'ici, car
 /// le binaire de l'image peut être plus ancien et ne pas savoir le faire. Sinon, ou si elle ne
-/// démarre pas, c'est lui qui décide à nouveau de la version.
+/// démarre pas, le moteur est arrêté et ce binaire décide à nouveau de la version.
 async fn relaunch(state: &AppState) -> anyhow::Error {
     use enginex_server::launcher::{self, Choice};
     // La fin normale et la fin forcée peuvent tomber ensemble : une seule transmet le moteur.
     static ONCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _once = ONCE.lock().await;
     let config = state.config();
-    if let Some(engine) = state.supervisor().handoff().await {
-        if let Choice::Exec(path) = launcher::choose(&config.data_dir.join("app"), config.image_build) {
-            exec_version(&path, config.image_build, Some(engine));
-        }
-        stop_engine(state).await;
+    if let Some(engine) = state.supervisor().handoff().await
+        && let Choice::Exec(path) = launcher::choose(&config.data_dir.join("app"), config.image_build)
+    {
+        exec_version(&path, config.image_build, Some(engine));
     }
+    // Un moteur encore là (modèle en chargement) survivrait à l'`exec`, inconnu de la suite.
+    stop_engine(state).await;
     exec_launcher(config)
 }
 
@@ -214,6 +215,7 @@ async fn shutdown_signal(state: AppState) {
         }
     }
     tracing::info!("arrêt demandé");
+    state.supervisor().close();
     enginex_server::blackbox::close(&state);
     force_end(&state, Duration::from_secs(25));
     state.shutdown_sessions().await;

@@ -42,6 +42,9 @@ impl Running {
     fn release(&self, id: i64) {
         self.0.lock().expect("crons").remove(&id);
     }
+    pub fn any(&self) -> bool {
+        !self.0.lock().expect("crons").is_empty()
+    }
     pub fn contains(&self, id: i64) -> bool {
         self.0.lock().expect("crons").contains(&id)
     }
@@ -342,6 +345,9 @@ pub async fn tick_once(state: &AppState) -> Result<(), sqlx::Error> {
             .bind(t)
             .fetch_all(state.db())
             .await?;
+    if due.is_empty() || crate::appupdate::schedule_waits(state).await {
+        return Ok(());
+    }
     for c in due {
         let next = match (parse_schedule(&c.schedule), parse_tz(&c.tz)) {
             (Ok(s), Ok(tz)) => next_after(&s, tz, t),
@@ -530,9 +536,6 @@ pub(crate) async fn run_prompt(
     timeout: Duration,
     origin: &'static str,
 ) -> (&'static str, String) {
-    // Une mise à jour de l'appli attend le calme : départ retenu (30 min au plus),
-    // sauf le Tester, lancé à la main.
-    crate::appupdate::hold_start(state, origin).await;
     let started = now();
     if let Err(e) = sessions::start_turn(state, sid, text, Vec::new(), origin).await {
         return ("failed", reason(&e));

@@ -363,25 +363,82 @@ async fn auto_tick_downloads_and_applies_when_calm() {
     assert_eq!(read(&d, "trial"), "4");
 }
 
+/// Un cron et un agent dont l'heure est passée ; rend leurs routes `/runs`.
+async fn due_starts(e: &Env) -> [String; 2] {
+    let topic = inbox(e).await;
+    let mut runs = Vec::new();
+    for (kind, body) in [
+        (
+            "crons",
+            json!({"name": "Tôt", "topic_id": topic, "kind": "prompt", "body": "x", "schedule": "every:60"}),
+        ),
+        (
+            "agents",
+            json!({"name": "Tôt", "topic_id": topic, "role": "x", "schedule": "every:60"}),
+        ),
+    ] {
+        let r = e.send("POST", &format!("/api/{kind}"), body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        runs.push(format!("/api/{kind}/{}/runs", r.body["id"]));
+        sqlx::query(&format!("UPDATE {kind} SET next_run = 1"))
+            .execute(e.state.db())
+            .await
+            .unwrap();
+    }
+    runs.try_into().unwrap()
+}
+
+async fn none_started(e: &Env, runs: &[String; 2]) {
+    for path in runs {
+        assert_eq!(e.get(path).await.body, json!([]), "{path}");
+    }
+}
+
+async fn all_started(e: &Env, runs: &[String; 2]) {
+    for path in runs {
+        let v = e.until(path, |v| v[0]["ended_at"].is_i64()).await;
+        assert_eq!(
+            (v[0]["trigger"].as_str(), v[1].is_null()),
+            (Some("schedule"), true),
+            "{v}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn background_held_while_update_pending() {
+async fn scheduled_starts_wait_for_a_pending_update() {
     let e = env_gh(vec![]).await;
-    // Rien en attente : pas de retenue.
-    let t = std::time::Instant::now();
-    appupdate::hold_background(&e.state).await;
-    assert!(t.elapsed() < Duration::from_millis(200));
-    let d = app_dir(&e);
-    put_exe(&d, "next", &script(5));
-    put(&d, "next.build", "5\n");
-    let t = std::time::Instant::now();
-    appupdate::hold_background(&e.state).await;
-    let held = t.elapsed();
+    put_exe(&app_dir(&e), "next", &script(5));
+    put(&app_dir(&e), "next.build", "5\n");
+    let runs = due_starts(&e).await;
     let limit = e.state.config().timings.background_hold;
-    assert!(held >= limit, "{held:?}");
-    // Délai écoulé pour cette version : plus de retenue.
-    let t = std::time::Instant::now();
-    appupdate::hold_background(&e.state).await;
-    assert!(t.elapsed() < Duration::from_millis(200));
+    tokio::time::sleep(limit / 2).await;
+    none_started(&e, &runs).await;
+    // La mise à jour ne trouve pas de moment calme : ils partent quand même.
+    all_started(&e, &runs).await;
+}
+
+#[tokio::test]
+async fn a_restart_leaves_scheduled_starts_to_the_next_version() {
+    let e = env_gh(vec![]).await;
+    e.state.request_restart(false);
+    let runs = due_starts(&e).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    none_started(&e, &runs).await;
+    let next = reopen(&e, e.state.config().clone()).await;
+    all_started(&next, &runs).await;
+}
+
+#[tokio::test]
+async fn no_model_is_loaded_once_a_restart_is_asked() {
+    let (e, id, pid) = env_loaded().await;
+    e.state.request_restart(true);
+    let r = e.send("POST", &format!("/api/presets/{id}/activate"), json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let v = e.until("/api/engine/versions", |v| v["job"]["finished"] == true).await;
+    assert!(v["job"]["error"].is_string(), "{v}");
+    let v = e.get("/api/engine").await.body;
+    assert_eq!(v["state"]["pid"], pid, "{v}");
 }
 
 #[tokio::test]
@@ -423,32 +480,14 @@ async fn apply_without_meta_is_refused() {
 }
 
 #[tokio::test]
-async fn bench_start_not_held() {
+async fn no_wait_when_auto_off_and_no_update_asked() {
     let e = env_gh(vec![]).await;
-    let d = app_dir(&e);
-    put_exe(&d, "next", &script(5));
-    put(&d, "next.build", "5\n");
-    let t = std::time::Instant::now();
-    appupdate::hold_start(&e.state, "bench").await;
-    assert!(t.elapsed() < Duration::from_millis(200), "Tester retenu");
-    let t = std::time::Instant::now();
-    appupdate::hold_start(&e.state, "cron").await;
-    assert!(t.elapsed() >= e.state.config().timings.background_hold);
-}
-
-#[tokio::test]
-async fn no_hold_when_auto_off_and_no_update_asked() {
-    let e = env_gh(vec![]).await;
-    let d = app_dir(&e);
-    put_exe(&d, "next", &script(5));
-    put(&d, "next.build", "5\n");
+    put_exe(&app_dir(&e), "next", &script(5));
+    put(&app_dir(&e), "next.build", "5\n");
     e.send("PUT", "/api/app/auto", json!({"enabled": false})).await;
-    let t = std::time::Instant::now();
-    appupdate::hold_background(&e.state).await;
-    assert!(
-        t.elapsed() < Duration::from_millis(200),
-        "retenue sans application prévue"
-    );
+    assert!(!appupdate::schedule_waits(&e.state).await);
+    e.send("PUT", "/api/app/auto", json!({"enabled": true})).await;
+    assert!(appupdate::schedule_waits(&e.state).await);
 }
 
 #[tokio::test]

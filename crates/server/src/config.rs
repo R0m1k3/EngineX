@@ -30,7 +30,7 @@ pub struct Timings {
     pub app_trial: Duration,
     /// Vérification des releases `app-N` (mise à jour de l'appli).
     pub app_check: Duration,
-    /// Retenue maximale des départs de fond quand une mise à jour attend.
+    /// Attente maximale des départs horaires quand une mise à jour attend.
     pub background_hold: Duration,
     /// Période de la boîte noire pendant un calcul.
     pub blackbox: Duration,

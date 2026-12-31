@@ -107,6 +107,7 @@ pub(super) async fn try_apply(state: &AppState) -> Result<(), ApplyError> {
             let _ = fs::remove_file(dir.join("trial"));
             return Err(ApplyError::Failed(format!("mise en service impossible : {e}")));
         }
+        state.supervisor().close();
     }
     let _ = set_setting(state, "app.next", None).await;
     let msg = format!("Build {n} appliqué : redémarrage");

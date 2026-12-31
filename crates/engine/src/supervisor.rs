@@ -13,7 +13,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -182,6 +182,8 @@ struct Inner {
     lines: AtomicU64,
     /// Numéro du lancement en cours : les tâches d'un ancien lancement s'arrêtent.
     generation: AtomicU64,
+    /// Plus aucun lancement (`close`).
+    closed: AtomicBool,
     http: reqwest::Client,
     /// Lancements (binaire + argv) qui n'ont chargé que sans brouillon : lancés
     /// directement sans, jusqu'au redémarrage d'EngineX.
@@ -202,6 +204,7 @@ impl Supervisor {
             logs: Mutex::new(VecDeque::with_capacity(LOG_LINES)),
             lines: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             no_spec: Mutex::new(HashMap::new()),
             fell_back: Mutex::new(None),
             http: reqwest::Client::builder()
@@ -283,6 +286,16 @@ impl Supervisor {
         self.log_line(format!("[enginex] {env}{} {}", spec.bin.display(), spec.argv.join(" ")));
         self.listen(&process)?;
         Ok(process)
+    }
+
+    /// EngineX va s'arrêter ou se remplacer : plus aucun lancement. Le moteur en place reste,
+    /// jusqu'à `handoff` ou `stop`.
+    pub fn close(&self) {
+        self.0.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub fn closed(&self) -> bool {
+        self.0.closed.load(Ordering::SeqCst)
     }
 
     /// Prépare le moteur prêt à survivre au remplacement d'EngineX par sa version suivante
@@ -381,6 +394,7 @@ impl Supervisor {
 
     /// Ne pas lancer le processus si un arrêt a été demandé pendant la bascule.
     pub async fn start_if(&self, mut spec: LaunchSpec, allowed: impl Fn() -> bool) -> Result<(), String> {
+        let allowed = || allowed() && !self.closed();
         if !allowed() {
             return Err("Arrêt demandé".into());
         }
