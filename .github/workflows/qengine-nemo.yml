@@ -24,16 +24,23 @@ jobs:
       - uses: actions/checkout@v4
       - id: read
         name: Version pas encore publiée
+        # Une fusion ramène une recette déjà publiée : rien à refaire. Une recette
+        # changée sans nouvelle version est une erreur.
         run: |
-          tag=$(cat packaging/qengine-nemo/version)
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "::error::$tag est déjà publiée : changer packaging/qengine-nemo/version"
+          cd packaging/qengine-nemo
+          tag=$(cat version)
+          if ! gh release view "$tag" > /dev/null 2>&1; then
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          elif git fetch -q --depth 1 origin tag "$tag" && git diff --quiet "$tag" -- build.sh cuda.py share.patch; then
+            echo "$tag est déjà publiée"
+          else
+            echo "::error::$tag est déjà publiée avec une autre recette : changer packaging/qengine-nemo/version"
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
+    if: needs.version.outputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
