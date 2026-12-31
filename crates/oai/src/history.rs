@@ -5,17 +5,20 @@
 //! occupe donc le contexte deux fois plus longtemps qu'utile et fait compacter
 //! au milieu de l'écriture : le modèle perd ce qu'il a écrit et recommence.
 //!
-//! Ici, sur les appels déjà passés (tout sauf la dernière étape) :
+//! Ici, quand le contexte se remplit, et jamais sur les deux dernières étapes :
 //! - un appel qui écrit un gros heredoc est remplacé par un résumé
 //!   (`enginex_resume` : la commande sans le contenu, et le nombre de lignes) ;
+//! - une longue sortie de terminal perd son milieu.
+//!
+//! À tout moment :
 //! - dans le tour en cours, une note s'ajoute au résultat de la 3e écriture
 //!   complète d'un même fichier, aux paliers de 72, 144, 216… appels (repris
 //!   de `budget_nudge` de Loki, mode Code), et quand le modèle relance des
 //!   actions déjà faites sans que rien n'ait changé.
 //!
-//! Tout est déterministe et ne dépend que de l'historique : une même étape
-//! donne toujours les mêmes octets, le cache de prompt sert d'une requête à
-//! l'autre (seule l'étape qui cesse d'être la dernière est relue).
+//! Tout est déterministe et ne dépend que de l'historique : le cache de prompt
+//! sert d'une requête à l'autre. Raccourcir une étape fait relire tout ce qui la
+//! suit ; `request.rs` le fait donc par lots, quand la place gagnée en vaut la peine.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};

@@ -18,7 +18,11 @@ fn ctx() -> Ctx {
             on: true,
             budget: Some(16384),
             levels: 0,
+            in_head: false,
         },
+        kept_tools: Vec::new(),
+        // Inconnu : l'historique s'allège à chaque étape.
+        window: 0,
     }
 }
 
@@ -321,7 +325,7 @@ fn out(id: &str) -> Value {
 }
 
 #[test]
-fn old_big_writes_are_shrunk_last_step_kept() {
+fn old_big_writes_are_shrunk_last_two_steps_kept() {
     let input = json!([
         {"type": "message", "role": "user", "content": "fais une app"},
         write_call("c1", "app.js", 300), out("c1"),
@@ -335,11 +339,15 @@ fn old_big_writes_are_shrunk_last_step_kept() {
         .map(str::to_string)
         .collect();
     assert_eq!(args.len(), 3);
-    for a in &args[..2] {
-        assert!(a.contains("enginex_resume") && a.contains("«300 lignes"), "{a}");
-        assert!(a.len() < 500);
+    assert!(
+        args[0].contains("enginex_resume") && args[0].contains("«300 lignes"),
+        "{}",
+        args[0]
+    );
+    assert!(args[0].len() < 500);
+    for a in &args[1..] {
+        assert!(a.contains("const l299 = 299;"), "deux dernières étapes entières");
     }
-    assert!(args[2].contains("const l299 = 299;"), "dernière étape entière");
     let tools: Vec<&str> = m
         .iter()
         .filter(|x| x["role"] == "tool")
@@ -347,7 +355,7 @@ fn old_big_writes_are_shrunk_last_step_kept() {
         .collect();
     assert_eq!(tools[0], "Process exited with code 0");
     assert!(tools[2].contains("app.js vient d'être réécrit en entier pour la 3e fois"));
-    // Requête suivante : même préfixe jusqu'à l'étape qui n'est plus la dernière.
+    // Requête suivante : même préfixe jusqu'à l'étape qui sort des deux dernières.
     let next = json!([
         {"type": "message", "role": "user", "content": "fais une app"},
         write_call("c1", "app.js", 300), out("c1"),
@@ -356,9 +364,9 @@ fn old_big_writes_are_shrunk_last_step_kept() {
         {"type": "function_call", "name": "exec_command", "call_id": "c4", "arguments": "{\"cmd\":\"ls\"}"}, out("c4"),
     ]);
     let m2 = msgs(base(next), &ctx());
-    assert_eq!(m[..4], m2[..4]);
+    assert_eq!(m[..3], m2[..3]);
     assert!(
-        m2[5]["tool_calls"][0]["function"]["arguments"]
+        m2[3]["tool_calls"][0]["function"]["arguments"]
             .as_str()
             .unwrap()
             .contains("enginex_resume")
@@ -502,4 +510,115 @@ fn old_terminal_output_is_bounded_without_losing_recent_parallel_calls() {
     let short = outputs[0]["content"].as_str().unwrap();
     assert!(short.starts_with("DÉBUT") && short.ends_with("FIN") && short.len() < 3300);
     assert!(outputs[1..].iter().all(|v| v["content"] == long));
+}
+
+/// Les outils que Codex retire de sa demande de résumé reviennent, dans le même
+/// texte, sans droit d'appel ; l'effort ne reste que si le gabarit l'écrit en tête.
+#[test]
+fn a_summary_keeps_the_head_of_its_conversation() {
+    let tool = json!({"type": "function", "name": "exec_command", "parameters": {"type": "object"}});
+    let ask = |tools: Value, last: &str, c: &Ctx| {
+        let v = json!({"stream": true, "reasoning": {"effort": "high"}, "tools": tools, "tool_choice": "auto",
+            "input": [{"type": "message", "role": "user", "content": last}]});
+        to_chat(&req(v), c).unwrap().body
+    };
+    let summary = "You are performing a CONTEXT CHECKPOINT COMPACTION. Résume";
+    let mut c = ctx();
+    let talk = ask(json!([tool]), "salut", &c);
+    c.kept_tools = vec![tool];
+
+    let b = ask(json!([]), summary, &c);
+    assert_eq!((&b["tools"], &b["tool_choice"]), (&talk["tools"], &json!("none")));
+    assert_eq!(b["reasoning_effort"], "none");
+    c.think.in_head = true;
+    let b = ask(json!([]), summary, &c);
+    assert!(b.get("reasoning_effort").is_none(), "{b}");
+    assert_eq!(b["reasoning_budget_tokens"], talk["reasoning_budget_tokens"]);
+
+    // Une question sans outils n'est pas un résumé.
+    let b = ask(json!([]), "salut", &c);
+    assert!(b.get("tools").is_none() && b.get("tool_choice").is_none(), "{b}");
+    // Outils inconnus : comme avant, sans réflexion.
+    c.kept_tools.clear();
+    let b = ask(json!([]), summary, &c);
+    assert!(b.get("tools").is_none(), "{b}");
+    assert_eq!(b["reasoning_effort"], "none");
+}
+
+/// Fil de `n` étapes : une commande puis 10 000 octets de sortie (2 900 jetons).
+fn long_thread(n: usize) -> Vec<Value> {
+    let mut input = vec![json!({"type": "message", "role": "user", "content": "refais le jeu"})];
+    for i in 0..n {
+        input.push(
+            json!({"type": "function_call", "name": "exec_command", "call_id": format!("c{i}"),
+            "arguments": json!({"cmd": format!("sed -n '1,200p' f{i}.js")}).to_string()}),
+        );
+        input.push(json!({"type": "function_call_output", "call_id": format!("c{i}"),
+            "output": format!("sortie {i} {}", "x".repeat(10_000))}));
+    }
+    input
+}
+
+fn shortened(m: &[Value]) -> usize {
+    m.iter()
+        .filter(|x| x["role"] == "tool" && x["content"].as_str().unwrap().len() < 4000)
+        .count()
+}
+
+/// Raccourcir une ancienne étape change le texte : le moteur relit tout ce qui
+/// la suit. Cela ne se fait donc qu'une fois le contexte bien rempli, et d'un
+/// coup ; entre deux, chaque demande prolonge la précédente.
+#[test]
+fn history_is_lightened_in_batches() {
+    let mut c = ctx();
+    c.window = 65_536;
+    let at = |n: usize| msgs(base(Value::Array(long_thread(n))), &c);
+    let (mut breaks, mut previous) = (Vec::new(), at(1));
+    for n in 2..=30 {
+        let now = at(n);
+        if now[..previous.len()] != previous[..] {
+            breaks.push(n);
+            // Les deux dernières étapes restent entières.
+            assert_eq!(shortened(&now), n - 2, "étape {n}");
+        } else {
+            assert_eq!(shortened(&now), shortened(&previous), "étape {n}");
+        }
+        previous = now;
+    }
+    // 65 % de 65 536 jetons : la quinzième sortie.
+    assert_eq!(breaks[0], 15, "{breaks:?}");
+    assert!(breaks.len() <= 4, "{breaks:?}");
+}
+
+/// Presque plein, le fil s'allège même pour peu : la réponse a besoin de place.
+#[test]
+fn a_nearly_full_context_is_lightened_for_any_gain() {
+    let mut c = ctx();
+    c.window = 65_536;
+    let mut input = long_thread(4);
+    input.push(json!({"type": "message", "role": "user", "content": "é".repeat(55_000)}));
+    input.extend(long_thread(2).into_iter().skip(1).map(|mut v| {
+        v["call_id"] = json!(format!("fin {}", v["call_id"].as_str().unwrap()));
+        v
+    }));
+    let light = msgs(base(json!(input)), &c);
+    assert_eq!(shortened(&light), 0, "74 % : trop peu à gagner");
+    input.push(json!({"type": "message", "role": "user", "content": "é".repeat(20_000)}));
+    let light = msgs(base(json!(input)), &c);
+    assert_eq!(shortened(&light), 4, "92 %");
+}
+
+/// La demande de résumé part du même texte que la dernière réponse.
+#[test]
+fn a_summary_does_not_lighten_the_history() {
+    let mut c = ctx();
+    c.window = 65_536;
+    let ask = |last: &str| {
+        let mut input = long_thread(14);
+        input.push(json!({"type": "message", "role": "user", "content": format!("{last}{}", "x".repeat(12_000))}));
+        msgs(base(json!(input)), &c)
+    };
+    assert_eq!(shortened(&ask("Continue. ")), 12);
+    let summary = "You are performing a CONTEXT CHECKPOINT COMPACTION. ";
+    assert_eq!(shortened(&ask(summary)), 0);
 }

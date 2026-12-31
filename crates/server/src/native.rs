@@ -53,6 +53,15 @@ pub fn package(p: &crate::presets::PresetRow) -> &str {
         &p.engine
     }
 }
+/// QEngine s'interdit lui-même les appels d'outils (`tool_choice: none`) en
+/// laissant leur liste dans le texte, sans perdre ses brouillons.
+pub fn bans_tool_calls(package: &str) -> bool {
+    matches!(package, "qengine" | QWEN27 | venus::PACKAGE)
+}
+/// Gabarits qui écrivent l'effort de réflexion en tête du texte.
+pub fn effort_in_head(package: &str) -> bool {
+    matches!(package, "qengine" | venus::PACKAGE)
+}
 pub fn qwen27(p: &crate::presets::PresetRow) -> bool {
     p.arch == "qwen35"
         && matches!(

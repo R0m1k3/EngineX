@@ -24,7 +24,20 @@ pub struct Ctx {
     pub sampling: Sampling,
     pub vision: bool,
     pub think: Think,
+    /// Outils de la conversation, remis dans sa demande de résumé que Codex
+    /// envoie sans eux (vide : demande traduite telle quelle).
+    pub kept_tools: Vec<Value>,
+    /// Taille du contexte en jetons ; 0 = inconnue, l'historique s'allège alors
+    /// à chaque étape.
+    pub window: u64,
 }
+
+/// L'historique s'allège au-delà de cette part du contexte (en centièmes)…
+const LIGHT_FROM: u64 = 65;
+/// … si cela libère au moins cette fraction du contexte…
+const LIGHT_GAIN: u64 = 8;
+/// … ou, quelle que soit la place gagnée, au-delà de cette part.
+const LIGHT_FULL: u64 = 85;
 
 /// Réflexion du preset, réglée ensuite requête par requête selon l'effort
 /// demandé par Codex (`reasoning.effort`).
@@ -37,6 +50,9 @@ pub struct Think {
     /// Niveaux d'effort propres au gabarit du modèle (`/props`,
     /// `reasoning_effort_levels`), en masque sur [`EFFORTS`] ; 0 = aucun.
     pub levels: u8,
+    /// Le gabarit écrit l'effort en tête du texte : un autre effort pour le
+    /// résumé ferait relire toute la conversation.
+    pub in_head: bool,
 }
 
 /// Efforts connus, du plus faible au plus fort.
@@ -104,19 +120,18 @@ fn last_user_text(input: &Input) -> Option<String> {
     }
 }
 
-/// Réflexion de la requête : coupée pour un compactage (un résumé n'en a pas
+/// Réflexion de la requête : coupée pour un résumé (`summary` : il n'en a pas
 /// besoin) et pour l'effort `none`/`minimal`, budget par requête sinon.
-fn apply_think(body: &mut Map<String, Value>, req: &ResponsesRequest, think: Think) {
+fn apply_think(body: &mut Map<String, Value>, req: &ResponsesRequest, think: Think, summary: bool) {
     if !think.on {
         return;
     }
-    let compaction = last_user_text(&req.input).is_some_and(|t| t.trim_start().starts_with(COMPACTION_MARK));
     let effort = req
         .extra
         .get("reasoning")
         .and_then(|r| r.get("effort"))
         .and_then(Value::as_str);
-    let budget = if compaction {
+    let budget = if summary {
         Some(0)
     } else {
         effort_budget(effort, think.budget)
@@ -132,7 +147,7 @@ fn apply_think(body: &mut Map<String, Value>, req: &ResponsesRequest, think: Thi
         None => {}
     }
     // Modèle à niveaux d'effort propres (Qwen4) : le niveau en plus du budget.
-    if !compaction && let Some(level) = native_effort(effort, think.levels) {
+    if !summary && let Some(level) = native_effort(effort, think.levels) {
         body.insert("reasoning_effort".into(), json!(level));
     }
 }
@@ -205,6 +220,34 @@ enum Msg {
         call_id: String,
         content: String,
     },
+}
+
+/// Une image compte pour environ mille jetons.
+const IMAGE_BYTES: usize = 3500;
+
+impl Msg {
+    /// Taille du texte envoyé au modèle.
+    fn bytes(&self) -> usize {
+        let len = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        match self {
+            Msg::User(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    Part::Text(t) => t.len(),
+                    Part::Image(_) => IMAGE_BYTES,
+                })
+                .sum(),
+            Msg::Assistant {
+                content,
+                reasoning,
+                calls,
+            } => {
+                let args = calls.iter().filter_map(|c| c.pointer("/function/arguments")?.as_str());
+                len(content) + len(reasoning) + args.map(str::len).sum::<usize>()
+            }
+            Msg::Tool { content, .. } => content.len(),
+        }
+    }
 }
 
 fn str_field<'v>(v: &'v Value, k: &str) -> Option<&'v str> {
@@ -416,16 +459,11 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    /// Allège l'historique (`history`) : écritures passées résumées, notes de
-    /// chaque tour. La dernière étape (dernier message à appels) reste entière.
-    /// Les notes sont calculées tour par tour et restent dans les tours passés :
-    /// un tour fini rend le même texte qu'en cours de tour, le cache de prompt
-    /// de llama.cpp reste valable au tour suivant.
-    fn lighten(&mut self) {
-        let last = self
-            .msgs
-            .iter()
-            .rposition(|m| matches!(m, Msg::Assistant { calls, .. } if !calls.is_empty()));
+    /// Allège l'historique (`history`) : anciennes écritures résumées, anciennes
+    /// sorties raccourcies, notes de chaque tour. Les deux dernières étapes
+    /// restent entières. Les notes sont calculées tour par tour et restent dans
+    /// les tours passés : un tour fini rend le même texte qu'en cours de tour.
+    fn lighten(&mut self, tools: &[Value], summary: bool) {
         let mut bounds: Vec<usize> = std::iter::once(0)
             .chain(self.turn_starts.iter().copied())
             .map(|i| i.min(self.msgs.len()))
@@ -459,54 +497,116 @@ impl<'a> Builder<'a> {
                 (a.as_str(), b.as_str(), outputs.get(a.as_str()).copied().unwrap_or(""))
             })));
         }
-        // Les deux dernières séries de résultats restent intactes, appels
-        // parallèles compris. Ne pas tronquer de JSON structuré ni d'image.
-        let recent = self
-            .msgs
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, m)| matches!(m, Msg::Assistant {calls,..} if !calls.is_empty()))
-            .nth(1)
-            .map_or(0, |(i, _)| i);
-        let mut terminals = std::collections::HashSet::new();
-        for (i, m) in self.msgs.iter_mut().enumerate() {
-            match m {
-                Msg::Assistant { calls, .. } if Some(i) != last => {
-                    for c in calls {
-                        if i < recent
-                            && matches!(
-                                c.pointer("/function/name").and_then(Value::as_str),
-                                Some("exec_command" | "write_stdin" | "shell_command" | "shell")
-                            )
-                            && let Some(id) = c["id"].as_str().filter(|s| !s.is_empty())
-                        {
-                            terminals.insert(id.to_owned());
-                        }
-                        let short = c
-                            .pointer("/function/arguments")
-                            .and_then(Value::as_str)
-                            .and_then(history::shrink_write);
-                        if let (Some(a), Some(f)) = (short, c.get_mut("function")) {
-                            f["arguments"] = json!(a);
-                        }
-                    }
-                }
-                Msg::Tool { call_id, content } => {
-                    if i < recent
-                        && terminals.contains(call_id.as_str())
-                        && !content.trim_start().starts_with(['{', '['])
-                    {
-                        history::shorten_output(content);
-                    }
-                    if let Some(n) = notes.get(call_id.as_str()).filter(|_| !call_id.is_empty()) {
-                        content.push_str("\n\n");
-                        content.push_str(n);
-                    }
-                }
-                _ => {}
+        let short = self.shortened();
+        let head: usize =
+            self.head.iter().map(String::len).sum::<usize>() + tools.iter().map(|t| t.to_string().len()).sum::<usize>();
+        let until = self.light_until(&short, head, summary);
+        for (i, (m, short)) in self.msgs.iter_mut().zip(short).enumerate() {
+            if i < until
+                && let Some(s) = short
+            {
+                *m = s;
+            }
+            if let Msg::Tool { call_id, content } = m
+                && let Some(n) = notes.get(call_id.as_str()).filter(|_| !call_id.is_empty())
+            {
+                content.push_str("\n\n");
+                content.push_str(n);
             }
         }
+    }
+
+    /// Version courte de chaque message, `None` s'il n'y a rien à retirer. Ne
+    /// tronque ni JSON structuré, ni image, ni résultat d'un autre outil que le
+    /// terminal.
+    fn shortened(&self) -> Vec<Option<Msg>> {
+        let mut terminals = std::collections::HashSet::new();
+        let mut short = |m: &Msg| match m {
+            Msg::Assistant {
+                content,
+                reasoning,
+                calls,
+            } => {
+                let mut changed = false;
+                let mut calls = calls.clone();
+                for c in &mut calls {
+                    if matches!(
+                        c.pointer("/function/name").and_then(Value::as_str),
+                        Some("exec_command" | "write_stdin" | "shell_command" | "shell")
+                    ) && let Some(id) = c["id"].as_str().filter(|s| !s.is_empty())
+                    {
+                        terminals.insert(id.to_owned());
+                    }
+                    let args = c.pointer("/function/arguments").and_then(Value::as_str);
+                    if let Some(a) = args.and_then(history::shrink_write) {
+                        c["function"]["arguments"] = json!(a);
+                        changed = true;
+                    }
+                }
+                changed.then(|| Msg::Assistant {
+                    content: content.clone(),
+                    reasoning: reasoning.clone(),
+                    calls,
+                })
+            }
+            Msg::Tool { call_id, content }
+                if terminals.contains(call_id.as_str()) && !content.trim_start().starts_with(['{', '[']) =>
+            {
+                let mut text = content.clone();
+                history::shorten_output(&mut text);
+                (text.len() < content.len()).then(|| Msg::Tool {
+                    call_id: call_id.clone(),
+                    content: text,
+                })
+            }
+            _ => None,
+        };
+        self.msgs.iter().map(&mut short).collect()
+    }
+
+    /// Premier message qui reste entier. Raccourcir une étape change le texte,
+    /// et le moteur relit tout ce qui la suit : on allège donc rarement, et d'un
+    /// coup. La règle est rejouée depuis le début du fil, demande par demande :
+    /// la suivante retrouve les mêmes étapes allégées, donc le même texte.
+    fn light_until(&self, short: &[Option<Msg>], head: usize, summary: bool) -> usize {
+        // Mesuré sur NemoChonk : 4 octets par jeton pour les consignes et les
+        // outils, 3,5 pour le fil.
+        let tokens = |bytes: usize| bytes as u64 * 2 / 7;
+        let window = self.ctx.window;
+        let (mut size, mut until) = (head as u64 / 4, 0);
+        // Ce qu'alléger les messages avant `i` fait gagner.
+        let mut gains = vec![0];
+        let mut steps = Vec::new();
+        for (i, m) in self.msgs.iter().enumerate() {
+            let bytes = m.bytes();
+            size += tokens(bytes);
+            gains.push(gains[i] + short[i].as_ref().map_or(0, |s| tokens(bytes.saturating_sub(s.bytes()))));
+            if matches!(m, Msg::Assistant { calls, .. } if !calls.is_empty()) {
+                steps.push(i);
+            }
+            // Une demande part après un message ou après les résultats d'une étape.
+            let last = i + 1 == self.msgs.len();
+            let sent = match m {
+                Msg::User(_) => true,
+                Msg::Tool { .. } => last || !matches!(self.msgs[i + 1], Msg::Tool { .. }),
+                Msg::Assistant { .. } => false,
+            };
+            let Some(&recent) = steps.len().checked_sub(2).map(|k| &steps[k]) else {
+                continue;
+            };
+            if !sent || recent <= until {
+                continue;
+            }
+            let gain = gains[recent] - gains[until];
+            let full = size * 100 > window * LIGHT_FULL;
+            // Le résumé repart du texte de la dernière réponse, sauf manque de place.
+            let worth = size * 100 > window * LIGHT_FROM && gain * LIGHT_GAIN >= window && !(last && summary);
+            if gain > 0 && (full || worth) {
+                until = recent;
+                size -= gain;
+            }
+        }
+        until
     }
 
     /// Modèle sans vision : une image dans le dernier message est refusée
@@ -658,7 +758,11 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
         return Err(TranslateError::PreviousResponse);
     }
     let mut b = Builder::new(ctx);
-    let tools = b.tools(&req.tools);
+    let summary = last_user_text(&req.input).is_some_and(|t| t.trim_start().starts_with(COMPACTION_MARK));
+    // Le texte du résumé commence alors comme celui de la conversation : le
+    // moteur reprend son cache et ne lit que la consigne.
+    let same_head = summary && req.tools.is_empty() && !ctx.kept_tools.is_empty();
+    let tools = b.tools(if same_head { &ctx.kept_tools } else { &req.tools });
     if let Some(i) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
         b.head.push(i.to_string());
     }
@@ -673,7 +777,7 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
             }
         }
     }
-    b.lighten();
+    b.lighten(&tools, summary);
     b.vision_gate()?;
     let messages = b.messages();
     let mut body = Map::new();
@@ -682,7 +786,9 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
     body.insert("stream".into(), json!(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     if !tools.is_empty() {
-        if let Some(c) = &req.tool_choice {
+        if same_head {
+            body.insert("tool_choice".into(), json!("none"));
+        } else if let Some(c) = &req.tool_choice {
             body.insert("tool_choice".into(), tool_choice(c, &tools, &b.names));
         }
         if let Some(p) = req.parallel_tool_calls {
@@ -693,7 +799,7 @@ pub fn to_chat(req: &ResponsesRequest, ctx: &Ctx) -> Result<Translated, Translat
     if let Some(n) = req.max_output_tokens {
         body.insert("max_tokens".into(), json!(n));
     }
-    apply_think(&mut body, req, ctx.think);
+    apply_think(&mut body, req, ctx.think, summary && !(same_head && ctx.think.in_head));
     if let Some(fmt) = req.text.as_ref().and_then(|t| t.get("format")) {
         match str_field(fmt, "type") {
             Some("json_schema") => {

@@ -248,7 +248,22 @@ fn think(state: &AppState, p: &Active) -> enginex_oai::Think {
         on: p.settings.reasoning == enginex_engine::args::Reasoning::On,
         budget: p.settings.reasoning_budget,
         levels,
+        in_head: crate::native::effort_in_head(&p.package),
     }
+}
+
+/// Contexte du preset, tel que le moteur l'a chargé.
+fn window(state: &AppState, p: &Active) -> u64 {
+    crate::engine_api::effective_ctx(state, p.id, p.settings.ctx)
+}
+
+/// Outils à remettre dans une demande de résumé (voir [`crate::heads`]).
+fn kept_tools(state: &AppState, p: &Active, raw: &[u8]) -> Vec<Value> {
+    if !crate::native::bans_tool_calls(&p.package) {
+        return Vec::new();
+    }
+    let heads = state.0.heads.lock().expect("têtes");
+    heads.tools_for_summary(raw, window(state, p))
 }
 
 pub(crate) struct Active {
@@ -257,6 +272,7 @@ pub(crate) struct Active {
     pub settings: PresetSettings,
     pub vision: bool,
     pub updated_at: i64,
+    pub package: String,
 }
 
 pub(crate) async fn active(state: &AppState) -> Result<Option<Active>, V1Error> {
@@ -290,6 +306,7 @@ pub(crate) async fn preset_info(state: &AppState, id: i64) -> Result<Option<Acti
 }
 async fn info_from_row(state: &AppState, p: presets::PresetRow) -> Result<Option<Active>, V1Error> {
     let id = p.id;
+    let package = crate::native::package(&p).to_string();
     let mut settings: PresetSettings = serde_json::from_str(&p.settings).map_err(|e| internal_err(e.into()))?;
     if crate::native::version(&p.engine).is_some() {
         settings.mmproj = false;
@@ -308,6 +325,7 @@ async fn info_from_row(state: &AppState, p: presets::PresetRow) -> Result<Option
         name: p.name,
         settings,
         vision,
+        package,
     }))
 }
 
@@ -621,6 +639,8 @@ pub async fn responses(
         // Sans preset la requête finit en 503 : ne pas refuser ses images avant.
         vision: p.as_ref().is_none_or(|p| p.vision),
         think: p.as_ref().map(|p| think(&state, p)).unwrap_or_default(),
+        kept_tools: p.as_ref().map(|p| kept_tools(&state, p, &body)).unwrap_or_default(),
+        window: p.as_ref().map(|p| window(&state, p)).unwrap_or_default(),
     };
     let translated = match enginex_oai::parse_and_translate(&body, &ctx(&preset)) {
         Ok(t) => t,
@@ -656,6 +676,12 @@ pub async fn responses(
         let mut outcome = None;
         let ok = relay_responses(&state, caller.as_ref(), &tx, &mut tr, &body, &mut log, &mut outcome).await;
         let usage = tr.usage().cloned();
+        if let Some(u) = &usage {
+            let tokens = ["prompt_tokens", "completion_tokens"]
+                .iter()
+                .filter_map(|k| u[k].as_u64());
+            state.0.heads.lock().expect("têtes").remember(&body, tokens.sum());
+        }
         let result = match (ok, outcome) {
             (false, _) => "client parti".to_string(),
             (true, Some(code)) => code,
@@ -744,6 +770,8 @@ async fn relay_served(
                 sampling: p.settings.sampling.clone(),
                 vision: p.vision,
                 think: think(state, &p),
+                kept_tools: kept_tools(state, &p, raw),
+                window: window(state, &p),
             };
             match enginex_oai::parse_and_translate(raw, &ctx) {
                 Ok(t) => t.body,

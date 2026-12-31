@@ -172,7 +172,7 @@ async fn measured(options: serde_json::Value, served: Option<u32>, last: serde_j
             "#!/bin/sh\ncase \"$*\" in *--help) exit 0;; esac\n\
              (env; echo \"argv $*\") > '{seen}'\n\
              while [ $# -gt 0 ]; do case \"$1\" in --port) port=$2;; --max-ctx) ctx=$2;; esac; shift; done\n\
-             FAKE_CHAT_SCRIPT='{answers}' exec '{fake}' --port \"$port\" -c {served}\n",
+             FAKE_CHAT_LOG='{seen}.chat' FAKE_CHAT_SCRIPT='{answers}' exec '{fake}' --port \"$port\" -c {served}\n",
             seen = seen.display(),
             answers = answers.display(),
             fake = common::fake_bin().display(),
@@ -226,6 +226,29 @@ impl Native {
     fn argv(&self) -> String {
         let seen = std::fs::read_to_string(&self.seen).unwrap();
         seen.lines().find_map(|l| l.strip_prefix("argv ")).unwrap().to_string()
+    }
+    /// Dernière demande reçue par le moteur.
+    fn asked(&self) -> serde_json::Value {
+        let log = std::fs::read_to_string(self.seen.with_extension("chat")).unwrap();
+        serde_json::from_str(log.lines().last().unwrap()).unwrap()
+    }
+    /// Envoie une demande de Codex et rend ce que le moteur a reçu.
+    async fn respond(&self, key: &str, body: serde_json::Value) -> serde_json::Value {
+        use axum::http::{Request, header};
+        let req = Request::post("/v1/responses")
+            .header(header::HOST, "enginex:8090")
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(self.e.router.clone(), req).await.unwrap();
+        let sse = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let sse = String::from_utf8_lossy(&sse);
+        assert!(sse.contains("event: response.completed"), "{sse}");
+        self.asked()
     }
 }
 
@@ -707,4 +730,64 @@ async fn a_new_preset_on_nemochonk_weights_uses_qengine() {
         let r = n.e.send("PUT", &format!("/api/presets/{new}"), body).await;
         assert_eq!(r.status, 400, "{engine} : {}", r.text);
     }
+}
+
+/// Codex demande son résumé sans les outils. Or QEngine les écrit, avec l'effort,
+/// en tête du texte : il relirait toute la conversation (30 s à 49 000 jetons).
+#[tokio::test]
+async fn a_summary_starts_like_its_conversation() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    n.e.until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+        .await;
+    let key = common::new_key(&n.e, "codex").await;
+    let ask = async |thread: &str, tools: serde_json::Value, last: &str| {
+        let user = |t: &str| json!({"type":"message","role":"user","content":[{"type":"input_text","text":t}]});
+        let said = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Fait."}]});
+        let body = json!({"model":"x","stream":true,"prompt_cache_key":thread,"reasoning":{"effort":"high"},
+            "tools":tools,"input":[user("Ajoute une lune."), said, user(last)]});
+        n.respond(&key, body).await
+    };
+    let tools = json!([{"type":"function","name":"exec_command","parameters":{"type":"object"}}]);
+    let summary = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary";
+
+    let talk = ask("fil", tools.clone(), "Continue.").await;
+    assert_eq!(talk["tools"][0]["function"]["name"], "exec_command", "{talk}");
+    let asked = ask("fil", json!([]), summary).await;
+    assert_eq!(asked["tools"], talk["tools"], "{asked}");
+    assert_eq!(asked["tool_choice"], "none", "un résumé n'agit pas");
+    assert_eq!(asked["reasoning_effort"], talk["reasoning_effort"]);
+    assert_eq!(asked["messages"][1], talk["messages"][1]);
+
+    // Conversation inconnue (EngineX redémarré) : la demande part telle quelle.
+    let asked = ask("autre", json!([]), summary).await;
+    assert!(asked["tools"].is_null() && asked["tool_choice"].is_null(), "{asked}");
+}
+
+/// Raccourcir une ancienne étape fait relire tout ce qui la suit : tant que le
+/// contexte du preset n'est pas chargé, le texte ne fait que s'allonger.
+#[tokio::test]
+async fn a_conversation_that_fits_keeps_its_text() {
+    let n = native(json!({"primary":0,"secondary":1,"ctx":65536,"mtp":true}), None).await;
+    assert_eq!(n.trial(json!({"keep":true})).await["status"], "done");
+    n.e.until("/api/engine", |v| v["trial"] == false && v["tools_ok"] == true)
+        .await;
+    let key = common::new_key(&n.e, "codex").await;
+    let steps = async |count: usize| {
+        let mut input =
+            vec![json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Écris les pages."}]})];
+        for i in 0..count {
+            let page = "<p>ligne</p>\n".repeat(80);
+            let cmd = format!("cat > page{i}.html <<'EOF'\n{page}EOF");
+            input.push(
+                json!({"type":"function_call","name":"exec_command","call_id":format!("c{i}"),
+                "arguments":json!({"cmd":cmd}).to_string()}),
+            );
+            input.push(json!({"type":"function_call_output","call_id":format!("c{i}"),"output":"écrit"}));
+        }
+        let body = json!({"model":"x","stream":true,"prompt_cache_key":"fil","input":input});
+        n.respond(&key, body).await["messages"].as_array().unwrap().clone()
+    };
+    let (before, after) = (steps(3).await, steps(4).await);
+    assert_eq!(before[..], after[..before.len()]);
 }

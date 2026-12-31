@@ -30,6 +30,7 @@ pub mod feed;
 pub mod files;
 pub mod forge;
 pub mod git;
+mod heads;
 mod lab;
 pub mod launcher;
 pub mod limiter;

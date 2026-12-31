@@ -64,6 +64,8 @@ pub(crate) struct Inner {
     /// Dernière génération servie par /v1 : débit et brouillon accepté
     /// (`timings` de llama-server), pour la page Modèles.
     pub last_gen: Mutex<Option<serde_json::Value>>,
+    /// Outils des conversations récentes, pour leurs demandes de résumé.
+    pub heads: Mutex<crate::heads::Heads>,
     /// Installation ou bascule de moteur en cours (ou la dernière terminée).
     pub loaded: Mutex<Option<crate::presets::PresetRow>>,
     /// Disque (`st_dev`) des poids du dernier lancement.
@@ -166,6 +168,7 @@ impl AppState {
             stores: Default::default(),
             vram_others: Mutex::new(None),
             last_gen: Mutex::new(None),
+            heads: Mutex::default(),
             loaded: Mutex::new(None),
             weights_disk: Mutex::new(None),
             reload: AtomicBool::new(false),
