@@ -2,16 +2,17 @@
   import type { SideTab } from '../../lib/api';
   import { onDestroy, tick, untrack } from 'svelte';
   import {
-    harnessName, sessionDetail, postTurn, interruptTurn, compactSession, patchSession, presets, message,
+    ApiError, harnessName, sessionDetail, postTurn, sendWaiting, removeWaiting, interruptTurn, compactSession, patchSession, presets, message,
     revertTurn, restoreUndo, restoreGreen, runVerify, bringBack,
     type Session, type Effort, type StoredItem, type TurnInfo, type ItemData, type PendingRequest, type Usage, type Approval as Mode,
-    type Verification, type Preset, type QueueWait,
+    type Verification, type Preset, type QueueWait, type Waiting,
   } from '../../lib/api';
   import { reconnect } from '../../lib/history';
   import { openEvents } from '../../lib/sse';
   import Item from './Item.svelte';
   import Approval from './Approval.svelte';
   import Composer from './Composer.svelte';
+  import WaitingList from './Waiting.svelte';
   import Changes from './Changes.svelte';
   import Verify from './Verify.svelte';
   import Revert from './Revert.svelte';
@@ -87,6 +88,9 @@
   let scroller: HTMLDivElement | undefined = $state();
   let green = $state<string | null>(null);
   let draft = $state('');
+  let images = $state<Waiting['images']>([]);
+  // Messages écrits pendant que le modèle travaille.
+  let waiting = $state<Waiting[]>([]);
   let reverting = $state<string | null>(null);
   // « Rétablir » vient d'être fait : le bouton défait le rétablissement.
   let redone = $state(false);
@@ -212,6 +216,7 @@
         sandbox = s.sandbox ?? { state: 'stopped' };
         requests = s.requests ?? [];
         wait = s.queue ?? null;
+        waiting = s.outbox ?? [];
         // L'instantané contient déjà les textes reçus jusque-là.
         buffered = {};
         live = s.turn
@@ -230,6 +235,14 @@
         follow(true);
       },
       codex: onEX,
+      outbox: (d) => (waiting = d.items),
+      steered: (d: { item: ItemData; dropped: string[] }) => {
+        flushDeltas();
+        if (!live) return;
+        live.items = [...live.items.filter((x) => !d.dropped.includes(x.id)), d.item];
+        for (const iid of d.dropped) delete live.partial[iid];
+        follow();
+      },
       request: (r) => {
         requests = [...requests.filter((x) => x.rid !== r.rid), r];
         follow();
@@ -436,18 +449,43 @@
   async function send(text: string, attachments: string[]) {
     error = '';
     try {
+      if (live) {
+        await postTurn(id, text, attachments, true);
+        return true;
+      }
       const selected = session?.preset_id == null ? preferred : presetList.find(p => p.id === session?.preset_id);
       if (selected?.unavailable) {error = selected.unavailable; return false;}
       if (selected?.reload_needed && !(await confirmDialog(
         `Le moteur utilise la révision ${selected.loaded_revision}. Ce message chargera la révision ${selected.revision} de « ${selected.name} ».`,
         {title:'Recharger le preset avant l’envoi',confirm:'Recharger et envoyer'}))) return false;
-      await postTurn(id, text, attachments);
+      try {
+        await postTurn(id, text, attachments);
+      } catch (e) {
+        // Un tour vient de partir d'ailleurs (autre écran, agent) : le message attend.
+        if (!(e instanceof ApiError && e.code === 'turn_in_progress')) throw e;
+        await postTurn(id, text, attachments, true);
+      }
       return true;
     } catch (e) {
       error = message(e);
       return false;
     }
   }
+
+  async function onWaiting(act: () => Promise<unknown>) {
+    error = '';
+    try {
+      await act();
+    } catch (e) {
+      error = e instanceof ApiError && e.code === 'not_found' ? 'Ce message vient de partir.' : message(e);
+    }
+  }
+  const editWaiting = (m: Waiting) =>
+    onWaiting(async () => {
+      await removeWaiting(id, m.id);
+      draft = draft.trim() ? `${m.text}\n\n${draft}` : m.text;
+      images = [...m.images, ...images];
+    });
 
   async function interrupt() {
     try {
@@ -788,7 +826,7 @@
           <Item item={it.data} sessionId={id} />
           {#if lastOfCall(histData, ri)}<p class="tps num">{callInfo(it.data.gen)}</p>{/if}
         {/if}
-        {#if it.kind === 'userMessage' && it.turn_id && (autoOrigin(it) ?? 'user') === 'user' && !live}
+        {#if it.kind === 'userMessage' && it.turn_id && !it.data.steered && (autoOrigin(it) ?? 'user') === 'user' && !live}
           {@const t = turns[it.turn_id]}
           <div class="msg-actions">
             <span use:tooltip={t?.has_snapshot ? null : 'Instantané absent : retour arrière indisponible pour ce message'}>
@@ -844,7 +882,11 @@
     </p>
   {/if}
   {#if error}<p class="err" role="alert"><Icon icon={CircleX} size={16} />{error}</p>{/if}
-  <Composer {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} {usage} {compact} bind:text={draft} />
+  {#if waiting.length}
+    <WaitingList items={waiting} running={!!live} readable={!!live?.id && !sdk && !compacting && !wait}
+      send={(m) => onWaiting(() => sendWaiting(id, m.id))} edit={editWaiting} remove={(m) => onWaiting(() => removeWaiting(id, m.id))} />
+  {/if}
+  <Composer {sdk} {harnessLabel} effort={session?.effort ?? 'medium'} efforts={EFFORTS} effortHint={EFFORT_HINT[session?.effort ?? 'medium']} onEffort={setEffort} sessionId={id} running={!!live} disabled={session?.archived ?? false} {send} {interrupt} {usage} {compact} bind:text={draft} bind:images />
   {#if reverting}<Revert close={() => (reverting = null)} choose={revert} />{/if}
 </section>
 

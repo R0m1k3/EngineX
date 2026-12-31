@@ -115,6 +115,12 @@ pub fn turn_start(thread_id: &str, input: Vec<Value>, approval: &str, effort: &s
     json!({"threadId": thread_id, "input": input, "approvalPolicy": approval, "effort": effort})
 }
 
+/// `turn/steer` : ajoute un message au tour en cours. Codex rend `client_id` dans
+/// l'élément `userMessage` quand le modèle le reçoit.
+pub fn turn_steer(thread_id: &str, turn_id: &str, client_id: &str, input: Vec<Value>) -> Value {
+    json!({"threadId": thread_id, "expectedTurnId": turn_id, "clientUserMessageId": client_id, "input": input})
+}
+
 /// `thread/compact/start` : résume le fil sans attendre le seuil. La réponse
 /// est vide, le tour s'annonce par `turn/started`.
 pub fn compact_start(thread_id: &str) -> Value {

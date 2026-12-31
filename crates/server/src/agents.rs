@@ -928,6 +928,10 @@ async fn run_taken(state: AppState, a: AgentRow, run: i64, trigger: &'static str
     state.0.agents.release(a.id);
     archive_old(&state, a.id).await;
     tracing::info!("agent « {} » ({trigger}) : {}", a.name, out.status);
+    // Message écrit par Michael pendant le départ.
+    if let Some(sid) = &sid {
+        crate::outbox::wake(&state, &bridge::hub(&state, sid)).await;
+    }
 }
 
 /// Premier tour, vérification et corrections ; rend le résultat du départ.

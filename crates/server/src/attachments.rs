@@ -42,6 +42,14 @@ pub fn url(session_id: &str, name: &str) -> String {
     format!("/api/sessions/{session_id}/attachments/{name}")
 }
 
+/// Pièces jointes d'un message, telles que l'UI les attend.
+pub fn images(session_id: &str, names: &[String]) -> Vec<Value> {
+    names
+        .iter()
+        .map(|a| json!({"name": a, "url": url(session_id, a)}))
+        .collect()
+}
+
 fn format_of(headers: &HeaderMap) -> Option<ImageFormat> {
     let ct = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
     match ct.split(';').next()?.trim() {

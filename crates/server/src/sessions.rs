@@ -18,7 +18,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::{
     attachments, bridge,
     error::{ApiError, ApiJson},
-    presets, sandboxes, snapshots,
+    outbox, presets, sandboxes, snapshots,
     state::{AppState, now},
     v1, verify, workspace,
 };
@@ -677,6 +677,57 @@ pub struct TurnBody {
     attachments: Vec<String>,
 }
 
+impl TurnBody {
+    pub(crate) fn new(client_id: &str, text: &str, attachments: Vec<String>) -> Self {
+        Self {
+            client_id: Some(client_id.into()),
+            text: text.into(),
+            attachments,
+        }
+    }
+
+    /// Identifiant de l'envoi et texte, si la session peut recevoir ce message.
+    pub(crate) fn check(&self, r: &SessionRow) -> Result<(String, String), ApiError> {
+        let client = self
+            .client_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if client.is_empty()
+            || client.len() > 128
+            || !client.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        {
+            return Err(ApiError::BadRequest);
+        }
+        if r.harness != "codex" && !self.attachments.is_empty() {
+            return Err(ApiError::Invalid("Les images nécessitent une session Codex.".into()));
+        }
+        let text = self.text.trim();
+        if (text.is_empty() && self.attachments.is_empty()) || text.len() > 256 * 1024 || self.attachments.len() > 10 {
+            return Err(ApiError::BadRequest);
+        }
+        Ok((client, text.to_string()))
+    }
+
+    /// Pièces jointes, toutes déjà reçues par la session.
+    pub(crate) fn files(&self, state: &AppState, id: &str) -> Result<&[String], ApiError> {
+        if self.attachments.iter().all(|a| attachments::exists(state, id, a)) {
+            Ok(&self.attachments)
+        } else {
+            Err(ApiError::BadRequest)
+        }
+    }
+}
+
+/// Message de Michael tel que gardé dans la conversation.
+pub(crate) fn user_message(id: &str, text: &str, files: &[String]) -> Value {
+    json!({
+        "type": "userMessage",
+        "id": format!("ex-{}", uuid::Uuid::new_v4()),
+        "text": text,
+        "images": attachments::images(id, files),
+    })
+}
+
 pub async fn post_turn(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
@@ -735,36 +786,23 @@ pub async fn start_turn(
     .map(|_| ())
 }
 
-async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) -> Result<String, ApiError> {
+pub(crate) async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) -> Result<String, ApiError> {
     use sha2::{Digest, Sha256};
     let state = state.clone();
-    let client = b.client_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if client.is_empty()
-        || client.len() > 128
-        || !client.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-    {
-        return Err(ApiError::BadRequest);
-    }
     let id = id.to_string();
     row(&state, &id).await?;
     let hub = bridge::hub(&state, &id);
     let _admission = hub.admission.lock().await;
     // Une suppression a pu se terminer pendant l'attente.
     let r = row(&state, &id).await?;
+    let (client, text) = b.check(&r)?;
     if r.harness != "codex" {
         check_approval(&r.harness, &r.approval)?;
-        if !b.attachments.is_empty() {
-            return Err(ApiError::Invalid("Les images nécessitent une session Codex.".into()));
-        }
         if !matches!(origin, "user" | "verify") {
             return Err(ApiError::Invalid(
                 "Cette automatisation nécessite une session Codex.".into(),
             ));
         }
-    }
-    let text = b.text.trim().to_string();
-    if (text.is_empty() && b.attachments.is_empty()) || text.len() > 256 * 1024 || b.attachments.len() > 10 {
-        return Err(ApiError::BadRequest);
     }
     let fingerprint = Sha256::digest(serde_json::to_vec(&(&text, &b.attachments))?).to_vec();
     if let Some((item, prior)) = sqlx::query_as::<_, (String, Vec<u8>)>(
@@ -817,26 +855,11 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     if !b.attachments.is_empty() && !wanted.vision {
         return Err(ApiError::NoVision);
     }
-    for a in &b.attachments {
-        if !attachments::exists(&state, &id, a) {
-            return Err(ApiError::BadRequest);
-        }
-    }
+    b.files(&state, &id)?;
     if !hub.has_conn() {
         make_room(&state, &id).await?;
     }
-    let masker = state.masker();
-    let images: Vec<Value> = b
-        .attachments
-        .iter()
-        .map(|a| json!({"name": a, "url": attachments::url(&id, a)}))
-        .collect();
-    let mut user = json!({
-        "type": "userMessage",
-        "id": format!("ex-{}", uuid::Uuid::new_v4()),
-        "text": masker.mask(&text),
-        "images": images,
-    });
+    let mut user = user_message(&id, &state.masker().mask(&text), &b.attachments);
     if origin == "compact" {
         user["origin"] = json!(origin);
     }
@@ -853,7 +876,13 @@ async fn admit(state: &AppState, id: &str, b: TurnBody, origin: &'static str) ->
     presets::active_id(&state).await?.ok_or(ApiError::NoActivePreset)?;
     let mut tx = state.db().begin().await?;
     sqlx::query("INSERT INTO turn_requests(session_id,client_id,item_id,fingerprint,preset_id,origin,created_at) VALUES(?,?,?,?,?,?,?)")
-        .bind(&id).bind(client).bind(&item).bind(fingerprint).bind(want).bind(origin).bind(now()).execute(&mut *tx).await?;
+        .bind(&id).bind(&client).bind(&item).bind(fingerprint).bind(want).bind(origin).bind(now()).execute(&mut *tx).await?;
+    // Message qui attendait son tour : il quitte la file dans la même écriture.
+    sqlx::query("DELETE FROM outbox WHERE session_id=? AND client_id=?")
+        .bind(&id)
+        .bind(&client)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("INSERT INTO chat_items(session_id,item_id,seq,kind,data) VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM chat_items WHERE session_id=?1),'userMessage',?3)")
         .bind(&id).bind(&item).bind(user.to_string()).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -899,6 +928,7 @@ pub async fn interrupt(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
     row(&state, &id).await?;
     let hub = bridge::hub(&state, &id);
     if hub.verifying() && !hub.running() {
+        outbox::hold(&state, &hub, "interrupted").await;
         hub.cancel_verify().await;
         return Ok(Json(json!({ "ok": true })));
     }
@@ -954,7 +984,9 @@ pub async fn events(State(state): State<AppState>, UrlPath(id): UrlPath<String>)
                 .ok()
                 .map(|r| session_json(&state, &r))
                 .unwrap_or(Value::Null);
-            hub.snapshot(s)
+            let mut snap = hub.snapshot(s);
+            snap["outbox"] = json!(outbox::list(&state, &hub).await);
+            snap
         };
         let snap = snapshot(state.clone(), hub.clone(), id.clone()).await;
         if tx.send(Ok(sse("snapshot", &snap))).await.is_err() {
@@ -1093,16 +1125,24 @@ pub(crate) async fn emit_session(state: &AppState, id: &str) {
     }
 }
 
-/// Texte du message de Michael d'un tour.
+/// Message de Michael d'un tour, suivi du texte de ceux glissés en cours de route.
 async fn user_item(state: &AppState, sid: &str, tid: &str) -> Result<Option<Value>, ApiError> {
-    let d: Option<String> = sqlx::query_scalar(
-        "SELECT data FROM chat_items WHERE session_id = ? AND turn_id = ? AND kind = 'userMessage' ORDER BY seq LIMIT 1",
+    let all: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM chat_items WHERE session_id = ? AND turn_id = ? AND kind = 'userMessage' ORDER BY seq",
     )
     .bind(sid)
     .bind(tid)
-    .fetch_optional(state.db())
+    .fetch_all(state.db())
     .await?;
-    Ok(d.and_then(|d| serde_json::from_str(&d).ok()))
+    let mut all = all.iter().filter_map(|d| serde_json::from_str::<Value>(d).ok());
+    let Some(mut first) = all.next() else { return Ok(None) };
+    let mut text = first["text"].as_str().unwrap_or("").to_string();
+    for more in all {
+        text.push_str("\n\n");
+        text.push_str(more["text"].as_str().unwrap_or(""));
+    }
+    first["text"] = json!(text);
+    Ok(Some(first))
 }
 
 fn note_for(user: Option<&Value>) -> String {

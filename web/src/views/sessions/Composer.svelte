@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { uploadAttachment, message, type Attachment, type Usage } from '../../lib/api';
-  import { tick } from 'svelte';
+  import { uploadAttachment, message, type Usage } from '../../lib/api';
+  import { loadDraft, saveDraft, type Draft } from '../../lib/drafts';
+  import { tick, untrack } from 'svelte';
   import ArrowUp from '@lucide/svelte/icons/arrow-up';
   import Square from '@lucide/svelte/icons/square';
   import X from '@lucide/svelte/icons/x';
@@ -22,6 +23,7 @@
     send,
     interrupt,
     text = $bindable(''),
+    images = $bindable([]),
     effort,
     efforts,
     effortHint = '',
@@ -43,11 +45,16 @@
     disabled?: boolean;
     send: (text: string, attachments: string[]) => Promise<boolean>;
     interrupt: () => void;
-    /** Zone de saisie (remplie par un retour arrière de la conversation). */
+    /** Zone de saisie (remplie aussi par un retour arrière de la conversation). */
     text?: string;
+    images?: Draft['images'];
   } = $props();
 
-  let images = $state<Attachment[]>([]);
+  // Le parent recrée ce composant à chaque changement de session.
+  const sid = untrack(() => sessionId);
+  ({ text, images } = loadDraft(sid));
+  $effect(() => saveDraft(sid, { text, images }));
+
   let uploading = $state(0);
   let sending = $state(false);
   let error = $state('');
@@ -89,7 +96,7 @@
   }
 
   async function submit() {
-    if (sending || running || uploading || disabled) return;
+    if (sending || uploading || disabled) return;
     if (!text.trim() && !images.length) return;
     sending = true;
     const ok = await send(text, images.map((i) => i.name));
@@ -128,7 +135,8 @@
     grow();
   });
 
-  const canSend = $derived(!disabled && !sending && uploading === 0 && (!!text.trim() || images.length > 0));
+  const written = $derived(!!text.trim() || images.length > 0);
+  const canSend = $derived(!disabled && !sending && uploading === 0 && written);
 </script>
 
 <div class="composer" class:phone={screen.phone}>
@@ -182,8 +190,10 @@
       {#if usage}<ContextGauge {usage} busy={running || disabled} {compact} />{/if}
       {#if running}
         <button class="round stop" aria-label="Arrêter le tour" use:tooltip={'Arrêter'} onclick={interrupt}><Icon icon={Square} size={14} /></button>
-      {:else}
-        <button class="round" aria-label="Envoyer" use:tooltip={screen.phone ? null : { text: 'Envoyer', kbd: 'Entrée' }} disabled={!canSend} onclick={submit}>
+      {/if}
+      {#if !running || written}
+        <button class="round" aria-label={running ? 'Envoyer à la fin du tour' : 'Envoyer'} disabled={!canSend} onclick={submit}
+          use:tooltip={screen.phone ? null : { text: running ? 'Envoyer quand le modèle aura fini' : 'Envoyer', kbd: 'Entrée' }}>
           {#if sending}<Icon icon={LoaderCircle} size={18} class="spin" />{:else}<Icon icon={ArrowUp} size={18} />{/if}
         </button>
       {/if}

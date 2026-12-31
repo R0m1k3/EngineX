@@ -467,6 +467,10 @@ async fn run_taken(state: AppState, c: CronRow, trigger: &'static str) {
     }
     state.0.crons.release(c.id);
     tracing::info!("cron « {} » ({trigger}) : {status}", c.name);
+    // Message écrit par Michael pendant l'exécution.
+    if let Some(sid) = &sid {
+        crate::outbox::wake(&state, &bridge::hub(&state, sid)).await;
+    }
 }
 
 /// Session du cron, recréée si elle a disparu.

@@ -168,6 +168,39 @@ async fn live_turns_resume_from_sqlite_after_sandbox_restart() {
     assert!(fake.unexpected().is_empty());
 }
 
+/// Ces outils ne lisent rien en plein travail : le message attend la fin.
+#[tokio::test]
+async fn a_message_written_while_the_sdk_works_becomes_the_next_turn() {
+    let mut steps = script();
+    steps.push(json!({"sleep_ms": 1000}));
+    finish(&mut steps, "un");
+    steps.extend(script().split_off(2));
+    finish(&mut steps, "deux");
+    let (e, fake) = env_sessions(&steps).await;
+    make_active_preset(&e).await;
+    choose(&e, "mini-swe-agent").await;
+    let sid = new_session(&e, "auto").await;
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&e, &sid, "premier").await;
+    wait_for(|| !fake.received("command/exec/write").is_empty()).await;
+    let outbox = format!("/api/sessions/{sid}/outbox");
+    let r = e.send("POST", &outbox, json!({"text": "second"})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text);
+    let list = ev.until("outbox", |v| v["items"][0]["text"] == "second").await;
+    let now = format!("{outbox}/{}/send", list["items"][0]["id"]);
+    let r = e.send("POST", &now, json!({})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    for _ in 0..2 {
+        let done = ev.until("turn_stored", |_| true).await;
+        assert_eq!(done["turn"]["status"], "completed", "{done}");
+    }
+    let s = e.get(&format!("/api/sessions/{sid}")).await.body;
+    let items = s["items"].as_array().unwrap().iter();
+    let texts: Vec<&str> = items.filter_map(|i| i["data"]["text"].as_str()).collect();
+    assert_eq!(texts, ["premier", "un", "second", "deux"], "{s}");
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
 #[tokio::test]
 async fn live_stop_terminates_only_the_sdk_and_closes_the_turn() {
     let mut steps = script();
@@ -259,7 +292,7 @@ async fn missing_live_sdk_never_falls_back_to_codex() {
     turn(&e, &sid, "essai").await;
     let end = ev.until("turn_stored", |_| true).await;
     assert_eq!(end["turn"]["status"], "failed");
-    assert!(end["turn"]["error"].as_str().unwrap().contains("devbox"));
+    assert!(end["turn"]["error"].as_str().unwrap().contains("devbox"), "{end}");
     assert!(fake.received("turn/start").is_empty());
     assert!(fake.received("command/exec/write").is_empty());
 }

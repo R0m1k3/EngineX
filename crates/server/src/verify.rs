@@ -220,12 +220,18 @@ pub fn spawn_after_turn(
         }
     }
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
-        let _settle = Settle(hub.clone());
-        let changes = match &pre {
-            Some(p) => hub.post_snapshot(&state, &tid, p).await,
-            None => None,
-        };
-        after_turn(&state, &hub, &tid, &status, origin, changes.as_ref()).await;
+        {
+            let _settle = Settle(hub.clone());
+            let changes = match &pre {
+                Some(p) => hub.post_snapshot(&state, &tid, p).await,
+                None => None,
+            };
+            after_turn(&state, &hub, &tid, &status, origin, changes.as_ref()).await;
+            // Avant de rendre la session libre : pas de trou entre deux messages.
+            crate::outbox::next(&state, &hub).await;
+        }
+        // Message arrivé entre les deux.
+        crate::outbox::wake(&state, &hub).await;
     });
     tokio::spawn(fut);
 }

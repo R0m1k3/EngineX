@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::{http::StatusCode, response::IntoResponse};
 use common::{
     Env, FakeAs, env, env_sessions_cfg, inbox, is_expect, is_send, make_active_preset, new_session, script_with, sse,
-    step_pos, turn,
+    step_pos, turn, turn_steps,
 };
 use enginex_server::{error::ApiError, recall, state::now};
 use serde_json::{Value, json};
@@ -405,24 +405,6 @@ async fn migration_indexes_existing_messages() {
 }
 
 // ---- Pont ----
-
-/// Le tour du script `name` (de `turn/start` à `turn/completed`), renuméroté
-/// en tour `n` (éléments `$item:<n><k>`).
-fn turn_steps(name: &str, n: usize) -> Vec<Value> {
-    let steps = script_with(name, |_| {});
-    let start = step_pos(&steps, 0, is_expect("turn/start"));
-    let end = step_pos(&steps, 0, is_send("turn/completed"));
-    steps[start..=end]
-        .iter()
-        .map(|s| {
-            let mut t = s.to_string().replace("$turn:1", &format!("$turn:{n}"));
-            for k in 1..=9 {
-                t = t.replace(&format!("$item:{k}\""), &format!("$item:{n}{k}\""));
-            }
-            serde_json::from_str(&t).unwrap()
-        })
-        .collect()
-}
 
 /// Premier lancement du script `text` (connexion, fil, premier tour).
 fn first_segment() -> Vec<Value> {

@@ -41,6 +41,7 @@ pub mod memory;
 pub mod model_move;
 pub mod models;
 mod native;
+pub(crate) mod outbox;
 pub mod presets;
 pub mod preview;
 mod qengine;
@@ -226,6 +227,9 @@ pub fn app(state: AppState) -> Router {
         .route("/api/sessions/{id}/turns", post(sessions::post_turn))
         .route("/api/sessions/{id}/compact", post(sessions::compact))
         .route("/api/sessions/{id}/interrupt", post(sessions::interrupt))
+        .route("/api/sessions/{id}/outbox", post(outbox::add))
+        .route("/api/sessions/{id}/outbox/{msg}", delete(outbox::remove))
+        .route("/api/sessions/{id}/outbox/{msg}/send", post(outbox::send))
         .route("/api/sessions/{id}/requests/{rid}", post(sessions::answer))
         .route(
             "/api/sessions/{id}/attachments",

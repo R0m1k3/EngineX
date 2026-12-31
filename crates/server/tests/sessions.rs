@@ -14,25 +14,8 @@ fn text_script() -> Vec<Value> {
     script_with("text", |_| {})
 }
 
-/// Le tour du script `name` (de `turn/start` à `turn/completed`), ids
-/// décalés pour en faire un second tour.
 fn second_turn(name: &str) -> Vec<Value> {
-    let steps = script_with(name, |_| {});
-    let start = step_pos(&steps, 0, is_expect("turn/start"));
-    let end = step_pos(&steps, 0, is_send("turn/completed"));
-    steps[start..=end]
-        .iter()
-        .map(|s| {
-            let t = s
-                .to_string()
-                .replace("$turn:1", "$turn:2")
-                .replace("$item:1\"", "$item:11\"")
-                .replace("$item:2\"", "$item:12\"")
-                .replace("$item:3\"", "$item:13\"")
-                .replace("$item:4\"", "$item:14\"");
-            serde_json::from_str(&t).unwrap()
-        })
-        .collect()
+    turn_steps(name, 2)
 }
 
 async fn items(e: &Env, sid: &str) -> Vec<Value> {

@@ -641,6 +641,24 @@ pub fn is_expect(method: &str) -> impl Fn(&Value) -> bool + '_ {
     move |s: &Value| s["expect"] == method
 }
 
+/// Le tour du script `name` (de `turn/start` à `turn/completed`), renuméroté
+/// en tour `n` (éléments `$item:<n><k>`).
+pub fn turn_steps(name: &str, n: usize) -> Vec<Value> {
+    let steps = script_with(name, |_| {});
+    let start = step_pos(&steps, 0, is_expect("turn/start"));
+    let end = step_pos(&steps, 0, is_send("turn/completed"));
+    steps[start..=end]
+        .iter()
+        .map(|s| {
+            let mut t = s.to_string().replace("$turn:1", &format!("$turn:{n}"));
+            for k in 1..=9 {
+                t = t.replace(&format!("$item:{k}\""), &format!("$item:{n}{k}\""));
+            }
+            serde_json::from_str(&t).unwrap()
+        })
+        .collect()
+}
+
 /// Fichiers du faux app-server d'un test.
 pub struct FakeAs {
     pub script: PathBuf,

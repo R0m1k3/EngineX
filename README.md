@@ -216,6 +216,13 @@ sont oubliées. Ce seuil est aux trois quarts du contexte au plus, plus bas si l
 place. Cliquez sur l'anneau puis sur **Résumer maintenant** pour le faire au moment que vous choisissez, par exemple
 avant de changer de sujet.
 
+Vous pouvez écrire pendant que le modèle travaille. Vos messages attendent au-dessus de la zone de saisie et partent un par
+un quand il a fini, vérification comprise. Pour en envoyer un sans attendre, cliquez sur sa flèche : le modèle abandonne la
+réponse en cours et le lit (sessions Codex seulement ; une commande lancée va d'abord à son terme). Après un arrêt, un échec
+ou un redémarrage d'EngineX, rien ne part tout seul : à vous de l'envoyer, de le modifier ou de le retirer. Un message pas
+encore envoyé reste dans la zone de saisie de sa session, sur ce navigateur, même si vous changez de session ou rechargez la
+page.
+
 Codex peut vous poser une question quand un choix vous revient. Vous répondez dans le fil et il reprend. Les agents, les
 tâches planifiées et les tests n'en posent pas, faute de lecteur.
 

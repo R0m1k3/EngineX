@@ -25,6 +25,9 @@ pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
     sqlx::query("INSERT OR IGNORE INTO chat_turns(id,session_id,origin,status,error,started_at,completed_at) SELECT item_id,session_id,origin,'interrupted',CASE phase WHEN 'queued' THEN 'Interrompu avant envoi' ELSE 'Résultat à vérifier après redémarrage' END,created_at,? FROM turn_requests WHERE turn_id IS NULL AND phase IN ('queued','sending')").bind(now).execute(&mut *tx).await?;
     sqlx::query("UPDATE chat_items SET turn_id=item_id WHERE turn_id IS NULL AND (session_id,item_id) IN (SELECT session_id,item_id FROM turn_requests WHERE turn_id IS NULL)").execute(&mut *tx).await?;
     sqlx::query("UPDATE chat_turns SET error='Résultat à vérifier après redémarrage', status='interrupted', completed_at=? WHERE status='inProgress'").bind(now).execute(&mut *tx).await?;
+    sqlx::query("UPDATE outbox SET held='restart' WHERE held IS NULL")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE cron_runs SET status='failed',ended_at=?,output='Interrompu par le redémarrage du serveur' WHERE status='running'").bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
     for (id, rel, data) in

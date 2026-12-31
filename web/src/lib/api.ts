@@ -1,5 +1,7 @@
 // Client de l'API : JSON, cookie de session envoyé automatiquement.
 
+import { saveDraft } from './drafts';
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -1034,11 +1036,13 @@ export async function deleteSession(id: string, progress?: (step: string) => voi
     }
   }
   uncertain.delete(id);
+  saveDraft(id, { text: '', images: [] });
   try { sessionStorage.removeItem('enginex.pending.' + id); } catch { /* Stockage privé désactivé. */ }
 }
 // Seuls une empreinte et un identifiant aléatoire survivent à la perte de réponse.
 const uncertain = new Map<string, {content: string; client_id: string}>();
-export async function postTurn(id: string, text: string, attachments: string[]) {
+/** Envoie un message ; `wait` : à la fin du travail en cours. */
+export async function postTurn(id: string, text: string, attachments: string[], wait = false) {
   const key = 'enginex.pending.' + id;
   const content = JSON.stringify([text.trim(), attachments]);
   const prior = uncertain.get(id);
@@ -1052,13 +1056,28 @@ export async function postTurn(id: string, text: string, attachments: string[]) 
     } catch { /* Stockage privé désactivé. */ }
   }
   uncertain.set(id, {content, client_id});
-  await request('POST', `/api/sessions/${id}/turns`, { text, attachments, client_id });
+  await request('POST', `/api/sessions/${id}/${wait ? 'outbox' : 'turns'}`, { text, attachments, client_id });
   if (uncertain.get(id)?.client_id === client_id) {
     uncertain.delete(id);
     try { sessionStorage.removeItem(key); } catch { /* Stockage privé désactivé. */ }
   }
 }
 export const interruptTurn = (id: string) => request('POST', `/api/sessions/${id}/interrupt`);
+
+/** Message écrit pendant que le modèle travaille, pas encore lu par lui. */
+export interface Waiting {
+  id: number;
+  text: string;
+  images: Pick<Attachment, 'name' | 'url'>[];
+  /** Attend un geste : `interrupted`, `failed`, `restart`, ou le code d'un refus. */
+  held: string | null;
+  /** Transmis à Codex, pas encore lu par le modèle. */
+  sending: boolean;
+}
+/** Dans le tour en cours ; comme un message si rien ne tourne. */
+export const sendWaiting = (id: string, msg: number) => request('POST', `/api/sessions/${id}/outbox/${msg}/send`, {});
+export const removeWaiting = (id: string, msg: number) => request('DELETE', `/api/sessions/${id}/outbox/${msg}`);
+
 /** Résume la conversation sans attendre le seuil automatique. */
 export const compactSession = (id: string) => request('POST', `/api/sessions/${id}/compact`, {});
 export const answerRequest = (id: string, rid: string, body: { decision?: string; answers?: unknown }) =>

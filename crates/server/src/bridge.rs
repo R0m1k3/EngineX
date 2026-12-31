@@ -66,6 +66,8 @@ struct TurnState {
     compactions: compaction::Guard,
     harness_preset: Option<i64>,
     live: Option<live::Live>,
+    /// Messages confiés à Codex (`outbox.rs`), pas encore lus par le modèle.
+    steers: Vec<i64>,
 }
 
 mod compaction;
@@ -167,6 +169,8 @@ struct HubState {
 pub struct Hub {
     pub id: String,
     pub(crate) admission: tokio::sync::Mutex<()>,
+    /// Une seule liste des messages en attente émise à la fois.
+    pub(crate) outbox: tokio::sync::Mutex<()>,
     cursor: Mutex<u64>,
     stream_id: String,
     tx: broadcast::Sender<Event>,
@@ -187,6 +191,7 @@ pub fn hub(state: &AppState, session_id: &str) -> Arc<Hub> {
             Arc::new(Hub {
                 id: session_id.to_string(),
                 admission: tokio::sync::Mutex::new(()),
+                outbox: tokio::sync::Mutex::new(()),
                 cursor: Mutex::new(0),
                 stream_id: uuid::Uuid::new_v4().to_string(),
                 tx: broadcast::channel(1024).0,
@@ -335,6 +340,17 @@ impl Hub {
     pub fn busy(&self) -> bool {
         let st = self.st.lock().expect("verrou");
         st.turn.is_some() || st.verify.is_some()
+    }
+
+    /// Un travail tourne pour Michael : la note de mémoire, elle, cède la place.
+    pub(crate) fn working(&self) -> bool {
+        let st = self.st.lock().expect("verrou");
+        st.turn.as_ref().is_some_and(|t| t.origin != "memory") || st.verify.is_some()
+    }
+
+    /// Fin d'un tour pas encore écrite, ou vérification pas encore décidée.
+    pub(crate) fn settling(&self) -> bool {
+        self.st.lock().expect("verrou").settling
     }
 
     /// Occupée, ou tour à peine fini dont la fin n'est pas encore écrite ni
@@ -687,6 +703,7 @@ impl Hub {
             compactions: Default::default(),
             harness_preset: None,
             live: None,
+            steers: Vec::new(),
             begun: Instant::now(),
         });
         st.last_activity = Instant::now();
@@ -1075,6 +1092,7 @@ impl Hub {
             self.end_memory_turn();
         } else {
             self.touch();
+            crate::outbox::hold(state, self, "failed").await;
         }
         if let Some(pre) = t.snap_pre {
             let (me, st) = (self.clone(), state.clone());
@@ -1199,6 +1217,78 @@ impl Hub {
             }
         });
         self.notice(state, &text).await;
+    }
+
+    /// Messages confiés à Codex, pas encore lus par le modèle.
+    pub(crate) fn steers(&self) -> Vec<i64> {
+        let st = self.st.lock().expect("verrou");
+        st.turn.as_ref().map(|t| t.steers.clone()).unwrap_or_default()
+    }
+
+    /// Glisse un message dans le tour en cours : le modèle le lit à son prochain
+    /// appel, sans attendre la fin.
+    pub(crate) async fn steer(&self, id: i64, client_id: &str, text: &str, images: &[String]) -> Result<(), ApiError> {
+        let later = || {
+            ApiError::Invalid(
+                "Le modèle ne peut pas lire de message à cette étape : le vôtre partira dès qu’il aura fini.".into(),
+            )
+        };
+        let (client, params) = {
+            let mut st = self.st.lock().expect("verrou");
+            let conn = st
+                .conn
+                .as_ref()
+                .filter(|c| !c.thread_id.is_empty())
+                .map(|c| (c.client.clone(), c.thread_id.clone(), c.handle.attachments.clone()));
+            let turn = st.turn.as_mut().filter(|t| t.origin != "compact");
+            let (Some((client, thread, dir)), Some(t)) = (conn, turn) else {
+                return Err(later());
+            };
+            // Tour encore dans la file commune ou en préparation : inconnu de Codex.
+            let Some(tid) = t.id.clone() else { return Err(later()) };
+            if t.steers.contains(&id) {
+                return Ok(());
+            }
+            t.steers.push(id);
+            let mut input: Vec<Value> = images
+                .iter()
+                .map(|name| types::local_image(&format!("{dir}/{name}")))
+                .collect();
+            if !text.is_empty() {
+                input.insert(0, types::text_input(text));
+            }
+            (client, types::turn_steer(&thread, &tid, client_id, input))
+        };
+        if let Err(e) = client.request("turn/steer", params).await {
+            tracing::info!("session {} : turn/steer : {e}", self.id);
+            if let Some(t) = self.st.lock().expect("verrou").turn.as_mut() {
+                t.steers.retain(|s| *s != id);
+            }
+            return Err(later());
+        }
+        Ok(())
+    }
+
+    /// Message glissé dans le tour, lu par le modèle. Codex a coupé la réponse en
+    /// cours pour le lui donner : ce début n'existe plus pour lui, ni à l'écran.
+    pub(crate) fn steered(&self, item: Value) {
+        let mut dropped = Vec::new();
+        if let Some(t) = self.st.lock().expect("verrou").turn.as_mut() {
+            let partial = &t.partial;
+            t.items.retain(|i| {
+                let id = i["id"].as_str().unwrap_or("");
+                let open = partial.contains_key(id) || i.get("completedAtMs").is_some_and(Value::is_null);
+                let cut = open && matches!(i["type"].as_str(), Some("agentMessage" | "reasoning"));
+                if cut {
+                    dropped.push(id.to_string());
+                }
+                !cut
+            });
+            t.partial.retain(|id, _| !dropped.contains(id));
+            t.streams.retain(|(id, _), _| !dropped.contains(id));
+            t.items.push(item.clone());
+        }
+        self.emit("steered", json!({ "item": item, "dropped": dropped }));
     }
 
     pub async fn interrupt(&self) -> Result<(), ApiError> {
@@ -1622,6 +1712,11 @@ impl Hub {
             "item/started" | "item/completed" => {
                 let mut item = params["item"].clone();
                 if item["type"] == "userMessage" {
+                    if method == "item/completed"
+                        && let Some(sent) = item["clientId"].as_str()
+                    {
+                        crate::outbox::read(state, self, sent, params["turnId"].as_str()).await;
+                    }
                     return;
                 }
                 if method == "item/completed"
@@ -1757,6 +1852,9 @@ impl Hub {
         );
         self.write_record(state);
         crate::feed::turn_done(state, &self.id, origin, &status, started, error.as_deref());
+        if status != "completed" && origin != "memory" {
+            crate::outbox::hold(state, self, &status).await;
+        }
         crate::verify::spawn_after_turn(state.clone(), self.clone(), tid, status, origin, pre);
     }
 

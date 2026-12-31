@@ -892,6 +892,57 @@ async fn bridge_compact() {
     b.check_fixture("compact", &sid);
 }
 
+/// Deux messages écrits pendant une réponse : l'un glissé tout de suite dans le
+/// tour, l'autre envoyé à sa fin.
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_steer() {
+    let b = bridge_env("steer", "FAKE_CHUNK_DELAY_MS=100", false).await;
+    let sid = new_session(&b.e, "auto").await;
+    let outbox = format!("/api/sessions/{sid}/outbox");
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Compte jusqu'à vingt").await;
+    ev.until("codex", |v| v["method"] == "item/agentMessage/delta").await;
+    for (client, text) in [("envoi-1", "Arrête à trois"), ("envoi-2", "Continue ensuite")] {
+        let r =
+            b.e.send("POST", &outbox, json!({"text": text, "client_id": client}))
+                .await;
+        assert_eq!(r.status, 202, "{}", r.text);
+    }
+    let list = ev.until("outbox", |v| v["items"].as_array().unwrap().len() == 2).await;
+    let first = list["items"][0]["id"].as_i64().unwrap();
+    let r = b.e.send("POST", &format!("{outbox}/{first}/send"), json!({})).await;
+    assert_eq!(r.status, 202, "{}", r.text);
+    let read = ev.until("steered", |_| true).await;
+    assert_eq!(read["item"]["text"], "Arrête à trois");
+    assert_eq!(
+        read["dropped"].as_array().unwrap().len(),
+        1,
+        "la réponse coupée : {read}"
+    );
+    let one = ev.until("turn_stored", |_| true).await;
+    assert_eq!(one["turn"]["status"], "completed", "{one}");
+    let two = ev.until("turn_stored", |_| true).await;
+    assert_eq!(two["turn"]["status"], "completed", "{two}");
+    let said: Vec<(Value, Value)> = b
+        .items(&sid)
+        .await
+        .iter()
+        .map(|i| (i["data"]["text"].clone(), i["turn_id"].clone()))
+        .collect();
+    let (one, two) = (&one["turn"]["id"], &two["turn"]["id"]);
+    let want = [
+        ("Compte jusqu'à vingt", one),
+        ("Arrête à trois", one),
+        ("Arrêté à trois.", one),
+        ("Continue ensuite", two),
+        ("Voilà la suite.", two),
+    ];
+    let want: Vec<(Value, Value)> = want.iter().map(|(t, id)| (json!(t), (*id).clone())).collect();
+    assert_eq!(said, want);
+    b.check_fixture("steer", &sid);
+}
+
 #[tokio::test]
 #[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
 async fn bridge_interrupt() {
