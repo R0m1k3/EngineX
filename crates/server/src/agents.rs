@@ -64,6 +64,9 @@ impl Agents {
     fn contains(&self, id: i64) -> bool {
         self.running.lock().expect("agents").contains(&id)
     }
+    pub fn any(&self) -> bool {
+        !self.running.lock().expect("agents").is_empty()
+    }
 }
 
 // ---- Base ----
@@ -514,6 +517,9 @@ pub async fn tick_once(state: &AppState) -> Result<(), sqlx::Error> {
     .bind(t)
     .fetch_all(state.db())
     .await?;
+    if due.is_empty() || crate::appupdate::schedule_waits(state).await {
+        return Ok(());
+    }
     for a in due {
         let next = match (
             crons::parse_schedule(a.schedule.as_deref().unwrap_or("")),
@@ -942,8 +948,6 @@ async fn drive(state: &AppState, a: &AgentRow, sid: &str, text: &str) -> Outcome
         tokens: 0,
         gpu_s: 0,
     };
-    // Une mise à jour de l'appli attend le calme : départ retenu (30 min au plus).
-    crate::appupdate::hold_background(state).await;
     let started = now();
     if let Err(e) = sessions::start_turn(state, sid, text, Vec::new(), "agent").await {
         return failed(crons::reason(&e));

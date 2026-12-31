@@ -451,6 +451,23 @@ async fn an_engine_kept_for_another_launch_is_replaced() {
     next.stop(false).await;
 }
 
+/// EngineX laisse la place : le moteur en place reste à transmettre, aucun autre ne part.
+#[tokio::test]
+async fn nothing_starts_once_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let s = sup(dir.path(), port, Duration::from_secs(10));
+    s.start(spec(common::fake_bin(), port)).await.unwrap();
+    let pid = ready_pid(&s).await;
+    s.close();
+    assert!(s.start(spec(common::fake_bin(), port)).await.is_err());
+    assert_eq!(ready_pid(&s).await, pid, "moteur remplacé");
+    assert!(s.handoff().await.is_some());
+    assert!(s.stop(false).await);
+    assert!(gone(pid));
+    assert!(s.start(spec(common::fake_bin(), port)).await.is_err());
+}
+
 /// Pas de preset à recharger : le moteur transmis s'arrête.
 #[tokio::test]
 async fn an_unwanted_engine_is_stopped() {

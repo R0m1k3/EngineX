@@ -164,6 +164,34 @@ async fn shell_cron_runs_a_command_in_the_sandbox() {
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
 
+/// Une mise à jour ne coupe pas une commande en cours (sauvegarde, script…).
+#[tokio::test]
+async fn an_update_waits_for_a_running_command() {
+    let mut script = sandbox_only();
+    script.push(json!({"sleep_ms": 1500}));
+    script.push(json!({"expect": "command/exec", "result": exec_result(0, "fini\n")}));
+    let (e, _fake) = env_sessions(&script).await;
+    make_active_preset(&e).await;
+    let calm = || enginex_server::appupdate::calm(&e.state);
+    let topic = inbox(&e).await;
+    let id = create(
+        &e,
+        json!({"name": "Copie", "topic_id": topic, "kind": "shell", "body": "cp", "schedule": "every:60"}),
+    )
+    .await;
+    e.send("POST", &format!("/api/crons/{id}/run"), json!({})).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!calm(), "commande en cours");
+    assert_eq!(last_run(&e, id, 1).await["output"], "fini");
+    for _ in 0..50 {
+        if calm() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("toujours occupé après la commande");
+}
+
 #[tokio::test]
 async fn scheduler_runs_due_crons_once() {
     let e = env().await;

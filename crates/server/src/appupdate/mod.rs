@@ -6,7 +6,7 @@
 //! vide, aucune requête `/v1` depuis `idle_for`, ni téléchargement de modèle ni tâche
 //! moteur) : `current` → `previous`, `next` → `current`, marqueur `trial`, relance par le
 //! lanceur (voir `launcher`). Un build local (0) n'est jamais proposé ni appliqué.
-//! Quand une version attend, les départs de fond sont retenus `background_hold` au plus.
+//! Quand une version attend, les départs horaires restent dus, `background_hold` au plus.
 
 mod files;
 mod github;
@@ -46,7 +46,7 @@ pub struct AppUpdate {
     latest: Mutex<Option<Release>>,
     /// Mise à jour demandée par `POST /api/app/update` en cours.
     job: AtomicBool,
-    /// Retenue des départs de fond : (build attendu, depuis).
+    /// Départs horaires en attente : (build attendu, depuis).
     hold: Mutex<Option<(u64, Instant)>>,
 }
 
@@ -202,8 +202,8 @@ async fn check_and_download(state: &AppState) -> Result<Option<u64>, String> {
 }
 
 /// Rien ne tourne : file des tours vide, aucune session occupée (tour, attente d'un
-/// accord, vérification), aucune requête `/v1` depuis `idle_for`, aucun téléchargement
-/// de modèle, aucune tâche ni chargement moteur.
+/// accord, vérification), aucun cron ni agent en route, aucune requête `/v1` depuis
+/// `idle_for`, aucun téléchargement de modèle, aucune tâche ni chargement moteur.
 pub fn calm(state: &AppState) -> bool {
     use enginex_engine::supervisor::EngineState;
     let idle = state.config().timings.auto.idle_for.as_millis() as i64;
@@ -216,6 +216,8 @@ pub fn calm(state: &AppState) -> bool {
         .is_some_and(|j| !j.finished);
     state.queue().is_idle()
         && !crate::bridge::any_busy(state)
+        && !state.0.crons.any()
+        && !state.0.agents.any()
         && !crate::deletions::busy(state)
         && now_ms() - state.last_done_ms() >= idle
         && !state.0.downloads.busy()
@@ -226,37 +228,26 @@ pub fn calm(state: &AppState) -> bool {
         )
 }
 
-/// Départ de fond d'origine `origin` : retenu par `hold_background`, sauf le Tester
-/// (lancé à la main par Michael).
-pub async fn hold_start(state: &AppState, origin: &str) {
-    if origin != "bench" {
-        hold_background(state).await;
+/// Les départs horaires (crons, agents) attendent-ils ? Ils restent dus. EngineX va
+/// redémarrer : la suite les lance. Une version attend une application voulue (auto, ou
+/// demandée à la main) : `background_hold` au plus par version.
+pub async fn schedule_waits(state: &AppState) -> bool {
+    let wanted = state.0.app.job.load(Ordering::SeqCst) || auto_enabled(state).await;
+    // Sous ce verrou, une version n'est jamais entre l'attente et la relance.
+    let _files = state.0.app.files.lock().expect("app");
+    if state.supervisor().closed() {
+        return true;
     }
-}
-
-/// En tête des départs de fond (crons, agents) : attend, par pas de 250 ms, tant qu'une
-/// version attend une application voulue (auto, ou demandée à la main),
-/// `background_hold` au plus par version.
-pub async fn hold_background(state: &AppState) {
-    let limit = state.config().timings.background_hold;
-    loop {
-        let wanted = state.0.app.job.load(Ordering::SeqCst) || auto_enabled(state).await;
-        let Some(b) = pending(state).filter(|_| wanted) else {
-            *state.0.app.hold.lock().expect("app") = None;
-            return;
-        };
-        let since = {
-            let mut h = state.0.app.hold.lock().expect("app");
-            match *h {
-                Some((hb, t)) if hb == b => t,
-                _ => h.insert((b, Instant::now())).1,
-            }
-        };
-        if since.elapsed() >= limit {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    let mut hold = state.0.app.hold.lock().expect("app");
+    let Some(b) = pending(state).filter(|_| wanted) else {
+        *hold = None;
+        return false;
+    };
+    let since = match *hold {
+        Some((held, t)) if held == b => t,
+        _ => hold.insert((b, Instant::now())).1,
+    };
+    since.elapsed() < state.config().timings.background_hold
 }
 
 /// Boucle de fond (lancée par `start_background` si `timings.auto_loop`).
