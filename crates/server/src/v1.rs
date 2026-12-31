@@ -1048,6 +1048,36 @@ async fn gate_for_chat(state: &AppState) -> Result<OwnedRwLockReadGuard<()>, V1E
     Ok(g)
 }
 
+/// Réflexion et longueur des réponses demandées par mini-SWE-agent et OpenHands.
+/// « Sortie max » compte la réflexion et n'est pas proposée pour QEngine : elle
+/// ne s'y applique pas.
+fn harness_limits(req: &mut Value, effort: &str, t: enginex_oai::Think, p: &Active) {
+    if t.on {
+        let budget = enginex_oai::request::effort_budget(Some(effort), t.budget);
+        if budget == Some(0) {
+            req["reasoning_effort"] = json!("none");
+        } else {
+            if let Some(n) = budget {
+                req["reasoning_budget_tokens"] = json!(n);
+            }
+            if let Some(e) = enginex_oai::native_effort(Some(effort), t.levels) {
+                req["reasoning_effort"] = json!(e);
+            }
+        }
+    }
+    let qengine = crate::native::is_qengine(&p.package);
+    let limit = p.settings.max_output.filter(|_| !qengine);
+    if (qengine || limit.is_some())
+        && let Some(o) = req.as_object_mut()
+    {
+        o.remove("max_completion_tokens");
+        o.remove("max_tokens");
+    }
+    if let Some(n) = limit {
+        req["max_tokens"] = json!(n);
+    }
+}
+
 pub async fn chat_completions(
     State(state): State<AppState>,
     caller: Option<axum::Extension<Caller>>,
@@ -1114,24 +1144,7 @@ pub async fn chat_completions(
             )
             .into_response();
         };
-        let t = think(&state, &p);
-        if t.on {
-            let budget = enginex_oai::request::effort_budget(Some(&effort), t.budget);
-            if budget == Some(0) {
-                req["reasoning_effort"] = json!("none");
-            } else {
-                if let Some(n) = budget {
-                    req["reasoning_budget_tokens"] = json!(n);
-                }
-                if let Some(e) = enginex_oai::native_effort(Some(&effort), t.levels) {
-                    req["reasoning_effort"] = json!(e);
-                }
-            }
-        }
-        if let Some(n) = p.settings.max_output {
-            req.as_object_mut().unwrap().remove("max_completion_tokens");
-            req["max_tokens"] = json!(n);
-        }
+        harness_limits(&mut req, &effort, think(&state, &p), &p);
         Some(sid)
     } else {
         None
@@ -1360,6 +1373,44 @@ mod tests {
         ] {
             let out = native_body(package, "", &input).unwrap();
             assert_eq!(out, json!({"model":model,"messages":[]}));
+        }
+    }
+
+    /// Un preset QEngine ne montre pas « Sortie max » : la valeur restée dans ses
+    /// réglages écourterait la réflexion sans que personne ne le voie.
+    #[test]
+    fn harnesses_never_shorten_the_reasoning_of_qengine() {
+        let asked = |package: &str| {
+            let settings = PresetSettings::default();
+            let t = enginex_oai::Think {
+                on: true,
+                budget: settings.reasoning_budget,
+                levels: 0,
+                in_head: false,
+            };
+            let p = Active {
+                id: 1,
+                name: "x".into(),
+                settings,
+                vision: false,
+                updated_at: 0,
+                package: package.into(),
+            };
+            let mut req = json!({"messages":[],"max_completion_tokens":100});
+            harness_limits(&mut req, "high", t, &p);
+            req
+        };
+        let req = asked("llama.cpp");
+        assert_eq!(
+            (&req["max_tokens"], &req["max_completion_tokens"]),
+            (&json!(32768), &Value::Null)
+        );
+        for package in ["qengine", crate::native::QWEN27, crate::native::venus::PACKAGE] {
+            let req = asked(package);
+            assert!(
+                req["max_tokens"].is_null() && req["max_completion_tokens"].is_null(),
+                "{package} : {req}"
+            );
         }
     }
 

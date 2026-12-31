@@ -53,10 +53,13 @@ pub fn package(p: &crate::presets::PresetRow) -> &str {
         &p.engine
     }
 }
+pub fn is_qengine(package: &str) -> bool {
+    matches!(package, "qengine" | QWEN27 | venus::PACKAGE)
+}
 /// QEngine s'interdit lui-même les appels d'outils (`tool_choice: none`) en
 /// laissant leur liste dans le texte, sans perdre ses brouillons.
 pub fn bans_tool_calls(package: &str) -> bool {
-    matches!(package, "qengine" | QWEN27 | venus::PACKAGE)
+    is_qengine(package)
 }
 /// NemoChonk sur QEngine lit les appels à des outils qui ne sont pas déclarés.
 pub fn reads_any_call(package: &str) -> bool {
