@@ -708,8 +708,11 @@ impl<'a> Builder<'a> {
     /// Outils de la demande, avec le serveur MCP de chacun.
     fn tools(&mut self, tools: &[Value]) -> Vec<(Option<String>, Value)> {
         let mut out = Vec::new();
+        // Outils qui rendent une image : un modèle qui n'en voit pas les essaie pour rien.
+        let blind = !self.ctx.vision;
         for t in tools {
             match str_field(t, "type").unwrap_or("") {
+                "function" if blind && str_field(t, "name") == Some("view_image") => {}
                 "function" => {
                     let flat = self.names.insert(None, str_field(t, "name").unwrap_or(""));
                     out.push((None, self.tool(flat, t)));
@@ -722,8 +725,12 @@ impl<'a> Builder<'a> {
                         .map(Vec::as_slice)
                         .unwrap_or(&[])
                     {
+                        let name = str_field(sub, "name").unwrap_or("");
+                        if blind && ns == catalog::OWN && name == "browser_screenshot" {
+                            continue;
+                        }
                         if str_field(sub, "type") == Some("function") {
-                            let flat = self.names.insert(Some(&ns), str_field(sub, "name").unwrap_or(""));
+                            let flat = self.names.insert(Some(&ns), name);
                             out.push((Some(ns.clone()), self.tool(flat, sub)));
                         } else {
                             self.drop(format!("tool:{}", str_field(sub, "type").unwrap_or("?")));

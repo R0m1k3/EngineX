@@ -317,6 +317,70 @@ async fn real_chromium_serves_local_pages() {
     s.close().await;
 }
 
+/// Vrai Chromium : une touche par le nom que donne le navigateur, par son nom
+/// court ou par son caractère ; Entrée envoie le formulaire.
+#[tokio::test]
+#[ignore = "lancé par la CI avec un vrai Chromium (ENGINEX_TEST_BROWSER)"]
+async fn real_chromium_presses_keys() {
+    let url = std::env::var("ENGINEX_TEST_BROWSER").expect("ENGINEX_TEST_BROWSER");
+    let ep = resolve(&url).await.unwrap();
+    let s = Session::attach(&ep).await.unwrap();
+    let page = "<form onsubmit=\"vu.push('envoi');return false\"><input id=i></form><script>var vu=[];\
+                addEventListener('keydown',e=>vu.push(e.key+'/'+e.code+'/'+e.keyCode))</script>";
+    let files: LocalFiles = Arc::new(move |_: &str| (200, "text/html".into(), page.as_bytes().to_vec()));
+    s.serve_local("http://bench.enginex.test", files).await.unwrap();
+    s.navigate("http://bench.enginex.test/").await.unwrap();
+    for (name, want) in [
+        ("ArrowRight", "ArrowRight/ArrowRight/39"),
+        ("right", "ArrowRight/ArrowRight/39"),
+        ("PageDown", "PageDown/PageDown/34"),
+        ("Space", " /Space/32"),
+        (" ", " /Space/32"),
+        ("w", "w/KeyW/87"),
+        ("3", "3/Digit3/51"),
+        ("+", "+//0"),
+    ] {
+        s.press_key(name).await.unwrap_or_else(|e| panic!("{name} : {e}"));
+        let seen = s.eval("vu.splice(0).join()").await.unwrap();
+        assert_eq!(seen, Some(json!(want)), "{name}");
+    }
+    s.eval("document.getElementById('i').focus()").await.unwrap();
+    for name in ["w", "3", "Space", "Enter"] {
+        s.press_key(name).await.unwrap();
+    }
+    // Ctrl+C dans la fenêtre Regarder arrive comme la touche « c » seule.
+    user_input(&s, &json!({"type": "key", "key": "c"})).await.unwrap();
+    let seen = s
+        .eval("document.getElementById('i').value + '|' + vu.pop()")
+        .await
+        .unwrap();
+    assert_eq!(seen, Some(json!("w3 |envoi")));
+    let err = s.press_key("Turbo").await.unwrap_err();
+    assert!(err.contains("ArrowUp") && err.contains("Space"), "{err}");
+    s.close().await;
+}
+
+/// Vrai Chromium : un choix absent d'une liste déroulante rend ceux qu'elle a.
+/// Un modèle qui ne voit pas les images ne peut pas les lire sur une capture.
+#[tokio::test]
+#[ignore = "lancé par la CI avec un vrai Chromium (ENGINEX_TEST_BROWSER)"]
+async fn real_chromium_lists_the_choices() {
+    let url = std::env::var("ENGINEX_TEST_BROWSER").expect("ENGINEX_TEST_BROWSER");
+    let b = Browser::new(Some(url));
+    let page = "data:text/html,<select aria-label=Couleur><option>Rouge</option><option>Vert</option></select>";
+    let args = |v: Value| v.as_object().unwrap().clone();
+    let out = b.exec("s1", "browser_open", &args(json!({"url": page})), false).await;
+    let out = out.unwrap().result;
+    let re = regex::Regex::new(r"\[(\d+)\][^\n]*Couleur").unwrap();
+    let list: i64 = re.captures(&out).unwrap_or_else(|| panic!("{out}"))[1].parse().unwrap();
+    let pick = |text: &str| args(json!({"ref": list, "text": text}));
+    let out = b.exec("s1", "browser_type", &pick("Bleu"), false).await.unwrap().result;
+    assert!(out.starts_with("[erreur]") && out.contains("Rouge | Vert"), "{out}");
+    let out = b.exec("s1", "browser_type", &pick("vert"), false).await.unwrap().result;
+    assert!(out.starts_with("[ok]"), "{out}");
+    b.close("s1").await;
+}
+
 /// Petit serveur HTTP d'essai : `/vers/<port>` redirige vers ce port, le
 /// reste rend `corps`.
 async fn tiny_http(corps: &'static str) -> u16 {

@@ -316,7 +316,7 @@ pub fn tools() -> Vec<Value> {
         // Retiré de la demande quand tous les outils y sont décrits (`catalog`).
         tool(
             "tool_help",
-            "Donne le mode d'emploi des outils annoncés ci-dessous par leur seul nom. Lis-le avant d'appeler l'un d'eux, puis appelle-le directement, par son nom complet.",
+            "Donne le mode d'emploi d'outils que tu as dans cette session et qui ne figurent ci-dessous que par leur nom, pour ne pas remplir ton contexte. Ils marchent comme les autres. Quand l'un d'eux convient, ou qu'on te demande son serveur, lis ici son mode d'emploi puis appelle-le par son nom complet.",
             json!({
                 "names": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8,
                           "description": "noms pris dans la liste ci-dessus"},

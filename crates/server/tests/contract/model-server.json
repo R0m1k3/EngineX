@@ -1,0 +1,5 @@
+[
+ {"tool_calls": [{"name": "exec_command", "arguments": "{\"cmd\": \"python3 -m http.server 28432\", \"yield_time_ms\": 1000}", "id": "call_serveur"}]},
+ {"tool_calls": [{"name": "exec_command", "arguments": "{\"cmd\": \"curl -s -o /dev/null -w 'en ligne %{http_code}' http://127.0.0.1:28432/\"}", "id": "call_curl"}]},
+ {"content": "Fini."}
+]

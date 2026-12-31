@@ -248,26 +248,6 @@
     },
     {
       "function": {
-        "description": "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
-        "name": "view_image",
-        "parameters": {
-          "additionalProperties": false,
-          "properties": {
-            "path": {
-              "description": "Local filesystem path to an image file.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "path"
-          ],
-          "type": "object"
-        }
-      },
-      "type": "function"
-    },
-    {
-      "function": {
         "description": "Close an agent and any open descendants when they are no longer needed, and return the target agent's previous status before shutdown was requested. Completed agents remain open and count toward the concurrency limit until closed. Don't keep agents open for too long if they are not needed anymore.",
         "name": "multi_agent_v1__close_agent",
         "parameters": {

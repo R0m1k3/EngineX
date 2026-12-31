@@ -194,9 +194,10 @@ pub async fn open_app(state: &AppState, sid: &str, port: u16) -> Result<String, 
             format!("ports ouverts : {}", l.join(", "))
         };
         return Err(format!(
-            "rien n'écoute sur le port {port} de la sandbox ({open}). Lance d'abord l'app en tâche de fond \
-             (par exemple `npm run dev`, ou `python3 -m http.server {port}` pour des fichiers statiques), \
-             attends qu'elle affiche son adresse, puis rouvre http://localhost:<port>."
+            "rien n'écoute sur le port {port} de la sandbox ({open}). Lance d'abord l'app, seule dans sa commande \
+             et sans `&` ni nohup, qui l'arrêteraient avec la commande (par exemple `npm run dev`, ou \
+             `python3 -m http.server {port}` pour des fichiers statiques) ; attends qu'elle affiche son \
+             adresse, puis rouvre http://localhost:<port>."
         ));
     }
     if let Some(o) = state.0.gates.origin(sid, port) {

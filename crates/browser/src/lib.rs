@@ -701,7 +701,7 @@ impl Session {
             .collect();
         let mut b = format!("# {}\n{}\n\n", s("title"), s("url"));
         if refs.is_empty() {
-            b.push_str("(aucun élément interactif détecté — page vide, en cours de chargement, ou rendue sur canvas ; réessaie browser_snapshot, ou utilise browser_screenshot pour voir)");
+            b.push_str("(aucun élément interactif détecté — page vide, en cours de chargement, ou rendue sur canvas ; réessaie browser_snapshot, ou browser_screenshot si tu as cet outil)");
         } else {
             b.push_str(&format!(
                 "{} élément(s) interactif(s) VISIBLE(s) — clique par numéro avec browser_click(ref) :\n",
@@ -947,7 +947,7 @@ impl Session {
   if(el.tagName.toLowerCase()==='select'){{
     var o=el.options,lv=val.toLowerCase(),k=-1;
     for(var i=0;i<o.length;i++){{var tx=(o[i].text||'').toLowerCase();if(tx===lv||tx.indexOf(lv)>=0||(o[i].value||'').toLowerCase()===lv){{k=i;break;}}}}
-    if(k<0)return 'NOOPT';
+    if(k<0)return 'NOOPT'+Array.from(o).slice(0,40).map(function(x){{return (x.text||'').trim();}}).join(' | ');
     el.selectedIndex=k;el.dispatchEvent(new Event('input',{{bubbles:true}}));el.dispatchEvent(new Event('change',{{bubbles:true}}));
     return 'SELECT';
   }}
@@ -959,12 +959,14 @@ impl Session {
             serde_json::to_string(text).unwrap_or_default()
         );
         let val = self.eval(&expr).await?;
-        let v = val.map(|v| v.to_string()).unwrap_or_default();
-        match v.trim_matches('"') {
+        let v = val.as_ref().and_then(Value::as_str).unwrap_or_default();
+        if let Some(choices) = v.strip_prefix("NOOPT") {
+            return Err(format!(
+                "aucune option de la liste [{r}] ne correspond à « {text} » — choix : {choices}"
+            ));
+        }
+        match v {
             "NOTFOUND" => Err(format!("champ [{r}] introuvable — refais un browser_snapshot")),
-            "NOOPT" => Err(format!(
-                "aucune option de la liste [{r}] ne correspond à « {text} » — fais un browser_screenshot pour voir les choix"
-            )),
             "SELECT" => Ok(()),
             _ => self.type_text(text).await,
         }
@@ -972,33 +974,22 @@ impl Session {
 
     /// `pressKey`.
     pub async fn press_key(&self, name: &str) -> Result<(), String> {
-        let (key, code, vk) = match name.trim().to_lowercase().as_str() {
-            "enter" => ("Enter", "Enter", 13),
-            "tab" => ("Tab", "Tab", 9),
-            "backspace" => ("Backspace", "Backspace", 8),
-            "escape" | "esc" => ("Escape", "Escape", 27),
-            "delete" => ("Delete", "Delete", 46),
-            "up" => ("ArrowUp", "ArrowUp", 38),
-            "down" => ("ArrowDown", "ArrowDown", 40),
-            "left" => ("ArrowLeft", "ArrowLeft", 37),
-            "right" => ("ArrowRight", "ArrowRight", 39),
-            "home" => ("Home", "Home", 36),
-            "end" => ("End", "End", 35),
-            "pageup" => ("PageUp", "PageUp", 33),
-            "pagedown" => ("PageDown", "PageDown", 34),
-            _ => {
-                return Err(format!(
-                    "touche inconnue « {name} » — connues : enter, tab, backspace, escape, delete, up/down/left/right, home, end, pageup, pagedown"
-                ));
-            }
-        };
-        for typ in ["rawKeyDown", "keyUp"] {
-            self.call(
-                "Input.dispatchKeyEvent",
-                Some(json!({ "type": typ, "key": key, "code": code,
-                    "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk })),
+        let k = key_of(name).ok_or_else(|| {
+            format!(
+                "touche inconnue « {name} » — connues : un caractère, Enter, Tab, Space, Backspace, Escape, Delete, ArrowUp/ArrowDown/ArrowLeft/ArrowRight, Home, End, PageUp, PageDown"
             )
-            .await?;
+        })?;
+        let mut down = json!({ "type": "rawKeyDown", "key": k.key, "code": k.code,
+            "windowsVirtualKeyCode": k.vk, "nativeVirtualKeyCode": k.vk });
+        let mut up = down.clone();
+        up["type"] = json!("keyUp");
+        // Sans texte, le navigateur ne saisit rien et Entrée n'envoie pas le formulaire.
+        if let Some(t) = k.text {
+            down["type"] = json!("keyDown");
+            down["text"] = json!(t);
+        }
+        for ev in [down, up] {
+            self.call("Input.dispatchKeyEvent", Some(ev)).await?;
         }
         self.wait_load().await;
         Ok(())
@@ -1425,6 +1416,10 @@ pub async fn user_input(s: &Session, ev: &Value) -> Result<(), String> {
         }
         "key" => {
             let key = ev.get("key").and_then(Value::as_str).unwrap_or("");
+            // Un caractère saisi vient en « text » ; ici, il accompagne Ctrl ou Cmd.
+            if key.chars().count() == 1 {
+                return Ok(());
+            }
             s.press_key(key).await
         }
         "navigate" => {
@@ -1436,6 +1431,55 @@ pub async fn user_input(s: &Session, ev: &Value) -> Result<(), String> {
             .await
             .map(|_| ()),
         other => Err(format!("entrée inconnue : {other}")),
+    }
+}
+
+/// Touche telle que la page la voit, et le texte qu'elle saisit.
+struct Key {
+    key: String,
+    code: String,
+    vk: u32,
+    text: Option<String>,
+}
+
+/// Touche par le nom du navigateur (`ArrowDown`), par son nom court (`down`) ou
+/// par son caractère (`w`).
+fn key_of(name: &str) -> Option<Key> {
+    let key = |key: &str, code: &str, vk: u32, text: Option<&str>| {
+        Some(Key {
+            key: key.into(),
+            code: code.into(),
+            vk,
+            text: text.map(Into::into),
+        })
+    };
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let up = c.to_ascii_uppercase();
+        return match c {
+            ' ' => key(" ", "Space", 32, Some(" ")),
+            _ if c.is_ascii_alphabetic() => key(name, &format!("Key{up}"), up.into(), Some(name)),
+            _ if c.is_ascii_digit() => key(name, &format!("Digit{c}"), c.into(), Some(name)),
+            _ => key(name, "", 0, Some(name)),
+        };
+    }
+    let name = name.trim().to_lowercase();
+    match name.strip_prefix("arrow").unwrap_or(&name) {
+        "enter" => key("Enter", "Enter", 13, Some("\r")),
+        "space" => key(" ", "Space", 32, Some(" ")),
+        "tab" => key("Tab", "Tab", 9, None),
+        "backspace" => key("Backspace", "Backspace", 8, None),
+        "escape" | "esc" => key("Escape", "Escape", 27, None),
+        "delete" => key("Delete", "Delete", 46, None),
+        "up" => key("ArrowUp", "ArrowUp", 38, None),
+        "down" => key("ArrowDown", "ArrowDown", 40, None),
+        "left" => key("ArrowLeft", "ArrowLeft", 37, None),
+        "right" => key("ArrowRight", "ArrowRight", 39, None),
+        "home" => key("Home", "Home", 36, None),
+        "end" => key("End", "End", 35, None),
+        "pageup" => key("PageUp", "PageUp", 33, None),
+        "pagedown" => key("PageDown", "PageDown", 34, None),
+        _ => None,
     }
 }
 

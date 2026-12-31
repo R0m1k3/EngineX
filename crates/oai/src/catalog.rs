@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::types::Input;
 
 /// Serveur MCP d'EngineX et son outil qui décrit les autres.
-const OWN: &str = "mcp__enginex";
+pub(crate) const OWN: &str = "mcp__enginex";
 const HELP: &str = "tool_help";
 /// Octets d'outils tiers décrits en entier, les serveurs les plus légers d'abord.
 const INLINE: usize = 6000;
@@ -54,14 +54,18 @@ pub(crate) fn announce(tools: Vec<(Option<String>, Value)>) -> (Vec<Value>, Vec<
         declared.retain(|(_, t)| name(t) != help);
     } else if let Some((_, t)) = declared.iter_mut().find(|(_, t)| name(t) == help) {
         let mut text = t["function"]["description"].as_str().unwrap_or("").to_string();
-        text.push_str("\nNom complet d'un outil : le préfixe de son serveur, puis son nom.");
+        text.push_str(&format!(
+            "\nNom complet : le préfixe du serveur, puis le nom de l'outil, comme {}.",
+            name(&announced[0].1)
+        ));
         for ns in &heavy {
             let prefix = format!("{ns}__");
             let names = announced.iter().filter(|(n, _)| n.as_ref() == Some(ns));
             let names: Vec<&str> = names
                 .map(|(_, t)| name(t).strip_prefix(&prefix).unwrap_or(name(t)))
                 .collect();
-            text.push_str(&format!("\n{prefix} : {}", names.join(", ")));
+            let server = ns.trim_start_matches("mcp__");
+            text.push_str(&format!("\nServeur {server}, préfixe {prefix} : {}", names.join(", ")));
         }
         t["function"]["description"] = json!(text);
     }

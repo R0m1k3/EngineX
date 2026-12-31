@@ -24,8 +24,10 @@ vérification décrite dans `.enginex/verify.toml` (ou une recette détectée) e
 ou adapte les tests du code que tu modifies et lance-les avant de dire que c'est fini. Tu peux créer ou \
 modifier `.enginex/verify.toml` (format : [[step]] name, run, timeout). Gros \
 programme : découpe-le en plusieurs fichiers de 400 lignes au plus (HTML, CSS, un module JS par fonction…), et \
-écris chaque fichier EN ENTIER en une seule commande. Ne rédige jamais le code ni le contenu d'un fichier dans \
-ta réflexion : réfléchis au plan en quelques lignes, puis écris les fichiers avec tes outils. Ne relis pas un fichier que tu viens d'écrire ; pour en \
+écris chaque fichier EN ENTIER en une seule commande. Pour changer une partie d'un fichier existant, ne le \
+réécris pas : `apply_patch` est une commande du terminal, à lancer avec exec_command \
+(`apply_patch <<'PATCH'`). Ne rédige jamais le code ni le contenu d'un fichier dans \
+ta réflexion : écris-le directement avec tes outils. Ne relis pas un fichier que tu viens d'écrire ; pour en \
 vérifier une partie, utilise wc -l, grep -n ou sed -n 'a,bp' par tranches de 200 lignes. Dans le fil, EngineX \
 résume les écritures passées (`enginex_resume`) : le fichier est bien écrit en entier, ne le réécris pas et ne \
 recopie jamais ce résumé. Un message sans appel d'outil termine ton tour : quand tu annonces une action, lance-la \
@@ -265,7 +267,7 @@ pub enum VerifyEnd {
 pub const APP_CHECK_KEY: &str = "verify.app_check";
 
 /// Consigne ajoutée aux instructions du fil quand le navigateur est là.
-pub const APP_INSTRUCTIONS: &str = "App ou site web : essaie-la toi-même avant de dire que c'est fini. 1) Lance-la en tâche de fond dans la sandbox (`npm run dev`, ou `python3 -m http.server 8000` pour des fichiers statiques) ; elle reste lancée d'un tour à l'autre. 2) Ouvre-la avec mcp__enginex__browser_open sur http://localhost:<port> : tu reçois ses éléments numérotés, son texte visible, les erreurs de la console et, si tu vois les images, une capture. 3) Utilise-la comme Michael le ferait : browser_click, browser_type, browser_key sur ce que tu viens de coder, et browser_screenshot pour juger le rendu. 4) Corrige ce qui ne marche pas ou s'affiche mal, puis recontrôle. Termine en disant ce que tu as essayé et ce que tu as vu.";
+pub const APP_INSTRUCTIONS: &str = "App ou site web : essaie-la toi-même avant de dire que c'est fini. 1) Lance-la dans la sandbox, seule dans sa commande et sans `&` ni nohup (`npm run dev`, ou `python3 -m http.server 8000` pour des fichiers statiques) : exec_command te rend la main (yield_time_ms 2000 suffit) et elle reste lancée d'un tour à l'autre. Avec `&`, elle s'arrête en même temps que la commande. 2) Ouvre-la avec mcp__enginex__browser_open sur http://localhost:<port> : tu reçois ses éléments numérotés, son texte visible, les erreurs de la console et, si tu vois les images, une capture. 3) Utilise-la comme Michael le ferait : browser_click, browser_type, browser_key sur ce que tu viens de coder, et browser_screenshot, si tu as cet outil, pour juger le rendu. 4) Corrige ce qui ne marche pas ou s'affiche mal, puis recontrôle. Termine en disant ce que tu as essayé et ce que tu as vu.";
 
 const UI_EXT: [&str; 18] = [
     "html", "htm", "css", "scss", "sass", "less", "jsx", "tsx", "vue", "svelte", "astro", "php", "ejs", "hbs", "pug",
@@ -319,7 +321,7 @@ pub async fn app_check_enabled(state: &AppState) -> bool {
 /// Message du tour d'essai ; `ports` : ceux qui écoutent dans la sandbox.
 pub fn app_check_message(ports: &[u16]) -> String {
     let running = if ports.is_empty() {
-        "Rien n'écoute dans la sandbox : lance d'abord l'app en tâche de fond.".to_string()
+        "Rien n'écoute dans la sandbox : lance d'abord l'app, seule dans sa commande et sans `&`.".to_string()
     } else {
         let l: Vec<String> = ports.iter().map(u16::to_string).collect();
         format!("Ports ouverts dans la sandbox : {}.", l.join(", "))

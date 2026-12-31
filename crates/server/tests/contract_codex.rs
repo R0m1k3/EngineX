@@ -791,6 +791,22 @@ async fn bridge_heavy_server_is_described_on_demand() {
     assert!(told(&sent[2]).contains("sonde_7 lit la page 3"), "{}", told(&sent[2]));
 }
 
+/// Un serveur lancé seul dans sa commande reste en ligne pour les suivantes :
+/// c'est ce que disent les consignes (`APP_INSTRUCTIONS`).
+#[tokio::test]
+#[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
+async fn bridge_server_outlives_its_command() {
+    let b = bridge_env("server", "", false).await;
+    let sid = new_session(&b.e, "auto").await;
+    let mut ev = sse(&b.e, &format!("/api/sessions/{sid}/events")).await;
+    turn(&b.e, &sid, "Sers la page").await;
+    let t = ev.until("turn_stored", |_| true).await;
+    assert_eq!(t["turn"]["status"], "completed", "{t}");
+    let items = b.items(&sid).await;
+    let mut shown = items.iter().filter_map(|i| i["data"]["aggregatedOutput"].as_str());
+    assert!(shown.any(|o| o.contains("en ligne 200")), "{items:?}");
+}
+
 #[tokio::test]
 #[ignore = "lancé par scripts/contract-codex.sh (ENGINEX_CODEX_BIN)"]
 async fn bridge_approval() {

@@ -66,7 +66,7 @@ pub fn tools() -> Vec<Value> {
         ),
         t(
             "browser_key",
-            "Appuie sur une touche : Enter, Tab, Escape, ArrowDown, Backspace…",
+            "Appuie sur une touche : Enter, Tab, Escape, Space, ArrowDown, Backspace…, ou un caractère (w).",
             json!({"key": {"type": "string"}}),
             &["key"],
         ),

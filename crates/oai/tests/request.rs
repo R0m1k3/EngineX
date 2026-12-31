@@ -278,7 +278,11 @@ fn heavy_mcp_servers_are_announced_by_name() {
         ]
     );
     let help = t.body["tools"][2]["function"]["description"].as_str().unwrap();
-    assert!(help.starts_with("Mode d'emploi.") && help.contains("mcp__gros__ : outil_0, outil_1,"));
+    assert!(help.starts_with("Mode d'emploi.") && help.contains(", comme mcp__gros__outil_0."));
+    assert!(
+        help.contains("Serveur gros, préfixe mcp__gros__ : outil_0, outil_1,"),
+        "{help}"
+    );
     assert!(help.contains("outil_29") && !help.contains("petit"), "{help}");
     // L'appel direct reste possible, et le mode d'emploi garde tout.
     assert_eq!(
@@ -295,6 +299,23 @@ fn heavy_mcp_servers_are_announced_by_name() {
     assert!(!declared(&t).contains(&"mcp__enginex__tool_help") && t.announced.is_empty());
     let t = ask(json!([mcp("gros", 30, 400)]));
     assert_eq!(declared(&t).len(), 30);
+}
+
+/// Un modèle qui ne voit pas les images n'a pas les outils qui en rendent :
+/// NemoChonk demandait une capture à chaque contrôle, refusée à chaque fois.
+#[test]
+fn image_tools_are_for_models_that_see() {
+    let tool = |name: &str| json!({"type": "function", "name": name, "parameters": {}});
+    let own = json!({"type": "namespace", "name": "mcp__enginex",
+        "tools": [tool("browser_snapshot"), tool("browser_screenshot")]});
+    let other = json!({"type": "namespace", "name": "mcp__autre", "tools": [tool("browser_screenshot")]});
+    let body = json!({"stream": true, "input": "hi", "tools": [tool("view_image"), own, other]});
+    let ask = |vision: bool| to_chat(&req(body.clone()), &Ctx { vision, ..ctx() }).unwrap();
+    assert_eq!(
+        declared(&ask(false)),
+        ["mcp__enginex__browser_snapshot", "mcp__autre__browser_screenshot"]
+    );
+    assert_eq!(declared(&ask(true)).len(), 4);
 }
 
 /// llama.cpp n'écrit que des appels aux outils déclarés : ceux que `tool_help` a
