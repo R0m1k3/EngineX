@@ -476,6 +476,7 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
         trusted_proxies: Vec::new(),
         models_dir: dir.path().join("models"),
         stores_dir: dir.path().join("stores"),
+        backups_dir: dir.path().join("backups"),
         llama_port: free_port(),
         registry,
         hf_base: hf,
@@ -520,7 +521,13 @@ pub async fn env_cfg(fake_env: &str, tweak: impl FnOnce(&mut Config)) -> Env {
 pub async fn next_version(e: &Env) -> Env {
     let mut config = e.state.config().clone();
     config.engine = Some(e.state.supervisor().handoff().await.expect("moteur prêt"));
-    let state = AppState::new(config.clone(), db::open(&config.data_dir).await.unwrap());
+    reopen(e, config).await
+}
+
+/// Un autre EngineX sur les données de `config`, avec la connexion de `e`.
+pub async fn reopen(e: &Env, config: Config) -> Env {
+    let pool = db::open(&config.data_dir).await.unwrap();
+    let state = AppState::new(config, pool);
     state.start_background().await.unwrap();
     let from = MockConnectInfo(SocketAddr::from(([10, 0, 0, 1], 1234)));
     Env {

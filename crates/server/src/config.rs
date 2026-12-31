@@ -195,6 +195,8 @@ pub struct Config {
     /// Dossier dont chaque sous-dossier est un emplacement de modèles de plus
     /// (`ENGINEX_STORES`, ex. `/stores/ssd` monté depuis un SSD).
     pub stores_dir: PathBuf,
+    /// Dossier des sauvegardes s'il est monté (`ENGINEX_BACKUPS`), sinon `<data>/backups`.
+    pub backups_dir: PathBuf,
     /// Port local de llama-server (127.0.0.1 seulement).
     pub llama_port: u16,
     pub registry: String,
@@ -290,6 +292,7 @@ impl Config {
             trusted_proxies,
             models_dir: var("ENGINEX_MODELS", "/models").into(),
             stores_dir: var("ENGINEX_STORES", "/stores").into(),
+            backups_dir: var("ENGINEX_BACKUPS", "/backups").into(),
             llama_port: port
                 .parse()
                 .map_err(|e| anyhow::anyhow!("ENGINEX_LLAMA_PORT invalide ({port}) : {e}"))?,

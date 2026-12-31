@@ -8,6 +8,7 @@ pub mod appupdate;
 pub mod attachments;
 pub mod auth;
 pub mod autoupdate;
+pub mod backup;
 pub mod bench;
 pub mod blackbox;
 pub mod board;
@@ -170,6 +171,7 @@ pub fn app(state: AppState) -> Router {
         .route("/api/api-keys/{id}", delete(api_keys::delete))
         .route("/api/codex-config", get(codex_config::codex_config))
         .route("/api/vault", get(vault::list).put(vault::put))
+        .route("/api/backups", get(backup::list).post(backup::create))
         .route("/api/vault/{id}", delete(vault::delete))
         .route("/api/mcp-servers", get(mcp_servers::list).post(mcp_servers::create))
         .route(

@@ -6,12 +6,14 @@
   import Plug from '@lucide/svelte/icons/plug';
   import Palette from '@lucide/svelte/icons/palette';
   import Blocks from '@lucide/svelte/icons/blocks';
+  import Archive from '@lucide/svelte/icons/archive';
   import ChevronRight from '@lucide/svelte/icons/chevron-right';
   import Icon from '../lib/ui/Icon.svelte';
   import Page from '../lib/ui/Page.svelte';
   import Engine from './settings/Engine.svelte';
   import Api from './settings/Api.svelte';
   import Vault from './settings/Vault.svelte';
+  import Backup from './settings/Backup.svelte';
   import Mcp from './settings/Mcp.svelte';
   import Sessions from './settings/Sessions.svelte';
   import Skills from './settings/Skills.svelte';
@@ -24,6 +26,7 @@
     { id: 'skills', label: 'Compétences', text: 'Consignes réutilisables par EX', icon: Sparkles },
     { id: 'mcp', label: 'Outils MCP', text: 'Services externes accessibles à EX', icon: Blocks },
     { id: 'vault', label: 'Coffre', text: 'Clés fournies aux sessions', icon: KeyRound },
+    { id: 'backup', label: 'Sauvegardes', text: 'Copie quotidienne et remise en place', icon: Archive },
     { id: 'api', label: 'API', text: 'Clés d’API et configuration d’EX', icon: Plug },
     { id: 'appearance', label: 'Préférences', text: 'Page d’ouverture, thème et texte', icon: Palette },
   ];
@@ -52,7 +55,7 @@
     <header class="ch">
       <h2 id="settings-title">{current.label}</h2>
     </header>
-    {#if tab === 'api'}<Api />{:else if tab === 'mcp'}<Mcp />{:else if tab === 'vault'}<Vault />{:else if tab === 'sessions'}<Sessions />{:else if tab === 'skills'}<Skills />{:else if tab === 'appearance'}<Appearance />{:else}<Engine />{/if}
+    {#if tab === 'api'}<Api />{:else if tab === 'mcp'}<Mcp />{:else if tab === 'vault'}<Vault />{:else if tab === 'backup'}<Backup />{:else if tab === 'sessions'}<Sessions />{:else if tab === 'skills'}<Skills />{:else if tab === 'appearance'}<Appearance />{:else}<Engine />{/if}
   </section>
 </div>
 </Page>

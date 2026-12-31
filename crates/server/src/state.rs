@@ -120,6 +120,7 @@ pub(crate) struct Inner {
     /// Hubs des sessions ouvertes depuis le démarrage.
     pub hubs: Mutex<HashMap<String, Arc<crate::bridge::Hub>>>,
     pub(crate) deletions: Mutex<HashMap<String, crate::deletions::Deletion>>,
+    pub(crate) backups: crate::backup::Backups,
     /// Un verrou par dossier de travail (instantanés, retours arrière).
     pub folder_locks: crate::snapshots::FolderLocks,
     /// Toute écriture de la mémoire passe par ce verrou (`memory::update`).
@@ -211,6 +212,7 @@ impl AppState {
             mcp_starts: Default::default(),
             hubs: Mutex::new(HashMap::new()),
             deletions: Default::default(),
+            backups: Default::default(),
             folder_locks: Default::default(),
             memory_lock: tokio::sync::Mutex::new(()),
             board_lock: tokio::sync::Mutex::new(()),
@@ -339,6 +341,7 @@ impl AppState {
         if self.config().timings.auto_loop {
             tokio::spawn(crate::autoupdate::run(self.clone()));
             tokio::spawn(crate::appupdate::run(self.clone()));
+            tokio::spawn(crate::backup::watch(self.clone()));
         }
         Ok(())
     }

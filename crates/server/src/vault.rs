@@ -49,7 +49,7 @@ fn write_key(path: &Path) -> anyhow::Result<[u8; 32]> {
     Ok(key)
 }
 
-fn read_key(path: &Path) -> Option<[u8; 32]> {
+pub(crate) fn read_key(path: &Path) -> Option<[u8; 32]> {
     std::fs::read(path).ok()?.try_into().ok()
 }
 

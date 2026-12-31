@@ -923,6 +923,19 @@ export interface Attachment {
   height: number;
 }
 
+/** Sauvegardes quotidiennes ; `outside` : hors du volume de données, `problem` : dossier monté inutilisable. */
+export interface Backups {
+  dir: string;
+  outside: boolean;
+  problem: string | null;
+  kept: number;
+  items: { name: string; bytes: number; at: number }[];
+  last_error: string | null;
+}
+
+export const backups = () => request<Backups>('GET', '/api/backups');
+export const backupNow = () => request<Backups>('POST', '/api/backups');
+
 export interface Secret {
   id: number;
   scope: string;

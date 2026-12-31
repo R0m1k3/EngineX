@@ -319,8 +319,8 @@ suit pas les liens symboliques. L'onglet **Git** valide, pousse et ouvre une pul
 ### Secrets
 
 Paramètres → Clés enregistre des secrets, pour tous les projets ou pour un seul. Chacun devient une variable
-d'environnement dans les sandboxes. Les valeurs sont chiffrées avec `/data/master.key` : sauvegardez ce fichier avec le
-volume, car sans lui les secrets sont illisibles. EngineX remplace les valeurs par `***` dans l'historique et dans ce
+d'environnement dans les sandboxes. Les valeurs sont chiffrées avec `/data/master.key` : sans ce fichier les secrets sont
+illisibles, la [sauvegarde quotidienne](#sauvegarde) le garde avec eux. EngineX remplace les valeurs par `***` dans l'historique et dans ce
 qu'il envoie au modèle. Une commande lancée dans la sandbox peut quand même les lire et les envoyer ailleurs, donc ne
 donnez que des jetons aux droits limités. Les valeurs de moins de 6 caractères ne sont pas masquées. Une sandbox déjà démarrée garde ses variables jusqu'à
 son arrêt : un secret ajouté, modifié ou supprimé compte au démarrage suivant.
@@ -523,6 +523,42 @@ jour automatique est active par défaut et s'applique quand aucun tour ne tourne
 Variables : `ENGINEX_APP_REPO` (dépôt des releases, défaut `R0m1k3/EngineX`) et `ENGINEX_LAUNCHER` (binaire de
 l'image, défaut `/usr/local/bin/enginex`).
 
+## Sauvegarde
+
+EngineX garde une copie par jour de ce qui ne se retrouve pas, dans une archive `enginex-AAAA-MM-JJ.tar.gz` : la base
+(conversations, réglages, secrets chiffrés), la clé du coffre, la mémoire, les compétences et les tâches. Les 14
+dernières sont gardées. Un échec est signalé dans les notifications. **Paramètres → Sauvegardes** montre les archives
+et permet d'en faire une tout de suite.
+
+N'y sont pas : les modèles, les moteurs, les pièces jointes et les fichiers des projets. Poussez vos projets sur Git, ou
+sauvegardez aussi `/data/workspace`.
+
+**Sur un autre disque.** Sans réglage, les archives restent dans `/data/backups`, sur le même volume que les données.
+Montez plutôt un dossier d'un autre disque sur `/backups`, inscriptible par l'uid 1000 :
+
+```sh
+mkdir -p /mnt/user/backups/enginex && chown 1000:1000 /mnt/user/backups/enginex
+```
+
+puis ajoutez `/mnt/user/backups/enginex:/backups` aux volumes du service `enginex` et redéployez.
+
+Chaque archive contient vos secrets **et** la clé qui les ouvre : traitez-la comme un mot de passe. Elle n'est lisible que
+par l'uid d'EngineX et ne se télécharge pas depuis l'interface.
+
+**Remettre une archive en place**, depuis le terminal de l'hôte :
+
+```sh
+docker stop enginex
+docker pull ghcr.io/r0m1k3/enginex:latest
+docker run --rm --volumes-from enginex ghcr.io/r0m1k3/enginex:latest restore /backups/enginex-2026-12-31.tar.gz
+docker start enginex
+```
+
+Sans nom d'archive, `restore` montre celles qu'il trouve. Ce qui était en place n'est pas effacé : la commande le range
+dans `/data/before-restore-…`, à supprimer une fois que tout va bien. Une archive abîmée ne change rien. Si votre stack
+a un `user:`, ajoutez-le (`docker run --user 99:100 …`). Après la perte complète du serveur, déployez d'abord la stack
+avec le dossier monté, puis lancez les mêmes commandes.
+
 ## Accès depuis l'extérieur
 
 EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors du réseau local, passez par un VPN
@@ -543,6 +579,7 @@ EngineX ne fait pas de HTTPS. Sur le réseau local, l'accès direct suffit. Hors
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `ENGINEX_DATA` | `/data` | base SQLite (`enginex.db`), clé du coffre (`master.key`), dossiers des topics et des sessions |
+| `ENGINEX_BACKUPS` | `/backups` | dossier des sauvegardes quotidiennes s'il est monté, sinon `<data>/backups` |
 | `ENGINEX_TRUSTED_PROXIES` | vide | adresses du reverse proxy (`a.b.c.d`, `a.b.c.d/n`, séparées par des virgules) dont `X-Forwarded-For/Proto/Host` sont lus |
 | `ENGINEX_TRUST_PROXY` | `false` | ancien réglage : `true` croit `X-Forwarded-*` de toute adresse privée (préférez `ENGINEX_TRUSTED_PROXIES`) |
 | `ENGINEX_LLAMA_BIN` | absent | impose le binaire llama-server (tests, dépannage) ; absent : moteur choisi dans Paramètres → Moteur, sinon `/app/llama-server` |

@@ -2,7 +2,10 @@
 
 use std::{path::Path, str::FromStr, time::Duration};
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{
+    Connection, SqliteConnection,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous},
+};
 
 pub async fn open(data_dir: &Path) -> anyhow::Result<SqlitePool> {
     let url = format!("sqlite://{}", data_dir.join("enginex.db").display());
@@ -113,7 +116,6 @@ async fn backup_before_pending(
 }
 
 pub(crate) async fn backup(pool: &SqlitePool, dest: &Path) -> anyhow::Result<()> {
-    use sqlx::Connection;
     let dir = dest
         .parent()
         .ok_or_else(|| anyhow::anyhow!("dossier de sauvegarde absent"))?;
@@ -125,13 +127,38 @@ pub(crate) async fn backup(pool: &SqlitePool, dest: &Path) -> anyhow::Result<()>
         .bind(tmp.display().to_string())
         .execute(pool)
         .await?;
-    let mut copy =
-        sqlx::SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&tmp).read_only(true)).await?;
-    let checks: Vec<String> = sqlx::query_scalar("PRAGMA quick_check").fetch_all(&mut copy).await?;
-    copy.close().await?;
-    anyhow::ensure!(checks == ["ok"], "copie SQLite invalide");
+    check(&tmp).await?;
     std::fs::File::open(&tmp)?.sync_all()?;
     tmp.persist(dest)?;
     std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// La base `file` s'ouvre et ses pages se tiennent.
+pub(crate) async fn check(file: &Path) -> anyhow::Result<()> {
+    let mut copy = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(file).read_only(true)).await?;
+    let checks: Vec<String> = sqlx::query_scalar("PRAGMA quick_check").fetch_all(&mut copy).await?;
+    copy.close().await?;
+    anyhow::ensure!(checks == ["ok"], "copie SQLite invalide");
+    Ok(())
+}
+
+/// Vérifie qu'EngineX est arrêté : sortir du mode WAL exige d'être seul sur la base, et la
+/// laisse complète dans un seul fichier. Une base abîmée passe, puisqu'on la remplace.
+pub(crate) async fn release(file: &Path) -> anyhow::Result<()> {
+    if !file.exists() {
+        return Ok(());
+    }
+    let alone = SqliteConnectOptions::new()
+        .filename(file)
+        .journal_mode(SqliteJournalMode::Delete)
+        .busy_timeout(Duration::from_secs(2));
+    match SqliteConnection::connect_with(&alone).await {
+        Ok(c) => c.close().await?,
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("5") => {
+            anyhow::bail!("Arrêtez EngineX d'abord : il se sert de {}", file.display())
+        }
+        Err(e) => tracing::warn!("{} : {e}", file.display()),
+    }
     Ok(())
 }

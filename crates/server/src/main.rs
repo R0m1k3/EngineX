@@ -1,9 +1,9 @@
-//! `enginex serve` (par défaut), `enginex reset-password` ou `enginex dockergate`
-//! (relais filtrant devant le socket Docker, service à part de la stack).
+//! `enginex serve` (par défaut), `enginex reset-password`, `enginex restore <archive>` ou
+//! `enginex dockergate` (relais filtrant devant le socket Docker, service à part de la stack).
 
 use std::{net::SocketAddr, os::unix::process::CommandExt, path::Path, time::Duration};
 
-use enginex_server::{AppState, Config, app, auth, config::KEPT_ENGINE, db};
+use enginex_server::{AppState, Config, app, auth, backup, config::KEPT_ENGINE, db};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -25,8 +25,9 @@ async fn main() -> anyhow::Result<()> {
     match cmd.as_str() {
         "serve" => serve().await,
         "reset-password" => reset_password().await,
+        "restore" => restore(std::env::args().nth(2)).await,
         "dockergate" => enginex_dockergate::serve(enginex_dockergate::Config::from_env()?).await,
-        other => anyhow::bail!("commande inconnue : {other} (serve | reset-password | dockergate)"),
+        other => anyhow::bail!("commande inconnue : {other} (serve | reset-password | restore | dockergate)"),
     }
 }
 
@@ -246,5 +247,22 @@ async fn reset_password() -> anyhow::Result<()> {
     println!(
         "Mot de passe effacé. Ouvrez EngineX : un nouveau code de configuration est écrit dans les logs (docker logs enginex)."
     );
+    Ok(())
+}
+
+/// Remet une sauvegarde en place, EngineX arrêté ; sans nom, montre celles qu'il y a.
+async fn restore(archive: Option<String>) -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+    let Some(archive) = archive else {
+        for a in backup::found(&config) {
+            println!("{}", a.display());
+        }
+        anyhow::bail!("indiquez une sauvegarde : enginex restore <fichier>");
+    };
+    let aside = backup::restore(&config.data_dir, Path::new(&archive)).await?;
+    println!("Sauvegarde remise en place. Démarrez EngineX.");
+    if let Some(dir) = aside {
+        println!("Les données d'avant sont dans {}.", dir.display());
+    }
     Ok(())
 }

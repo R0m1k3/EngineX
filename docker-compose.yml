@@ -51,6 +51,9 @@ services:
       # Emplacement de plus, sur un SSD (chargement plus rapide), choisi dans
       # Modèles → Locaux → Emplacements. Chemin direct du disque ou du pool :
       # - /mnt/cache_app/enginex-models:/stores/ssd
+      # Sauvegardes quotidiennes sur un autre disque que les données (dossier à
+      # l'uid 1000) ; sans lui elles restent dans /data/backups (voir README).
+      # - /mnt/user/backups/enginex:/backups
     deploy:
       resources:
         reservations:

@@ -41,6 +41,7 @@ async fn env_proxies(proxies: &str) -> Env {
         trusted_proxies,
         models_dir: dir.path().join("models"),
         stores_dir: dir.path().join("stores"),
+        backups_dir: "/nonexistent/backups".into(),
         llama_port: 0,
         registry: "http://127.0.0.1:9".into(),
         hf_base: "http://127.0.0.1:9".into(),

@@ -11,6 +11,7 @@
   import { toast } from '../../lib/ui/toast.svelte';
   import Section from './Section.svelte';
   import Note from './Note.svelte';
+  import Snip from './Snip.svelte';
   import {
     apiKeys, createApiKey, deleteApiKey, codexConfig, message, ApiError,
     type ApiKey, type CodexConfig,
@@ -24,7 +25,7 @@
   let admin = $state(false);
   // Valeur de la clé créée : montrée une seule fois.
   let created = $state<{ name: string; key: string } | null>(null);
-  let copied = $state('');
+  let copied = $state(false);
 
   async function load() {
     try {
@@ -74,13 +75,12 @@
     }
   }
 
-  async function copy(text: string, what: string) {
+  async function copy(text: string) {
     try {
       await navigator.clipboard.writeText(text);
-      copied = what;
-      setTimeout(() => (copied = ''), 2000);
+      copied = true;
+      setTimeout(() => (copied = false), 2000);
     } catch {
-      copied = '';
       error = 'Copie refusée par le navigateur : sélectionnez le texte à la main.';
     }
   }
@@ -107,7 +107,7 @@
       <p>Clé « {created.name} » : copiez-la maintenant, elle ne sera plus affichée.</p>
       <code class="secret">{created.key}</code>
       <div class="acts">
-        <Button icon={copied === 'key' ? Check : Copy} onclick={() => created && copy(created.key, 'key')}>{copied === 'key' ? 'Copiée' : 'Copier'}</Button>
+        <Button icon={copied ? Check : Copy} onclick={() => created && copy(created.key)}>{copied ? 'Copiée' : 'Copier'}</Button>
         <Button variant="ghost" onclick={() => (created = null)}>Masquer</Button>
       </div>
     </div>
@@ -133,20 +133,8 @@
   {#if config}
     {@const cfg = config}
     <p class="hint">À mettre dans <code>~/.codex/config.toml</code>. La clé se lit dans la variable <code>{cfg.env_key}</code>.</p>
-    <div class="snip">
-      <div class="snip-h">
-        <span class="mono">config.toml</span>
-        <Button size="sm" variant="ghost" icon={copied === 'toml' ? Check : Copy} onclick={() => copy(cfg.toml, 'toml')}>{copied === 'toml' ? 'Copié' : 'Copier'}</Button>
-      </div>
-      <pre>{cfg.toml}</pre>
-    </div>
-    <div class="snip">
-      <div class="snip-h">
-        <span class="mono">shell</span>
-        <Button size="sm" variant="ghost" icon={copied === 'env' ? Check : Copy} onclick={() => copy(envLine, 'env')}>{copied === 'env' ? 'Copié' : 'Copier'}</Button>
-      </div>
-      <pre>{envLine}</pre>
-    </div>
+    <Snip title="config.toml" text={cfg.toml} />
+    <Snip title="shell" text={envLine} />
   {:else if configError}
     <p class="hint">{configError}</p>
   {/if}
@@ -176,9 +164,6 @@
   .rmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .rname { font-weight: 600; }
   .rmeta { color: var(--muted); font-size: var(--fs-sm); }
-  .snip { border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
-  .snip-h { display: flex; align-items: center; justify-content: space-between; height: 36px; padding: 0 var(--s1) 0 var(--s3); background: var(--panel); border-bottom: 1px solid var(--line); color: var(--muted); }
-  .snip pre { margin: 0; padding: var(--s3); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; line-height: 1.6; }
   @media (max-width: 767px) {
     .err { padding: var(--s4) var(--s4) 0; }
     .newkey { flex-direction: column; align-items: stretch; }

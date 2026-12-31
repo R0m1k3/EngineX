@@ -83,7 +83,7 @@
     {#if locked}
       <Note tone="danger">
         Coffre verrouillé : le fichier <code>/data/master.key</code> manque ou ne correspond pas aux secrets enregistrés.
-        Restaurez-le depuis une sauvegarde, ou supprimez les secrets pour repartir de zéro.
+        Restaurez-le depuis <a href="#settings/backup">une sauvegarde</a>, ou supprimez les secrets pour repartir de zéro.
       </Note>
     {/if}
     {#if error}<Note tone="danger">{error}</Note>{/if}

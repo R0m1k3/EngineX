@@ -594,7 +594,7 @@ fn remove_at(dirfd: &OwnedFd, name: &CString, depth: usize) -> std::io::Result<(
 }
 
 /// Noms d'un dossier ouvert (sans `.` ni `..`), `.git` compris.
-fn names_in(fd: &OwnedFd) -> std::io::Result<Vec<CString>> {
+pub(crate) fn names_in(fd: &OwnedFd) -> std::io::Result<Vec<CString>> {
     // SAFETY: dup d'un descripteur valide.
     let dup = unsafe { libc::dup(fd.as_raw_fd()) };
     if dup < 0 {
