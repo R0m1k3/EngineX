@@ -8,13 +8,16 @@
   import Skeleton from '../../lib/ui/Skeleton.svelte';
   import { confirmDialog } from '../../lib/ui/dialog.svelte';
   import { toast } from '../../lib/ui/toast.svelte';
+  import Diff from '../git/Diff.svelte';
   import { screen } from './phone.svelte';
 
-  let { sessionId, turnId, changes, canUndo }: {
+  let { sessionId, turnId, changes, canUndo, comment }: {
     sessionId: string;
     turnId: string;
     changes: Changes;
     canUndo: boolean;
+    /** Commentaire sur des lignes, à joindre au prochain message. */
+    comment: (text: string) => void;
   } = $props();
 
   let open = $state<Record<string, { diff: string; truncated: boolean; binary: boolean } | 'loading' | string>>({});
@@ -66,12 +69,9 @@
     }
   }
 
-  // Lignes du diff colorées par leur premier caractère.
   const total = $derived(
     changes.files.reduce((a, f) => ({ add: a.add + (f.added ?? 0), del: a.del + (f.deleted ?? 0) }), { add: 0, del: 0 }),
   );
-  const lines = (d: string) =>
-    d.split('\n').map((l) => ({ l, c: l.startsWith('+++') || l.startsWith('---') ? 'h' : l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : l.startsWith('@@') ? 'h' : '' }));
 </script>
 
 <details class="changes">
@@ -96,10 +96,7 @@
         {:else if typeof d === 'string'}<p class="error small pad">{d}</p>
         {:else if d}
           {#if d.binary}<p class="faint small pad">Fichier binaire : pas de diff.</p>
-          {:else}
-            <pre class="diff">{#each lines(d.diff) as { l, c }}<span class={c}>{l}</span>{'\n'}{/each}</pre>
-            {#if d.truncated}<p class="faint small pad">Diff tronqué (512 Kio).</p>{/if}
-          {/if}
+          {:else}<div class="diff"><Diff diff={d.diff} truncated={d.truncated} path={f.path} {comment} /></div>{/if}
         {/if}
       </li>
     {/each}
@@ -129,11 +126,7 @@
   .plus { color: var(--add-fg); }
   .minus { color: var(--del-fg); }
   .pad { margin: 0; padding: var(--s2) var(--s3); }
-  .diff { margin: 0; max-height: 420px; overflow: auto; padding: var(--s1) 0; background: var(--bg); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); line-height: 1.6; }
-  .diff span { display: inline-block; min-width: 100%; padding: 0 var(--s3); }
-  .add { background: var(--add-bg); color: var(--add-fg); }
-  .del { background: var(--del-bg); color: var(--del-fg); }
-  .h { color: var(--faint); }
+  .diff { max-height: 420px; overflow: auto; padding: var(--s1) 0; background: var(--bg); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   @media (max-width: 767px) {
     summary, .line { min-height: var(--touch); }
   }

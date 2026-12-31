@@ -268,6 +268,9 @@ dépôt imbriqué) ne s'exécute sur le serveur.
 - Sous chaque tour qui a changé des fichiers, le bloc **Modifications** liste les fichiers (ajouté, modifié,
   supprimé, lignes +/-) ; un clic ouvre le diff. **Annuler ce fichier** le remet dans son état d'avant le tour ; s'il
   a encore changé depuis, EngineX demande confirmation.
+- Dans ce diff, cliquez sur le numéro d'une ligne pour la commenter, puis sur un autre numéro pour en prendre plusieurs.
+  Chaque commentaire s'ajoute à votre message avec le fichier, les lignes et leur texte : écrivez-en autant qu'il faut,
+  puis envoyez le tout.
 - **Revenir avant ce message** (sous un de vos messages) remet les fichiers dans leur état d'avant ce message. Avec
   « Fichiers et conversation », ce message et les suivants disparaissent du fil, chez EngineX et chez Codex, et le
   texte revient dans la zone de saisie. Avec « Fichiers seulement », la conversation reste et une note prévient Codex

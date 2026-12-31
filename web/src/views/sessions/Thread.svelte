@@ -836,7 +836,8 @@
         {/if}
         {#if end}
           {#if end.changes?.files.length}
-            <Changes sessionId={id} turnId={end.id} changes={end.changes} canUndo={!!end.has_snapshot && !!end.has_post && !live} />
+            <Changes sessionId={id} turnId={end.id} changes={end.changes} canUndo={!!end.has_snapshot && !!end.has_post && !live}
+              comment={(t) => (draft = draft.trim() ? `${draft.trimEnd()}\n\n${t}` : t)} />
           {/if}
           {#if end.verifications?.length}
             <Verify checks={end.verifications} green={green === end.id}
