@@ -1076,8 +1076,8 @@ fn harness_limits(req: &mut Value, effort: &str, t: enginex_oai::Think, p: &Acti
 }
 
 /// Durée d'une réponse de `/v1/chat/completions`, réflexion comprise : de quoi
-/// remplir le contexte avec un modèle lent.
-const ANSWER_LIMIT: Duration = Duration::from_secs(2400);
+/// remplir un contexte de 65 536 jetons à 20 jetons/s.
+const ANSWER_LIMIT: Duration = Duration::from_secs(3600);
 
 pub async fn chat_completions(
     State(state): State<AppState>,

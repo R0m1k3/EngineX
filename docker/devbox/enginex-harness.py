@@ -8,9 +8,9 @@ from importlib.metadata import version
 
 events = []
 live = False
-# Plus long que la limite du relais d'EngineX (40 min) : sans flux, une longue
+# Plus long que la limite du relais d'EngineX (une heure) : sans flux, une longue
 # réflexion ressemble à une panne, et les SDK abandonnent après 5 ou 10 minutes.
-PATIENCE = 3600
+PATIENCE = 4200
 
 
 def emit(event):

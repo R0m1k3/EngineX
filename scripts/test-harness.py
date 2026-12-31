@@ -161,12 +161,12 @@ def converse(python, answers, name="mini-swe-agent", **payload):
 
 
 def check_patience(python, name):
-    """Le SDK annonce son délai : c'est à EngineX d'arrêter une réponse, qui peut durer 40 minutes."""
+    """Le SDK annonce son délai : c'est à EngineX d'arrêter une réponse, qui peut durer une heure."""
     tool = bash("true") if name == "mini-swe-agent" else dict(tool="terminal", args={"command": "true"})
     end = dict(text="Fini.") if name == "mini-swe-agent" else dict(tool="finish", args={"message": "Fini."})
     _, done, seen = converse(python, [tool, end], name)
     waits = [float(r["patience"]) for r in seen]
-    assert done["answer"] == "Fini." and len(waits) == 2 and min(waits) > 2400, (name, waits)
+    assert done["answer"] == "Fini." and len(waits) == 2 and min(waits) > 3600, (name, waits)
 
 
 def check_session(python):
