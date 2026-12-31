@@ -1,9 +1,10 @@
 //! Tête de chaque conversation (ses outils), gardée pour sa demande de résumé.
 //!
-//! Codex demande ses résumés sans les outils. QEngine les écrit en tête du
-//! texte : sans eux, plus rien ne correspond au cache et toute la conversation
-//! est relue, 30 s à 49 000 jetons, un résumé toutes les huit minutes. EngineX
-//! les remet dans la demande, avec l'interdiction de les appeler.
+//! Codex demande ses résumés sans les outils. QEngine et le gabarit de presque
+//! tous les modèles les écrivent en tête du texte : sans eux, plus rien ne
+//! correspond au cache et toute la conversation est relue, 30 s à 49 000 jetons,
+//! un résumé toutes les huit minutes. EngineX les remet dans la demande, avec
+//! l'interdiction de les appeler.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -76,6 +77,42 @@ impl Heads {
         }
         h.tools.clone()
     }
+}
+
+/// Un vrai résumé est plus long ; « je n'ai pas accès aux outils », non.
+const SHORTEST: usize = 200;
+
+/// Débuts d'un appel d'outil écrit dans le texte, selon les modèles.
+const CALLS: [&str; 8] = [
+    "<tool_call",
+    "<function",
+    "<invoke",
+    "<atem:",
+    "<|tool",
+    "<｜tool",
+    "<｜DSML",
+    "[TOOL_CALLS]",
+];
+
+/// Ce qui empêche de prendre la réponse `chunks` pour un résumé, s'il y a lieu.
+pub fn summary_fault(chunks: &[Value], done: bool) -> Option<&'static str> {
+    let deltas = || chunks.iter().filter_map(|c| c.pointer("/choices/0/delta"));
+    if chunks.iter().any(|c| c.get("error").is_some()) {
+        return Some("une réponse illisible");
+    }
+    if deltas().any(|d| d["tool_calls"].as_array().is_some_and(|t| !t.is_empty())) {
+        return Some("un appel d'outil");
+    }
+    if !done {
+        return Some("une réponse coupée");
+    }
+    let text: String = deltas().filter_map(|d| d["content"].as_str()).collect();
+    let text = text.trim();
+    let start: String = text.chars().take(2 * SHORTEST).collect();
+    if CALLS.iter().any(|c| start.contains(c)) {
+        return Some("un appel d'outil");
+    }
+    (text.chars().count() < SHORTEST).then_some("une réponse trop courte")
 }
 
 #[cfg(test)]

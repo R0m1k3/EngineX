@@ -66,7 +66,7 @@ next LLM can continue without repeating searches, reads, or browser actions.
 
 Files are on disk and intact. The next LLM must NOT rewrite a file marked COMPLETE; it may inspect it in \
 slices (wc -l, grep -n, sed -n 'a,bp') and continue a PARTIAL file from its last section. Be concise and \
-structured.";
+structured. Reply with the summary only, without calling any tool.";
 
 /// Outils et compétences de Codex inutiles sur un llama-server à une file :
 /// sous-agents (`multi_agent`, ~3 100 jetons d'outils), objectifs (`goals`,

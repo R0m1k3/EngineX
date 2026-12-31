@@ -732,6 +732,57 @@ fn idle_cfg(c: &mut enginex_server::config::Config) {
     c.timings.sandbox.idle_override = Some(Duration::from_millis(400));
 }
 
+/// Muse écrit le niveau de réflexion en tête : une note de mémoire à un autre
+/// niveau ferait relire toute la conversation, puis encore au message suivant.
+/// Elle le garde donc, avec la réflexion courte d'une note.
+#[tokio::test]
+async fn the_memory_turn_keeps_a_level_written_in_the_head() {
+    use sha2::{Digest, Sha256};
+    let log = tempfile::tempdir().unwrap();
+    let log = log.path().join("chat.log");
+    let muse = format!(
+        "FAKE_HEAD=1 FAKE_LEVELS=low,medium,high FAKE_CHAT_LOG={}",
+        log.display()
+    );
+    let mut script = first_segment();
+    script.truncate(step_pos(&script, 0, is_expect("turn/start")));
+    script.extend(interruptible_turn(1));
+    let (e, fake) = env_sessions_cfg(&script, &muse, |_| {}).await;
+    make_active_preset(&e).await;
+    e.until("/api/engine", |v| v["tools_ok"].is_boolean()).await;
+    let sid = new_session(&e, "auto").await;
+    let r = e
+        .send("PATCH", &format!("/api/sessions/{sid}"), json!({"effort": "high"}))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let mut ev = sse(&e, &format!("/api/sessions/{sid}/events")).await;
+    let hub = enginex_server::bridge::hub(&e.state, &sid);
+    assert!(hub.start_memory_turn(&e.state));
+    ev.until("codex", |v| v["method"] == "turn/started").await;
+    assert_eq!(fake.received("turn/start")[0]["params"]["effort"], "high");
+
+    // Ce que Codex demande au modèle pendant ce tour.
+    let key = "ex_cle-interne-du-test";
+    sqlx::query("UPDATE api_keys SET hash=? WHERE name=?")
+        .bind(Sha256::digest(key.as_bytes()).to_vec())
+        .bind(format!("sandbox:{sid}"))
+        .execute(e.state.db())
+        .await
+        .unwrap();
+    let body = json!({"model": "x", "stream": true, "reasoning": {"effort": "high"}, "input": "Note l'essentiel."});
+    let req = axum::http::Request::post("/v1/responses")
+        .header("host", "enginex:8090")
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let res = tower::ServiceExt::oneshot(e.router.clone(), req).await.unwrap();
+    http_body_util::BodyExt::collect(res.into_body()).await.unwrap();
+    let sent: Value = serde_json::from_str(std::fs::read_to_string(&log).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(sent["reasoning_effort"], "high", "{sent}");
+    assert_eq!(sent["reasoning_budget_tokens"], 4096, "{sent}");
+}
+
 #[tokio::test]
 async fn idle_session_runs_a_memory_turn_then_stops() {
     let mut script = first_segment();

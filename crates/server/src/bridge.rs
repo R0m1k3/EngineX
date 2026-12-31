@@ -920,7 +920,7 @@ impl Hub {
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|p| crate::native::effort_in_head(&p.package));
+                .is_some_and(|p| v1::effort_in_head(&state, &p));
         let effort = if short {
             "low".to_string()
         } else {

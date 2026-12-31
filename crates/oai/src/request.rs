@@ -20,6 +20,7 @@ use crate::names::NameMap;
 use crate::sampling;
 use crate::types::{Input, ResponsesRequest};
 
+#[derive(Default)]
 pub struct Ctx {
     pub model_name: String,
     pub sampling: Sampling,

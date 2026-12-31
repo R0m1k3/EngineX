@@ -241,22 +241,44 @@ fn think(state: &AppState, p: &Active) -> enginex_oai::Think {
     let levels = if crate::native::is_qengine(&p.package) {
         enginex_oai::effort_mask(["low", "medium", "high"])
     } else {
-        state
-            .0
-            .probe
-            .lock()
-            .expect("sonde")
-            .as_ref()
-            .filter(|x| x.preset_id == p.id)
-            .map_or(0, |x| {
-                enginex_oai::effort_mask(x.effort_levels.iter().map(String::as_str))
-            })
+        probed(state, p, |x| {
+            enginex_oai::effort_mask(x.effort_levels.iter().map(String::as_str))
+        })
     };
     enginex_oai::Think {
         on: p.settings.reasoning == Reasoning::On,
         budget: p.settings.reasoning_budget,
         levels,
-        in_head: crate::native::effort_in_head(&p.package),
+        in_head: effort_in_head(state, p),
+    }
+}
+
+/// Relevé au chargement du modèle ; valeur par défaut si un autre est actif.
+fn probed<T: Default>(state: &AppState, p: &Active, read: impl Fn(&crate::state::EngineProbe) -> T) -> T {
+    let probe = state.0.probe.lock().expect("sonde");
+    probe
+        .as_ref()
+        .filter(|x| x.preset_id == p.id)
+        .map(read)
+        .unwrap_or_default()
+}
+
+/// Le niveau de réflexion est écrit avant la conversation : en changer la fait
+/// relire en entier.
+pub(crate) fn effort_in_head(state: &AppState, p: &Active) -> bool {
+    crate::native::effort_in_head(&p.package) || probed(state, p, |x| x.head.effort)
+}
+
+/// Réglages de la traduction pour ce preset et la demande `raw`.
+fn context(state: &AppState, p: &Active, raw: &[u8]) -> Ctx {
+    Ctx {
+        model_name: p.name.clone(),
+        sampling: p.settings.sampling.clone(),
+        vision: p.vision,
+        think: think(state, p),
+        kept_tools: kept_tools(state, p, raw),
+        window: window(state, p),
+        any_tool: crate::native::reads_any_call(&p.package),
     }
 }
 
@@ -267,7 +289,7 @@ fn window(state: &AppState, p: &Active) -> u64 {
 
 /// Outils à remettre dans une demande de résumé (voir [`crate::heads`]).
 fn kept_tools(state: &AppState, p: &Active, raw: &[u8]) -> Vec<Value> {
-    if !crate::native::bans_tool_calls(&p.package) {
+    if !crate::native::bans_tool_calls(&p.package) && !probed(state, p, |x| x.head.tools) {
         return Vec::new();
     }
     let heads = state.0.heads.lock().expect("têtes");
@@ -651,17 +673,15 @@ pub async fn responses(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    let ctx = |p: &Option<Active>| Ctx {
-        model_name: p.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
-        sampling: p.as_ref().map(|p| p.settings.sampling.clone()).unwrap_or_default(),
+    let ctx = match &preset {
+        Some(p) => context(&state, p, &body),
         // Sans preset la requête finit en 503 : ne pas refuser ses images avant.
-        vision: p.as_ref().is_none_or(|p| p.vision),
-        think: p.as_ref().map(|p| think(&state, p)).unwrap_or_default(),
-        kept_tools: p.as_ref().map(|p| kept_tools(&state, p, &body)).unwrap_or_default(),
-        window: p.as_ref().map(|p| window(&state, p)).unwrap_or_default(),
-        any_tool: p.as_ref().is_some_and(|p| crate::native::reads_any_call(&p.package)),
+        None => Ctx {
+            vision: true,
+            ..Ctx::default()
+        },
     };
-    let translated = match enginex_oai::parse_and_translate(&body, &ctx(&preset)) {
+    let translated = match enginex_oai::parse_and_translate(&body, &ctx) {
         Ok(t) => t,
         Err(e) => {
             tracing::info!("/v1/responses refusée : {} ({e})", e.code());
@@ -772,8 +792,11 @@ async fn relay_responses(
 const ABORTED: &str = "requête interrompue : le moteur change (bascule forcée)";
 
 /// Réflexion d'un résumé qui garde le niveau de sa conversation. La couper en
-/// changerait le texte ; QEngine la ferme lui-même, sans y toucher.
+/// changerait le texte ; le moteur la ferme lui-même, sans y toucher.
 const SUMMARY_BUDGET: u64 = 64;
+
+/// Fin de cette réflexion, à la place de celle du preset, qui pousse à agir.
+const SUMMARY_NOTE: &str = "\n\nI will now write the summary.\n";
 
 /// Suite de `relay_responses`, porte tenue.
 async fn relay_served(
@@ -789,31 +812,43 @@ async fn relay_served(
     }
     // Le preset a pu changer pendant l'attente : traduction refaite avec
     // l'actuel (l'échantillonnage modifié s'applique tout de suite).
-    let body = match active(state).await {
-        Ok(Some(p)) => {
-            let ctx = Ctx {
-                model_name: p.name.clone(),
-                sampling: p.settings.sampling.clone(),
-                vision: p.vision,
-                think: think(state, &p),
-                kept_tools: kept_tools(state, &p, raw),
-                window: window(state, &p),
-                any_tool: crate::native::reads_any_call(&p.package),
-            };
-            match enginex_oai::parse_and_translate(raw, &ctx) {
-                Ok(mut t) => {
-                    if !ctx.kept_tools.is_empty() {
-                        t.body["thinking_budget"] = json!(SUMMARY_BUDGET);
-                    }
-                    t.body
-                }
-                Err(e) => return send(tx, tr.fail("invalid_request_error", &e.to_string()), outcome).await,
-            }
-        }
+    let p = match active(state).await {
+        Ok(Some(p)) => p,
         Ok(None) => return send(tx, tr.fail("server_error", "aucun preset actif"), outcome).await,
         Err(e) => return send(tx, tr.fail("server_error", &e.message), outcome).await,
     };
-    log.sampling = sampling::describe(&body);
+    let mut ctx = context(state, &p, raw);
+    let mut body = match enginex_oai::parse_and_translate(raw, &ctx) {
+        Ok(t) => t.body,
+        Err(e) => return send(tx, tr.fail("invalid_request_error", &e.to_string()), outcome).await,
+    };
+    let mut again = String::new();
+    if !ctx.kept_tools.is_empty() && crate::native::bans_tool_calls(&p.package) {
+        body["thinking_budget"] = json!(SUMMARY_BUDGET);
+    } else if !ctx.kept_tools.is_empty() {
+        body["reasoning_budget_tokens"] = json!(SUMMARY_BUDGET);
+        body["reasoning_budget_message"] = json!(SUMMARY_NOTE);
+        log.sampling = sampling::describe(&body);
+        let why = match held_summary(state, tx, tr, &body, outcome).await {
+            Held::Sent(ok) => return ok,
+            Held::Redo(why) => why,
+        };
+        tracing::warn!("/v1/responses : résumé redemandé sans les outils ({why})");
+        again = format!(" · résumé redemandé après {why}");
+        ctx.kept_tools.clear();
+        body = match enginex_oai::parse_and_translate(raw, &ctx) {
+            Ok(t) => t.body,
+            Err(e) => return send(tx, tr.fail("invalid_request_error", &e.to_string()), outcome).await,
+        };
+    }
+    let note = log
+        .session
+        .as_deref()
+        .map(|sid| crate::bridge::hub(state, sid).turn_origin());
+    if ctx.think.in_head && note == Some(Some("memory")) {
+        shorten(&mut body, ctx.think.budget);
+    }
+    log.sampling = sampling::describe(&body) + &again;
     let done = match stream_llama(state, tx, tr, &body, outcome).await {
         Sent::Done(done) => done,
         s => return s.into(),
@@ -839,6 +874,50 @@ async fn relay_served(
         Sent::Done(done) => send(tx, tr.finish(done), outcome).await,
         s => s.into(),
     }
+}
+
+/// La note de mémoire garde le niveau de sa conversation, écrit en tête du texte,
+/// avec la réflexion du niveau le plus court. `budget` : celui du preset.
+fn shorten(body: &mut Value, budget: Option<u64>) {
+    let short = enginex_oai::request::effort_budget(Some("low"), budget);
+    if let Some(short) = short.filter(|_| body["reasoning_effort"] != "none") {
+        let now = body["reasoning_budget_tokens"].as_u64().unwrap_or(u64::MAX);
+        body["reasoning_budget_tokens"] = json!(now.min(short));
+    }
+}
+
+/// Résumé demandé avec les outils sous les yeux du modèle.
+enum Held {
+    /// Réponse envoyée au client (`false` : il est parti).
+    Sent(bool),
+    /// Réponse inutilisable, dont rien n'est parti, et sa raison.
+    Redo(&'static str),
+}
+
+/// llama.cpp n'empêche pas un modèle d'écrire un appel d'outil interdit. Ce
+/// résumé va remplacer toute la conversation : il n'est envoyé qu'entier et sûr.
+async fn held_summary(
+    state: &AppState,
+    tx: &Tx,
+    tr: &mut Translator,
+    body: &Value,
+    outcome: &mut Option<String>,
+) -> Held {
+    let mut chunks = Vec::new();
+    let done = match read_llama(state, tx, tr, body, outcome, Some(&mut chunks)).await {
+        Sent::Done(done) => done,
+        Sent::Refused(..) => return Held::Redo("un refus du moteur"),
+        s => return Held::Sent(s.into()),
+    };
+    if let Some(why) = crate::heads::summary_fault(&chunks, done) {
+        return Held::Redo(why);
+    }
+    for c in &chunks {
+        if !send(tx, tr.push_chunk(c), outcome).await {
+            return Held::Sent(false);
+        }
+    }
+    Held::Sent(send(tx, tr.finish(done), outcome).await)
 }
 
 /// Seconde requête à faire quand le modèle s'est arrêté sans agir ni conclure,
@@ -910,6 +989,8 @@ enum Sent {
     Done(bool),
     /// Réponse déjà close (erreur envoyée ou fin dans le flux).
     Closed,
+    /// Refus ou silence du moteur : code et message, pas encore envoyés.
+    Refused(&'static str, String),
     /// Client parti.
     Gone,
 }
@@ -934,13 +1015,29 @@ async fn stream_llama(
     body: &Value,
     outcome: &mut Option<String>,
 ) -> Sent {
+    match read_llama(state, tx, tr, body, outcome, None).await {
+        Sent::Refused(code, msg) => Sent::from(send(tx, tr.fail(code, &msg), outcome).await),
+        s => s,
+    }
+}
+
+/// Lit la réponse de llama-server à `body`. Ses morceaux passent au client par
+/// `tr`, ou restent dans `kept` : le client n'a alors que des signes de vie.
+async fn read_llama(
+    state: &AppState,
+    tx: &Tx,
+    tr: &mut Translator,
+    body: &Value,
+    outcome: &mut Option<String>,
+    mut kept: Option<&mut Vec<Value>>,
+) -> Sent {
     let keepalive = state.config().timings.keepalive;
     let req = chat_request(state, body).send();
     tokio::pin!(req);
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     let res = loop {
         tokio::select! {
-            _=tokio::time::sleep_until(deadline)=>return Sent::from(send(tx,tr.fail("server_error","Aucune réponse du moteur en 10 minutes"),outcome).await),
+            _=tokio::time::sleep_until(deadline)=>return Sent::Refused("server_error","Aucune réponse du moteur en 10 minutes".into()),
             r = &mut req => break r,
             _ = tx.closed() => return Sent::Gone,
             _ = tokio::time::sleep(keepalive) => {
@@ -954,7 +1051,7 @@ async fn stream_llama(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("llama-server injoignable : {e}");
-            return Sent::from(send(tx, tr.fail("server_error", "llama-server injoignable"), outcome).await);
+            return Sent::Refused("server_error", "llama-server injoignable".into());
         }
     };
     let status = res.status();
@@ -974,14 +1071,14 @@ async fn stream_llama(
             "server_error"
         };
         tracing::warn!("llama-server HTTP {status} : {msg}");
-        return Sent::from(send(tx, tr.fail(code, &msg), outcome).await);
+        return Sent::Refused(code, msg);
     }
     let mut stream = res.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut done = false;
     'read: loop {
         let next = tokio::select! {
-            _=tokio::time::sleep_until(deadline)=>return Sent::from(send(tx,tr.fail("server_error","Le moteur ne produit plus de contenu"),outcome).await),
+            _=tokio::time::sleep_until(deadline)=>return Sent::Refused("server_error","Le moteur ne produit plus de contenu".into()),
             n = tokio::time::timeout(keepalive, stream.next()) => n,
             _ = tx.closed() => return Sent::Gone,
         };
@@ -1004,14 +1101,7 @@ async fn stream_llama(
             Ok(Some(Ok(c))) => c,
         };
         if buf.len() + chunk.len() > 8 << 20 {
-            return Sent::from(
-                send(
-                    tx,
-                    tr.fail("server_error", "Fragment de réponse trop volumineux"),
-                    outcome,
-                )
-                .await,
-            );
+            return Sent::Refused("server_error", "Fragment de réponse trop volumineux".into());
         }
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
@@ -1036,6 +1126,10 @@ async fn stream_llama(
                         })
                     {
                         deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                    }
+                    if let Some(kept) = kept.as_deref_mut() {
+                        kept.push(v);
+                        continue;
                     }
                     if !send(tx, tr.push_chunk(&v), outcome).await {
                         return Sent::Gone;

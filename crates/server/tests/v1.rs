@@ -844,6 +844,123 @@ async fn an_announced_action_without_a_call_is_followed_up_in_the_same_response(
     assert_eq!(chat_log(&log).len(), 9);
 }
 
+/// Une conversation (un outil, niveau « high ») puis sa demande de résumé, sur un
+/// moteur dont le gabarit écrit le niveau et les outils en tête, comme celui de
+/// Muse. Rend les corps reçus par le moteur et la réponse au résumé.
+async fn summarize(fake: &str, answers: Value) -> (Vec<Value>, Value) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (script, log) = (tmp.path().join("script.json"), tmp.path().join("chat.log"));
+    let mut turns = vec![json!({"content": "Fait."})];
+    turns.extend(answers.as_array().unwrap().iter().cloned());
+    std::fs::write(&script, Value::from(turns).to_string()).unwrap();
+    let (script, chat) = (script.display(), log.display());
+    let e = env_with(&format!("{fake} FAKE_CHAT_SCRIPT={script} FAKE_CHAT_LOG={chat}")).await;
+    make_active_preset(&e).await;
+    e.until("/api/engine", |v| v["tools_ok"].is_boolean()).await;
+    let key = new_key(&e, "codex").await;
+    let ask = async |tools: Value, last: &str| {
+        let user = |t: &str| json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": t}]});
+        let said =
+            json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fait."}]});
+        let body = json!({"model": "x", "stream": true, "prompt_cache_key": "fil", "reasoning": {"effort": "high"},
+            "tools": tools, "input": [user("Ajoute une lune."), said, user(last)]});
+        let res = v1(&e.router, "POST", "/v1/responses", Some(&key), Some(body), None).await;
+        let last = events(&res.text).pop().unwrap().1["response"].take();
+        assert_eq!(last["status"], "completed", "{}", res.text);
+        last
+    };
+    ask(
+        json!([{"type": "function", "name": "exec_command", "parameters": {"type": "object"}}]),
+        "Continue.",
+    )
+    .await;
+    let summary = ask(
+        json!([]),
+        "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary",
+    )
+    .await;
+    (chat_log(&log), summary)
+}
+
+const MUSE: &str = "FAKE_HEAD=1 FAKE_LEVELS=low,medium,high";
+
+fn handoff() -> String {
+    format!("## Fait\n{}", "- src/lune.js : complet, 120 lignes.\n".repeat(8))
+}
+
+fn texts(response: &Value) -> Vec<&str> {
+    let items = response["output"].as_array().unwrap().iter();
+    items
+        .filter(|i| i["type"] == "message")
+        .map(|i| i["content"][0]["text"].as_str().unwrap())
+        .collect()
+}
+
+/// Codex demande son résumé sans les outils. Muse les écrit, avec le niveau, en
+/// tête du texte : sans eux, llama.cpp relisait 88 % de la conversation.
+#[tokio::test]
+async fn a_summary_starts_like_its_conversation() {
+    let good = handoff();
+    let (sent, summary) = summarize(MUSE, json!([{"reasoning": "Résumons.", "content": good}])).await;
+    assert_eq!(sent.len(), 2, "une seule demande");
+    let (talk, asked) = (&sent[0], &sent[1]);
+    assert_eq!(talk["reasoning_effort"], "high", "{talk}");
+    for same in ["reasoning_effort", "tools"] {
+        assert_eq!(asked[same], talk[same], "{same}");
+    }
+    assert_eq!(asked["messages"][0], talk["messages"][0]);
+    assert_eq!(asked["tool_choice"], "none", "un résumé n'agit pas");
+    // Même niveau, mais fermé tout de suite, et sans la consigne « agis ».
+    assert_eq!(asked["reasoning_budget_tokens"], 64, "{asked}");
+    let closing = asked["reasoning_budget_message"].as_str().unwrap();
+    assert!(closing.contains("summary"), "{closing}");
+    assert!(talk["reasoning_budget_message"].is_null(), "{talk}");
+    assert_eq!(texts(&summary), [good]);
+    assert_eq!(summary["usage"]["input_tokens"], 100, "{summary}");
+}
+
+/// Un gabarit qui n'écrit ni le niveau ni les outils avant la conversation ne
+/// gagne rien à les garder : la demande reste celle de Codex, sans réflexion.
+#[tokio::test]
+async fn a_summary_without_a_shared_head_is_left_alone() {
+    let (sent, _) = summarize("FAKE_LEVELS=low,medium,high", json!([{"content": "Résumé."}])).await;
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[1]["tools"].is_null() && sent[1]["tool_choice"].is_null(),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(sent[1]["reasoning_effort"], "none");
+}
+
+/// Avec les outils sous les yeux, un modèle peut en appeler un au lieu de résumer.
+/// Ce résumé remplacerait toute la conversation : il est redemandé sans eux.
+#[tokio::test]
+async fn a_summary_that_acts_is_asked_again_without_the_tools() {
+    let good = handoff();
+    let call = json!({"name": "exec_command", "arguments": "{\"cmd\":\"ls\"}"});
+    for bad in [
+        json!({"tool_calls": [call]}),
+        json!({"content": format!("<tool_call>\n{call}\n</tool_call>{}", " ".repeat(300))}),
+        json!({"content": "I cannot access the tools needed to answer."}),
+        json!({"reasoning": "Voyons."}),
+        json!({"content": "Début", "error": "The model produced output that does not match the expected format"}),
+        json!({"content": good, "no_done": true}),
+    ] {
+        let (sent, summary) = summarize(MUSE, json!([bad, {"content": good}])).await;
+        assert_eq!(sent.len(), 3, "{bad} : une seconde demande");
+        assert!(
+            sent[2]["tools"].is_null() && sent[2]["tool_choice"].is_null(),
+            "{}",
+            sent[2]
+        );
+        assert_eq!(sent[2]["reasoning_effort"], "none");
+        // Rien de la première réponse n'arrive à Codex.
+        assert_eq!(texts(&summary), [good.as_str()], "{bad}");
+        assert_eq!(summary["output"].as_array().unwrap().len(), 1, "{bad}");
+    }
+}
+
 /// Un gros serveur MCP n'est qu'annoncé au modèle. `tool_help` rend le mode
 /// d'emploi de ses outils, pris dans la dernière demande de la même session.
 #[tokio::test]

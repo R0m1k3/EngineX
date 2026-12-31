@@ -389,6 +389,29 @@ pub async fn props(client: &reqwest::Client, port: u16) -> Result<serde_json::Va
     res.json().await.map_err(|e| e.to_string())
 }
 
+/// Texte que le moteur donnerait au modèle pour `body` (`/apply-template`).
+async fn apply_template(client: &reqwest::Client, port: u16, body: &serde_json::Value) -> Result<String, String> {
+    let res = client
+        .post(format!("http://127.0.0.1:{port}/apply-template"))
+        .json(body)
+        .timeout(CMD_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("HTTP {}", res.status().as_u16()));
+    }
+    let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
+    Ok(v.get("prompt").and_then(|p| p.as_str()).unwrap_or_default().to_string())
+}
+
+fn weather_tool() -> serde_json::Value {
+    serde_json::json!({"type": "function", "function": {
+        "name": "get_weather", "description": "Météo d'une ville",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }})
+}
+
 /// Le gabarit de discussion sait-il rendre un appel d'outil ? (`/apply-template`
 /// avec un appel `get_weather` : OK si le rendu le contient.)
 pub async fn tools_probe(client: &reqwest::Client, port: u16) -> Result<bool, String> {
@@ -401,25 +424,46 @@ pub async fn tools_probe(client: &reqwest::Client, port: u16) -> Result<bool, St
             }]},
             {"role": "tool", "tool_call_id": "call_1", "content": "12 °C"}
         ],
-        "tools": [{"type": "function", "function": {
-            "name": "get_weather", "description": "Météo d'une ville",
-            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
-        }}]
+        "tools": [weather_tool()]
     });
-    let res = client
-        .post(format!("http://127.0.0.1:{port}/apply-template"))
-        .json(&body)
-        .timeout(CMD_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("HTTP {}", res.status().as_u16()));
+    Ok(apply_template(client, port, &body).await?.contains("get_weather"))
+}
+
+/// Ce que le gabarit écrit avant la conversation. Le cache du moteur ne vaut que
+/// pour un même début : y changer un mot fait relire toute la conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Head {
+    /// Le niveau de réflexion y est (Muse, Qwen4).
+    pub effort: bool,
+    /// La liste des outils y est, même quand leur appel est interdit.
+    pub tools: bool,
+}
+
+/// Relève la tête du gabarit, sans calcul. `levels` : niveaux de réflexion
+/// annoncés par le moteur, du plus faible au plus fort.
+pub async fn head_probe(client: &reqwest::Client, port: u16, levels: &[String]) -> Result<Head, String> {
+    const FIRST: &str = "Quel temps fait-il à Nancy ?";
+    let ask = async |effort: Option<&str>, choice: &str| {
+        let mut body = serde_json::json!({
+            "messages": [{"role": "system", "content": "Réponds en français."}, {"role": "user", "content": FIRST}],
+            "tools": [weather_tool()],
+            "tool_choice": choice
+        });
+        if let Some(e) = effort {
+            body["reasoning_effort"] = e.into();
+        }
+        let text = apply_template(client, port, &body).await?;
+        let end = text.find(FIRST).ok_or("gabarit sans le message")?;
+        Ok::<_, String>(text[..end].to_string())
+    };
+    let usual = levels.last().map(String::as_str);
+    let head = ask(usual, "auto").await?;
+    let mut effort = ask(Some("none"), "auto").await? != head;
+    if let Some(low) = levels.first() {
+        effort |= ask(Some(low), "auto").await? != head;
     }
-    let v: serde_json::Value = res.json().await.map_err(|e| e.to_string())?;
-    Ok(v.get("prompt")
-        .and_then(|p| p.as_str())
-        .is_some_and(|p| p.contains("get_weather")))
+    let tools = head.contains("get_weather") && ask(usual, "none").await? == head;
+    Ok(Head { effort, tools })
 }
 
 #[cfg(test)]

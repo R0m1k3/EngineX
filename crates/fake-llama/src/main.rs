@@ -13,6 +13,9 @@
 //! - `FAKE_OOM=1` : écrit une erreur cudaMalloc et sort ;
 //! - `FAKE_NO_TOOLS=1` : `/apply-template` rend un texte sans les outils
 //!   (la sonde « outils » répond `false`) ;
+//! - `FAKE_LEVELS=low,high` : niveaux de réflexion annoncés par `/props` ;
+//! - `FAKE_HEAD=1` : gabarit qui écrit le niveau et les outils avant la
+//!   conversation, comme celui de Muse ;
 //! - `FAKE_CHAT_SCRIPT` : fichier JSON, liste de tours rendus par
 //!   `/v1/chat/completions` (le tour n répond à la n-ième requête ; au-delà, le
 //!   dernier tour) ; un tour = `{reasoning?, content?, tool_calls?:[{name,
@@ -164,6 +167,10 @@ async fn main() {
         });
     }
     let no_tools = std::env::var("FAKE_NO_TOOLS").as_deref() == Ok("1");
+    let head = std::env::var("FAKE_HEAD").as_deref() == Ok("1");
+    let levels: Vec<String> = std::env::var("FAKE_LEVELS")
+        .map(|v| v.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
     let chat = Arc::new(Chat::from_env());
     let app = Router::new()
         .route(
@@ -182,6 +189,7 @@ async fn main() {
                 Json(json!({
                     "build_info": "b12464-d3c3e242",
                     "chat_template": "{{ tools }}",
+                    "chat_template_caps": { "reasoning_effort_levels": levels },
                     "default_generation_settings": { "n_ctx": n_ctx },
                 }))
             }),
@@ -191,6 +199,10 @@ async fn main() {
             post(move |Json(v): Json<Value>| async move {
                 let prompt = if no_tools {
                     "<|user|>hello".to_string()
+                } else if head {
+                    // « none » efface le niveau : le gabarit écrit alors le sien.
+                    let level = v["reasoning_effort"].as_str().filter(|l| *l != "none").unwrap_or("max");
+                    format!("Reasoning strength: {level}\nTools: {}\n{}", v["tools"], v["messages"])
                 } else {
                     v.to_string()
                 };

@@ -411,7 +411,7 @@ fn watch_engine(state: &AppState) {
                     let build = props
                         .as_ref()
                         .and_then(|p| p.get("build_info")?.as_str().map(str::to_string));
-                    let effort_levels = props
+                    let effort_levels: Vec<String> = props
                         .as_ref()
                         .and_then(|p| {
                             p.pointer("/chat_template_caps/reasoning_effort_levels")?
@@ -422,6 +422,13 @@ fn watch_engine(state: &AppState) {
                         .iter()
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
+                    // Les moteurs complémentaires ont leurs propres règles (`native`).
+                    let head = match presets::running(&s) {
+                        Some(p) if crate::native::version(&p.engine).is_none() => {
+                            probe::head_probe(&s.0.http, port, &effort_levels).await.ok()
+                        }
+                        _ => None,
+                    };
                     if rx.has_changed().unwrap_or(true) {
                         continue;
                     }
@@ -431,6 +438,7 @@ fn watch_engine(state: &AppState) {
                         tools_ok: tools,
                         build,
                         effort_levels,
+                        head: head.unwrap_or_default(),
                     });
                     if let Some(p) = presets::running(&s) {
                         let s = s.clone();

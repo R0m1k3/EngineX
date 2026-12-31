@@ -38,6 +38,9 @@ pub struct EngineProbe {
     /// Niveaux d'effort du gabarit (`chat_template_caps.reasoning_effort_levels`).
     #[serde(default)]
     pub effort_levels: Vec<String>,
+    /// Ce que le gabarit écrit avant la conversation (llama.cpp seulement).
+    #[serde(default)]
+    pub head: enginex_engine::probe::Head,
 }
 
 #[derive(Clone)]
