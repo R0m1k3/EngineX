@@ -19,7 +19,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use enginex_engine::{args::PresetSettings, supervisor::EngineState};
+use enginex_engine::{
+    args::{PresetSettings, Reasoning},
+    supervisor::EngineState,
+};
 use enginex_oai::{Ctx, Event, Translator, random_id, sampling, stall};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -232,20 +235,25 @@ async fn queue_slot(state: &AppState, caller: Option<&Caller>) -> Result<Option<
 // ---- Preset actif ----
 
 /// Réflexion du preset pour la traduction (budget réglé ensuite par requête),
-/// avec les niveaux d'effort du gabarit relevés au chargement.
+/// avec les niveaux d'effort du gabarit relevés au chargement. Pour QEngine,
+/// ceux d'une session : [`native_body`] les traduit pour chaque modèle.
 fn think(state: &AppState, p: &Active) -> enginex_oai::Think {
-    let levels = state
-        .0
-        .probe
-        .lock()
-        .expect("sonde")
-        .as_ref()
-        .filter(|x| x.preset_id == p.id)
-        .map_or(0, |x| {
-            enginex_oai::effort_mask(x.effort_levels.iter().map(String::as_str))
-        });
+    let levels = if crate::native::is_qengine(&p.package) {
+        enginex_oai::effort_mask(["low", "medium", "high"])
+    } else {
+        state
+            .0
+            .probe
+            .lock()
+            .expect("sonde")
+            .as_ref()
+            .filter(|x| x.preset_id == p.id)
+            .map_or(0, |x| {
+                enginex_oai::effort_mask(x.effort_levels.iter().map(String::as_str))
+            })
+    };
     enginex_oai::Think {
-        on: p.settings.reasoning == enginex_engine::args::Reasoning::On,
+        on: p.settings.reasoning == Reasoning::On,
         budget: p.settings.reasoning_budget,
         levels,
         in_head: crate::native::effort_in_head(&p.package),
@@ -315,6 +323,10 @@ async fn info_from_row(state: &AppState, p: presets::PresetRow) -> Result<Option
             let opt: crate::drivers::Options =
                 serde_json::from_str(&p.driver_options).map_err(|e| internal_err(e.into()))?;
             settings.ctx = u64::from(opt.qengine.ctx);
+            // Son écran n'a pas d'onglet « Réponses » : ce que les réglages gardent
+            // du GGUF ne coupe pas la réflexion sans que personne ne le voie.
+            settings.reasoning = Reasoning::On;
+            settings.reasoning_budget = None;
         }
     }
     let m = models::model(state, p.model_id).await.map_err(internal_err)?;
@@ -408,6 +420,12 @@ fn native_body(package: &str, arch: &str, body: &Value) -> Option<Value> {
         "chat_template_kwargs",
     ] {
         obj.remove(key);
+    }
+    // Lancé avec `--think 0`, QEngine ignore un niveau envoyé seul.
+    let effort = obj.get("reasoning_effort").and_then(Value::as_str);
+    if let Some(level) = effort.and_then(|e| crate::native::effort_level(package, e)) {
+        obj.insert("reasoning_effort".into(), json!(level));
+        obj.entry("enable_thinking").or_insert(json!(true));
     }
     Some(adapted)
 }
@@ -753,6 +771,10 @@ async fn relay_responses(
 /// Message des requêtes coupées par « Forcer ».
 const ABORTED: &str = "requête interrompue : le moteur change (bascule forcée)";
 
+/// Réflexion d'un résumé qui garde le niveau de sa conversation. La couper en
+/// changerait le texte ; QEngine la ferme lui-même, sans y toucher.
+const SUMMARY_BUDGET: u64 = 64;
+
 /// Suite de `relay_responses`, porte tenue.
 async fn relay_served(
     state: &AppState,
@@ -779,7 +801,12 @@ async fn relay_served(
                 any_tool: crate::native::reads_any_call(&p.package),
             };
             match enginex_oai::parse_and_translate(raw, &ctx) {
-                Ok(t) => t.body,
+                Ok(mut t) => {
+                    if !ctx.kept_tools.is_empty() {
+                        t.body["thinking_budget"] = json!(SUMMARY_BUDGET);
+                    }
+                    t.body
+                }
                 Err(e) => return send(tx, tr.fail("invalid_request_error", &e.to_string()), outcome).await,
             }
         }
@@ -861,7 +888,8 @@ now with your tools: write each file in full with one command (400 lines at most
 /// Budget de réflexion de la relance.
 const RETRY_BUDGET: u64 = 2048;
 
-/// Corps de la relance : la consigne en dernier message, réflexion courte.
+/// Corps de la relance : la consigne en dernier message, réflexion courte au
+/// même niveau (en changer ferait relire toute la conversation).
 fn retry_body(body: &Value) -> Value {
     let mut b = body.clone();
     if let Some(m) = b.get_mut("messages").and_then(Value::as_array_mut) {
@@ -871,7 +899,6 @@ fn retry_body(body: &Value) -> Value {
     if let Some(o) = b.as_object_mut()
         && let Some(n) = o.get("reasoning_budget_tokens").and_then(Value::as_u64)
     {
-        o.remove("reasoning_effort");
         o.insert("reasoning_budget_tokens".into(), json!(n.min(RETRY_BUDGET)));
     }
     b
@@ -1376,6 +1403,55 @@ mod tests {
             let out = native_body(package, "", &input).unwrap();
             assert_eq!(out, json!({"model":model,"messages":[]}));
         }
+    }
+
+    /// Les trois réflexions d'une session deviennent les trois niveaux de chaque
+    /// modèle. Lancé avec `--think 0`, QEngine ignore un niveau envoyé seul.
+    #[test]
+    fn qengine_gets_the_level_of_its_model_and_the_right_to_think() {
+        let sent = |package: &str, body: Value| native_body(package, "", &body).unwrap();
+        for (package, levels) in [
+            ("qengine", ["low", "high", "max"]),
+            (crate::native::QWEN27, ["low", "medium", "xhigh"]),
+            (crate::native::venus::PACKAGE, ["low", "high", "xhigh"]),
+        ] {
+            for (effort, level) in ["low", "medium", "high"].into_iter().zip(levels) {
+                let out = sent(
+                    package,
+                    json!({"reasoning_effort":effort,"reasoning_budget_tokens":4096}),
+                );
+                assert_eq!(out["reasoning_effort"], level, "{package}, {effort}");
+                assert_eq!(out["enable_thinking"], true, "{package}, {effort}");
+                assert!(out["reasoning_budget_tokens"].is_null(), "{package}, {effort}");
+            }
+            // Client de l'API : les efforts plus forts qu'une session.
+            assert_eq!(
+                sent(package, json!({"reasoning_effort":"ultra"}))["reasoning_effort"],
+                levels[2]
+            );
+            let refused = json!({"reasoning_effort":"high","enable_thinking":false});
+            assert_eq!(sent(package, refused)["enable_thinking"], false);
+            // Sans réflexion, essai et mesure de vitesse compris.
+            for body in [json!({"reasoning_effort":"none"}), json!({})] {
+                assert!(sent(package, body)["enable_thinking"].is_null(), "{package}");
+            }
+        }
+        let other = sent("strata", json!({"reasoning_effort":"medium"}));
+        assert_eq!(
+            (&other["reasoning_effort"], &other["enable_thinking"]),
+            (&json!("medium"), &Value::Null)
+        );
+    }
+
+    /// Réflexion plus courte, au même niveau : en changer ferait relire toute la
+    /// conversation aux modèles qui l'écrivent avant elle.
+    #[test]
+    fn a_retry_keeps_the_level_of_its_request() {
+        let again = retry_body(&json!({"messages":[],"reasoning_effort":"low","reasoning_budget_tokens":4096}));
+        assert_eq!(
+            (&again["reasoning_effort"], &again["reasoning_budget_tokens"]),
+            (&json!("low"), &json!(2048))
+        );
     }
 
     /// Requête d'un harnais qui pose sa propre limite, telle que relayée au moteur.
