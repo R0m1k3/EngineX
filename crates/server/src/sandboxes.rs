@@ -457,20 +457,22 @@ pub(crate) async fn start(
     } else {
         vault::env_for(state, topic.project_id).await?
     };
-    let lan = crate::lan::plan(state, &secrets, &servers).await;
+    let mut lan = crate::lan::plan(state, &secrets, &servers).await;
+    if lan.is_some() && !crate::lan::relay_cuts(state).await {
+        lan = None;
+    }
     let injected: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
     let mut env = git_env(state).await;
     env.extend(secrets);
     env.push((crate::codex_config::ENV_KEY.into(), key));
     env.extend(state.config().sandbox.extra_env.iter().cloned());
     let preset = preset_label(state, active).await;
-    let lan_cut = lan.is_some() && crate::lan::relay_cuts(state).await;
     state.0.sandboxes.live.lock().expect("verrou").insert(
         session_id.to_string(),
         Live {
             injected,
             preset: preset.clone(),
-            lan_cut,
+            lan_cut: lan.is_some(),
         },
     );
     rebuild_masker(state).await;

@@ -360,15 +360,15 @@ async fn handle(State(g): State<Arc<Gate>>, req: Request) -> Response {
     };
     let api = strip_version(&path);
     let method = parts.method.as_str();
-    // Question d'EngineX au relais, pas à Docker : sait-il couper le réseau local ? (Le premier
-    // relais à le faire répondait à `/enginex/lan` ; l'hôte y restait joignable.)
+    // Question d'EngineX au relais, pas à Docker : peut-il couper le réseau local ? 501 : cette
+    // machine ne le permet pas. (Le premier relais à le faire répondait à `/enginex/lan` ; l'hôte
+    // y restait joignable.)
     if (method, api) == ("GET", "/enginex/cut") {
-        let able = match netcut::supported() {
-            Ok(()) => g.own_image().await.map(drop),
-            e => e,
-        };
-        return match able {
-            Ok(()) => axum::Json(json!({ "cut": true })).into_response(),
+        if let Err(e) = netcut::supported() {
+            return deny(StatusCode::NOT_IMPLEMENTED, &e);
+        }
+        return match g.own_image().await {
+            Ok(_) => axum::Json(json!({ "cut": true })).into_response(),
             Err(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &e),
         };
     }
