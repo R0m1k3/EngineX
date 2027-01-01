@@ -360,6 +360,7 @@ pub fn caps(help: &str) -> crate::args::Caps {
         moe: has_flag(help, "--cpu-moe") && has_flag(help, "--n-cpu-moe"),
         budget: has_flag(help, "--reasoning-budget-message"),
         lazy: has_flag(help, "--lazy-mode"),
+        dflash: help.contains("draft-dflash"),
     }
 }
 
@@ -536,7 +537,8 @@ mod tests {
                     --spec-draft-n-max N                    number of tokens to draft\n\
                     --spec-type none,draft-simple,draft-eagle3,draft-mtp,ngram-mod\n";
         let c = caps(help);
-        assert!(c.spec && c.moe && !c.fit);
+        assert!(c.spec && c.moe && !c.fit && !c.dflash);
+        assert!(caps(&help.replace("draft-mtp,", "draft-mtp,draft-dflash,")).dflash);
         let old = caps("--draft-max N\n-ngl N\n");
         assert!(!old.spec && !old.moe);
     }

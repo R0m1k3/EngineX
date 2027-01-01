@@ -54,6 +54,9 @@ pub struct RepoInfo {
     pub mmproj: Vec<FileSpec>,
     #[serde(default)]
     pub mtp: Vec<FileSpec>,
+    /// Brouillons DFlash : ils accélèrent un modèle, sans répondre seuls.
+    #[serde(default)]
+    pub dflash: Vec<FileSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,11 +129,37 @@ pub fn is_mtp_file(repo: &str, path: &str) -> bool {
         || path.split('/').any(|p| p == "mtp")
 }
 
+/// Taille au-delà de laquelle un fichier au nom ambigu est un modèle complet.
+const DRAFT_MAX_BYTES: u64 = 8_000_000_000;
+
+/// Brouillon de la famille DFlash d'après son nom. Certains modèles complets
+/// portent aussi « DFlash2 » dans le leur : sans préfixe ni dossier dédié, la
+/// taille départage. Après téléchargement, seule l'architecture compte
+/// (`GgufMeta::is_dflash`).
+fn is_dflash_file(path: &str, size: u64) -> bool {
+    static WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|[-_.])(dflash\d?|dspark|lilicorr)([-_.]|$)").expect("motif"));
+    let path = path.to_ascii_lowercase();
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", &path));
+    let prefix = ["dflash", "dspark", "lilicorr"].iter().any(|p| name.starts_with(p));
+    prefix || dirs.split('/').any(|d| d == "dflash") || (size < DRAFT_MAX_BYTES && WORD.is_match(name))
+}
+
+/// Fichiers d'un dépôt, rangés par usage.
+#[derive(Default)]
+struct Grouped {
+    groups: Vec<QuantGroup>,
+    mmproj: Vec<FileSpec>,
+    mtp: Vec<FileSpec>,
+    dflash: Vec<FileSpec>,
+}
+
 /// Sépare les fichiers auxiliaires avant de grouper par quantification.
-fn group(repo: &str, entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>, Vec<FileSpec>) {
+fn group(repo: &str, entries: Vec<TreeEntry>) -> Grouped {
     let mut groups: BTreeMap<String, Vec<FileSpec>> = BTreeMap::new();
     let mut mmproj = Vec::new();
     let mut mtp = Vec::new();
+    let mut dflash: Vec<FileSpec> = Vec::new();
     for e in entries {
         if e.kind != "file" || !e.path.to_ascii_lowercase().ends_with(".gguf") {
             continue;
@@ -145,6 +174,11 @@ fn group(repo: &str, entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>
             mmproj.push(spec);
         } else if is_mtp_file(repo, &spec.name) {
             mtp.push(spec);
+        } else if is_dflash_file(&spec.name, spec.size) {
+            // Le même brouillon est parfois recopié à côté de chaque quantification.
+            if !dflash.iter().any(|f| f.sha256 == spec.sha256) {
+                dflash.push(spec);
+            }
         } else {
             groups.entry(quant_of(&spec.name)).or_default().push(spec);
         }
@@ -173,7 +207,13 @@ fn group(repo: &str, entries: Vec<TreeEntry>) -> (Vec<QuantGroup>, Vec<FileSpec>
             f.name.clone(),
         )
     });
-    (groups, mmproj, mtp)
+    dflash.sort_by_key(|f| f.size);
+    Grouped {
+        groups,
+        mmproj,
+        mtp,
+        dflash,
+    }
 }
 
 #[derive(Clone)]
@@ -266,14 +306,15 @@ impl Hf {
             .json(&format!("{}/api/models/{repo}/tree/main?recursive=1", self.base))
             .await?;
         let entries: Vec<TreeEntry> = serde_json::from_value(tree).map_err(|e| HubError::BadData(e.to_string()))?;
-        let (groups, mmproj, mtp) = group(repo, entries);
+        let g = group(repo, entries);
         Ok(RepoInfo {
             repo: repo.to_string(),
             gated: is_gated(info.get("gated")),
             base_model,
-            groups,
-            mmproj,
-            mtp,
+            groups: g.groups,
+            mmproj: g.mmproj,
+            mtp: g.mtp,
+            dflash: g.dflash,
         })
     }
 
@@ -373,7 +414,12 @@ mod tests {
                 size: s,
             }),
         };
-        let (g, m, mtp) = group(
+        let Grouped {
+            groups: g,
+            mmproj: m,
+            mtp,
+            dflash,
+        } = group(
             "test/Model",
             vec![
                 e("mtp-Model-BF16.gguf", 4),
@@ -381,6 +427,10 @@ mod tests {
                 e("BF16/M-BF16-00002-of-00002.gguf", 5),
                 e("BF16/M-BF16-00001-of-00002.gguf", 10),
                 e("M-Q4_K_M.gguf", 3),
+                e("dflash-M-Q4_K_M.gguf", 2),
+                e("dflash/dflash-M-BF16.gguf", 7),
+                e("M-speculative-dflash2-Q8_0.gguf", 1),
+                e("M-abliterated-Dflash2-Tuned-IQ4_XS.gguf", 42_000_000_000),
                 e("mmproj-F16.gguf", 2),
                 e("mmproj-Q8_0.gguf", 1),
                 e("README.md", 1),
@@ -394,7 +444,19 @@ mod tests {
         );
         assert_eq!(mtp.len(), 2);
         assert!(!is_mtp_file("test/Model", "Model-MTP-Q4_K_M.gguf"));
-        assert_eq!(g.len(), 2);
+        // Un brouillon n'est ni une quantification, ni une tranche d'un modèle.
+        let names: Vec<&str> = dflash.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "M-speculative-dflash2-Q8_0.gguf",
+                "dflash-M-Q4_K_M.gguf",
+                "dflash/dflash-M-BF16.gguf"
+            ]
+        );
+        let quants: Vec<&str> = g.iter().map(|g| g.quant.as_str()).collect();
+        assert_eq!(quants, ["BF16", "IQ4_XS", "Q4_K_M"]);
+        assert_eq!(g[2].total_size, 3);
         assert_eq!(g[0].quant, "BF16");
         assert_eq!(g[0].total_size, 15);
         assert!(g[0].files[0].name.ends_with("00001-of-00002.gguf"));

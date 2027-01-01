@@ -81,6 +81,11 @@ pub fn fake_gguf_with(extra: &[(&str, u32)]) -> Vec<u8> {
 
 /// Le même, avec une table de tenseurs (noms seuls, poids factices).
 pub fn fake_gguf_tensors(extra: &[(&str, u32)], tensors: &[&str]) -> Vec<u8> {
+    fake_gguf_arch("qwen3", 1024, extra, tensors)
+}
+
+/// Le même, d'une autre architecture et d'une autre taille d'état.
+fn fake_gguf_arch(arch: &str, embedding: u32, extra: &[(&str, u32)], tensors: &[&str]) -> Vec<u8> {
     let mut kv: Vec<u8> = Vec::new();
     let mut n = 0u64;
     let mut key = |kv: &mut Vec<u8>, k: &str, t: u32| {
@@ -90,21 +95,22 @@ pub fn fake_gguf_tensors(extra: &[(&str, u32)], tensors: &[&str]) -> Vec<u8> {
         n += 1;
     };
     key(&mut kv, "general.architecture", 8);
-    kv.extend(5u64.to_le_bytes());
-    kv.extend(b"qwen3");
+    kv.extend((arch.len() as u64).to_le_bytes());
+    kv.extend(arch.as_bytes());
     for (k, v) in [
-        ("qwen3.block_count", 28u32),
-        ("qwen3.context_length", 40960),
-        ("qwen3.embedding_length", 1024),
-        ("qwen3.attention.head_count", 16),
-        ("qwen3.attention.head_count_kv", 8),
-        ("qwen3.attention.key_length", 128),
-        ("qwen3.attention.value_length", 128),
+        ("block_count", 28u32),
+        ("context_length", 40960),
+        ("embedding_length", embedding),
+        ("attention.head_count", 16),
+        ("attention.head_count_kv", 8),
+        ("attention.key_length", 128),
+        ("attention.value_length", 128),
     ]
     .into_iter()
-    .chain(extra.iter().copied())
+    .map(|(k, v)| (format!("{arch}.{k}"), v))
+    .chain(extra.iter().map(|(k, v)| (k.to_string(), *v)))
     {
-        key(&mut kv, k, 4);
+        key(&mut kv, &k, 4);
         kv.extend(v.to_le_bytes());
     }
     key(&mut kv, "tokenizer.chat_template", 8);
@@ -141,7 +147,14 @@ pub async fn serve_hf() -> String {
         &[("qwen3.block_count", 29), ("qwen3.nextn_predict_layers", 1)],
         &["blk.28.nextn.eh_proj.weight"],
     ));
+    let dflash = Arc::new(fake_gguf_arch("dflash", 1024, &[], &[]));
+    // Brouillon d'un autre modèle : taille d'état différente.
+    let other_dflash = Arc::new(fake_gguf_arch("dflash", 2048, &[], &[]));
     let tree = json!([
+        {"type": "file", "path": "dflash-Qwen3-Q8_0.gguf", "size": dflash.len(),
+         "lfs": {"oid": sha_hex(&dflash), "size": dflash.len()}},
+        {"type": "file", "path": "dflash/dflash-Other-Q8_0.gguf", "size": other_dflash.len(),
+         "lfs": {"oid": sha_hex(&other_dflash), "size": other_dflash.len()}},
         {"type": "file", "path": "mtp-Qwen3-Q8_0.gguf", "size": external.len(),
          "lfs": {"oid": sha_hex(&external), "size": external.len()}},
         {"type": "file", "path": "README.md", "size": 10},
@@ -202,6 +215,10 @@ pub async fn serve_hf() -> String {
             get(move |UrlPath((o, r, _f)): UrlPath<(String, String, String)>| {
                 let g = if _f == "mtp-Qwen3-Q8_0.gguf" {
                     external.clone()
+                } else if _f == "dflash-Qwen3-Q8_0.gguf" {
+                    dflash.clone()
+                } else if _f == "dflash/dflash-Other-Q8_0.gguf" {
+                    other_dflash.clone()
                 } else if format!("{o}/{r}") == MTP {
                     mtp_gguf.clone()
                 } else {

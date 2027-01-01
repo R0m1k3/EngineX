@@ -374,7 +374,7 @@ pub async fn copy(State(state): State<AppState>, ApiJson(b): ApiJson<CopyBody>) 
     let name = check_name(&b.name)?;
     if let (None, Some(model_id)) = (b.from, b.model_id) {
         let m = models::model(&state, model_id).await?;
-        if enginex_hub::hf::is_mtp_file(&m.repo, &m.file) {
+        if m.draft_only()? {
             return Err(ApiError::BadRequest);
         }
         let id = create_for_model(&state, model_id, Some(name)).await?;
@@ -402,6 +402,22 @@ pub(crate) fn compatible_mtp(m: &ModelRow, d: &ModelRow) -> Result<bool, ApiErro
         && a.block_count.is_some())
 }
 
+/// Un DFlash est entraîné pour un seul modèle, dont il lit les couches : même
+/// vocabulaire et même taille d'état. Le dépôt peut être différent. Un petit
+/// modèle ordinaire est accepté tel quel, comme avant.
+pub(crate) fn compatible_draft(m: &ModelRow, d: &ModelRow) -> Result<bool, ApiError> {
+    if m.id == d.id || crate::native::standalone(&d.repo) || enginex_hub::hf::is_mtp_file(&d.repo, &d.file) {
+        return Ok(false);
+    }
+    let b: GgufMeta = serde_json::from_str(&d.meta)?;
+    if !b.is_dflash() {
+        return Ok(true);
+    }
+    let a: GgufMeta = serde_json::from_str(&m.meta)?;
+    let same = |x: Option<u64>, y: Option<u64>| x.is_none() || y.is_none() || x == y;
+    Ok(!a.is_dflash() && same(a.vocab_size, b.vocab_size) && same(a.embedding_length, b.embedding_length))
+}
+
 async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Result<(), ApiError> {
     match s.spec.draft {
         DraftKind::Mtp => {
@@ -418,11 +434,9 @@ async fn check_accel(state: &AppState, model_id: i64, s: &PresetSettings) -> Res
         }
         DraftKind::Model => {
             let did = s.spec.draft_model_id.ok_or(ApiError::BadRequest)?;
-            if did == model_id
-                || !models::model(state, did).await.is_ok_and(|d| {
-                    !crate::native::standalone(&d.repo) && !enginex_hub::hf::is_mtp_file(&d.repo, &d.file)
-                })
-            {
+            let m = models::model(state, model_id).await?;
+            let d = models::model(state, did).await.map_err(|_| ApiError::BadRequest)?;
+            if !compatible_draft(&m, &d)? {
                 return Err(ApiError::BadRequest);
             }
         }

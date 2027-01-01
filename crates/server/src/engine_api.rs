@@ -218,6 +218,7 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
         let meta: enginex_hub::gguf::GgufMeta = serde_json::from_str(&m.meta)?;
         // Petit modèle brouillon : son fichier, et sa taille ajoutée à la marge
         // de `--fit` (qui ne compte que le modèle principal), répartie par carte.
+        let mut dflash = false;
         let (draft, draft_bytes) = match (s.spec.draft, s.spec.draft_model_id) {
             (DraftKind::Mtp, Some(did)) => {
                 let d = models::model(state, did).await?;
@@ -232,10 +233,13 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
                 )
             }
             (DraftKind::Model, Some(did)) if did != m.id => match models::model(state, did).await {
-                Ok(d) if !state.0.stores.moving(did) => (
-                    Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
-                    d.size_bytes.max(0) as u64,
-                ),
+                Ok(d) if !state.0.stores.moving(did) => {
+                    dflash = serde_json::from_str::<enginex_hub::gguf::GgufMeta>(&d.meta)?.is_dflash();
+                    (
+                        Some(model_path(&d.root(state)?, &d.repo, &d.file)?),
+                        d.size_bytes.max(0) as u64,
+                    )
+                }
                 Ok(_) => {
                     tracing::warn!("preset {id} : modèle brouillon {did} en cours de déplacement, ignoré");
                     (None, 0)
@@ -261,6 +265,13 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
             None => current_bin(state).await?.0,
         };
         let caps = probe::help(&bin).await.map(|h| probe::caps(&h)).unwrap_or(Caps::NONE);
+        // Brouillon que ce moteur ne sait pas lancer : ni marge, ni fichier.
+        let (draft, draft_bytes) = if dflash && !caps.dflash {
+            tracing::warn!("preset {id} : brouillon DFlash demandé mais moteur trop ancien, ignoré");
+            (None, 0)
+        } else {
+            (draft, draft_bytes)
+        };
         let gpus = s.cuda_devices(sample_gpus(state).await.len()).len();
         let n_gpus = gpus.max(1) as u64;
         let extra_margin_mib = if draft_bytes > 0 {
@@ -286,6 +297,7 @@ async fn launch_inner(state: &AppState, p: presets::PresetRow, candidate: bool) 
             model: &model,
             mmproj: mmproj.as_deref(),
             draft: draft.as_deref(),
+            dflash,
             has_mtp,
             engram: meta.engram_bytes.is_some(),
             port: state.config().llama_port,
@@ -651,7 +663,7 @@ pub async fn engine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         "ram_available_mib": crate::system::available_ram_mib().await,
         "caps": help.as_deref().map(|h| {
             let c = probe::caps(h);
-            json!({"fit": c.fit, "spec": c.spec, "moe": c.moe, "budget": c.budget})
+            json!({"fit": c.fit, "spec": c.spec, "moe": c.moe, "budget": c.budget, "dflash": c.dflash})
         }),
         "last_gen": state.0.last_gen.lock().expect("stats").clone(),
         "spec_fallback": state.supervisor().fell_back().map(|(preset_id, why)| json!({"preset_id": preset_id, "why": why})),

@@ -25,7 +25,8 @@ pub enum DraftKind {
     None,
     /// Couches MTP (NextN) du modèle lui-même (`--spec-type draft-mtp`).
     Mtp,
-    /// Petit modèle local de la même famille (`-md`, `draft-simple`).
+    /// Petit modèle local : même famille (`-md`, `draft-simple`) ou brouillon
+    /// DFlash de ce modèle (`draft-dflash`), d'après l'architecture du fichier.
     Model,
 }
 
@@ -230,6 +231,8 @@ pub struct Caps {
     pub budget: bool,
     /// Lecture à la demande de grosses tables (`--lazy-mode`).
     pub lazy: bool,
+    /// Brouillons DFlash (`--spec-type draft-dflash`).
+    pub dflash: bool,
 }
 
 impl Caps {
@@ -239,6 +242,7 @@ impl Caps {
         moe: true,
         budget: true,
         lazy: true,
+        dflash: true,
     };
     pub const NONE: Caps = Caps {
         fit: false,
@@ -246,6 +250,7 @@ impl Caps {
         moe: false,
         budget: false,
         lazy: false,
+        dflash: false,
     };
 }
 
@@ -256,6 +261,8 @@ pub struct Launch<'a> {
     pub mmproj: Option<&'a Path>,
     /// GGUF du petit modèle brouillon (`draft = model`).
     pub draft: Option<&'a Path>,
+    /// Ce brouillon est un DFlash.
+    pub dflash: bool,
     /// Le GGUF contient des couches MTP.
     pub has_mtp: bool,
     /// Le GGUF contient une table engram (`per_layer_token_embd`, Qwen4).
@@ -376,8 +383,10 @@ pub fn build_argv(p: &PresetSettings, l: &Launch) -> Vec<String> {
                 a.extend(["--model-draft".into(), d.display().to_string()]);
             }
             (DraftKind::Mtp, None) if l.has_mtp => types.push("draft-mtp"),
+            // Moteur trop ancien pour DFlash : sans brouillon.
+            (DraftKind::Model, Some(_)) if l.dflash && !l.caps.dflash => {}
             (DraftKind::Model, Some(d)) => {
-                types.push("draft-simple");
+                types.push(if l.dflash { "draft-dflash" } else { "draft-simple" });
                 a.extend(["-md".into(), d.display().to_string()]);
             }
             _ => {}
