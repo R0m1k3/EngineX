@@ -288,6 +288,8 @@ pub struct NewDownload {
     #[serde(default)]
     quant: String,
     mtp: Option<String>,
+    /// Brouillon DFlash, téléchargé seul comme un fichier MTP.
+    dflash: Option<String>,
     mmproj: Option<String>,
     /// Emplacement (id de `/api/stores`) ; absent = emplacement par défaut.
     store: Option<String>,
@@ -304,13 +306,18 @@ pub async fn create_download(
     if info.gated {
         return Err(ApiError::GatedRepo);
     }
-    let mut files = if let Some(name) = &b.mtp {
+    let draft = match (&b.mtp, &b.dflash) {
+        (Some(_), Some(_)) => return Err(ApiError::BadRequest),
+        (Some(name), None) => Some((name, &info.mtp)),
+        (None, Some(name)) => Some((name, &info.dflash)),
+        (None, None) => None,
+    };
+    let mut files = if let Some((name, list)) = draft {
         if !b.quant.is_empty() || b.mmproj.is_some() {
             return Err(ApiError::BadRequest);
         }
         vec![
-            info.mtp
-                .iter()
+            list.iter()
                 .find(|f| f.name == *name)
                 .ok_or(ApiError::BadRequest)?
                 .clone(),
@@ -811,7 +818,7 @@ async fn finish(state: &AppState, row: &DownloadRow) -> anyhow::Result<()> {
     .bind(&row.store)
     .fetch_one(&state.0.db)
     .await?;
-    if !enginex_hub::hf::is_mtp_file(&row.repo, &main.name) {
+    if !enginex_hub::hf::is_mtp_file(&row.repo, &main.name) && !meta.is_dflash() {
         crate::presets::create_auto(state, model_id).await?;
     }
     Ok(())
@@ -836,6 +843,12 @@ impl ModelRow {
     /// Racine de l'emplacement du modèle ; refus clair si le disque manque.
     pub fn root(&self, state: &AppState) -> Result<PathBuf, ApiError> {
         stores::root(state.config(), self.store.as_deref())
+    }
+
+    /// Brouillon (MTP à part ou DFlash) : accélère un modèle, ne répond pas seul.
+    pub fn draft_only(&self) -> Result<bool, ApiError> {
+        Ok(enginex_hub::hf::is_mtp_file(&self.repo, &self.file)
+            || serde_json::from_str::<GgufMeta>(&self.meta)?.is_dflash())
     }
 
     /// Nom à montrer : le fichier, ou le dépôt pour des poids en plusieurs morceaux.
@@ -901,7 +914,7 @@ pub async fn delete_model(State(state): State<AppState>, UrlPath(id): UrlPath<i6
     if crate::model_move::in_use(&state, id).await? {
         return Err(ApiError::ModelInUse);
     }
-    if enginex_hub::hf::is_mtp_file(&m.repo, &m.file) {
+    if m.draft_only()? {
         let linked: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM presets WHERE json_extract(settings, '$.spec.draft_model_id') = ?)",
         )
@@ -910,7 +923,7 @@ pub async fn delete_model(State(state): State<AppState>, UrlPath(id): UrlPath<i6
         .await?;
         if linked {
             return Err(ApiError::Invalid(
-                "Désactivez ce fichier MTP dans les presets qui l’utilisent.".into(),
+                "Désactivez ce brouillon dans les presets qui l’utilisent.".into(),
             ));
         }
     }

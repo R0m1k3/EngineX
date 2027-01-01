@@ -139,6 +139,8 @@ export interface RepoInfo {
   groups: QuantGroup[];
   mmproj: FileSpec[];
   mtp: FileSpec[];
+  /** Brouillons DFlash du dépôt. */
+  dflash: FileSpec[];
 }
 
 export interface GgufMeta {
@@ -156,6 +158,9 @@ export interface GgufMeta {
 /** MTP utilisable : clé `nextn_predict_layers` et tenseur du dernier bloc. */
 export const hasMtp = (m: GgufMeta | undefined) =>
   !!m?.nextn_predict_layers && m.block_count != null && m.block_count > 0 && m.mtp_block === m.block_count - 1;
+
+/** Brouillon DFlash : accélère le modèle pour lequel il est entraîné, ne répond pas seul. */
+export const isDflash = (m: GgufMeta | undefined) => m?.arch === 'dflash';
 
 export type Verdict = 'fits' | 'tight' | 'offload' | 'no_fit' | 'unknown';
 
@@ -380,7 +385,7 @@ export interface EngineInfo {
   pending: { tag: string; build: string; since: number } | null;
   auto_last: { at: number; tag: string; ok: boolean; message: string } | null;
   skipped: string[];
-  caps: { fit: boolean; spec: boolean; moe: boolean; budget?: boolean } | null;
+  caps: { fit: boolean; spec: boolean; moe: boolean; budget?: boolean; dflash?: boolean } | null;
   last_gen: {
     at: number;
     preset: string;
@@ -435,8 +440,9 @@ export const hfFit = (repo: string, file: string, ctx: number, kv: string, mmpro
 export const downloads = () => request<Download[]>('GET', '/api/downloads');
 export const startDownload = (repo: string, quant: string, mmproj: string | null, store?: string) =>
   request<{ id: number }>('POST', '/api/downloads', { repo, quant, mmproj, store });
-export const downloadMtp = (repo: string, mtp: string, store?: string) =>
-  request<{ id: number }>('POST', '/api/downloads', { repo, mtp, store });
+export type DraftFile = 'mtp' | 'dflash';
+export const downloadDraft = (repo: string, kind: DraftFile, file: string, store?: string) =>
+  request<{ id: number }>('POST', '/api/downloads', { repo, [kind]: file, store });
 export const pauseDownload = (id: number) => request('POST', `/api/downloads/${id}/pause`);
 export const resumeDownload = (id: number) => request('POST', `/api/downloads/${id}/resume`);
 export const deleteDownload = (id: number) => request('DELETE', `/api/downloads/${id}`);

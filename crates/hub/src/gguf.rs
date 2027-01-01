@@ -363,6 +363,12 @@ impl GgufMeta {
         file_bytes.saturating_sub(self.engram_bytes.unwrap_or(0))
     }
 
+    /// Brouillon de la famille DFlash (DFlash2, DSpark... compris) : il lit les
+    /// couches du modèle qu'il accélère et ne répond pas seul.
+    pub fn is_dflash(&self) -> bool {
+        self.arch == "dflash"
+    }
+
     /// MTP utilisable : la clé `nextn_predict_layers` ET le tenseur du dernier
     /// bloc (même règle que Loki).
     pub fn has_mtp(&self) -> bool {

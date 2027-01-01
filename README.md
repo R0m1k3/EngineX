@@ -86,6 +86,11 @@ La section **Accélération** du preset règle le décodage spéculatif et les M
 - *Brouillon* : aucun, **MTP** du modèle (proposé et actif d'office quand le GGUF contient les couches NextN, vérifié
   sur le tenseur `blk.N.nextn.eh_proj.weight` du dernier bloc et pas seulement sur la clé), ou un petit modèle local de
   la même architecture (`-md`, sa taille est ajoutée à la marge de `--fit`). *Jetons proposés* = `--spec-draft-n-max`.
+  Les **DFlash** (DFlash2, DSpark compris) sont des brouillons entraînés pour un seul modèle. La page d'un dépôt les
+  liste à part, sous « Brouillons DFlash », et ils ne créent pas de preset. Une fois téléchargé, le fichier se choisit
+  dans *Brouillon* ; il est lancé avec `--spec-type draft-dflash`. EngineX ne propose que ceux dont le vocabulaire et la
+  taille d'état vont avec le modèle, ce qui ne prouve pas qu'ils sont faits pour lui : lisez la page du brouillon. Le
+  gain dépend du modèle et des cartes, et peut être négatif avec des experts en RAM : comparez avec et sans.
 - *Brouillon ngram* : propose la suite à partir des répétitions du contexte, sans VRAM. Retiré au lancement quand des
   experts sont en RAM (la vérification passerait par le CPU).
 - *Experts MoE* : automatique (`--fit` envoie en RAM les experts qui ne tiennent pas), tous en RAM (`--cpu-moe`) ou

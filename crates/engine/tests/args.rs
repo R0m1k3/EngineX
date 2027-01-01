@@ -11,6 +11,7 @@ fn launch<'a>(model: &'a Path, mmproj: Option<&'a Path>, port: u16, caps: Caps) 
         model,
         mmproj,
         draft: None,
+        dflash: false,
         has_mtp: false,
         engram: false,
         port,
@@ -348,6 +349,28 @@ fn engram_is_loaded_whole_in_ram_without_mmap() {
     let a = build_argv(&p, &l);
     assert!(has(&a, &["-ot", "per_layer_token_embd=CPU"]));
     assert!(!a.iter().any(|x| x == "--lazy-mode"));
+}
+
+#[test]
+fn dflash_draft_uses_its_own_type_and_needs_a_recent_engine() {
+    let mut p = PresetSettings::default();
+    p.spec.draft = DraftKind::Model;
+    p.spec.draft_model_id = Some(2);
+    p.spec.draft_max = 7;
+    let mut l = launch(Path::new("/models/base.gguf"), None, 8081, Caps::ALL);
+    l.draft = Some(Path::new("/models/dflash-base.gguf"));
+    let a = build_argv(&p, &l);
+    assert!(has(&a, &["--spec-type", "draft-simple"]));
+    l.dflash = true;
+    let a = build_argv(&p, &l);
+    assert!(has(&a, &["-md", "/models/dflash-base.gguf"]));
+    assert!(has(&a, &["--spec-type", "draft-dflash", "--spec-draft-n-max", "7"]));
+    let f = fallback_argv(&p, &l).unwrap();
+    assert!(!f.iter().any(|x| x.contains("dflash") || x.starts_with("--spec")));
+    // Moteur sans DFlash : aucun brouillon, jamais `draft-simple` à la place.
+    l.caps.dflash = false;
+    let a = build_argv(&p, &l);
+    assert!(!a.iter().any(|x| x.contains("dflash") || x.starts_with("--spec")));
 }
 
 #[test]

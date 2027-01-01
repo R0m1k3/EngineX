@@ -97,7 +97,7 @@ async fn mtp_moe_and_speed() {
         .await;
     assert_eq!(
         eng["caps"],
-        json!({"fit": true, "spec": true, "moe": true, "budget": true})
+        json!({"fit": true, "spec": true, "moe": true, "budget": true, "dflash": true})
     );
     let logs = e.get("/api/engine/logs").await.body;
     let argv = logs["lines"]
@@ -345,4 +345,73 @@ async fn separate_mtp_is_an_accessory_and_can_be_activated_temporarily() {
             .status
             .is_success()
     );
+}
+
+#[tokio::test]
+async fn dflash_is_an_accessory_launched_with_its_own_type() {
+    let e = env().await;
+    let preset = make_active_preset(&e).await;
+    let info = e.get(&format!("/api/hf/repo?repo={REPO}")).await.body;
+    assert_eq!(info["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(info["groups"][0]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(info["dflash"].as_array().unwrap().len(), 2);
+    let (good, other) = ("dflash-Qwen3-Q8_0.gguf", "dflash/dflash-Other-Q8_0.gguf");
+    let both = json!({"repo": REPO, "dflash": good, "mtp": "mtp-Qwen3-Q8_0.gguf"});
+    assert_eq!(
+        e.send("POST", "/api/downloads", both).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    for name in [good, other] {
+        let r = e
+            .send("POST", "/api/downloads", json!({"repo": REPO, "dflash": name}))
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        e.until("/api/downloads", |v| {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == r.body["id"] && d["state"] == "done")
+        })
+        .await;
+    }
+    let models = e.get("/api/models").await.body;
+    let find = |f: &str| models.as_array().unwrap().iter().find(|m| m["file"] == f).unwrap();
+    let id = |f: &str| find(f)["id"].clone();
+    // Ni preset automatique, ni preset demandé à la main.
+    assert_eq!(find(good)["presets"], json!([]));
+    let r = e
+        .send(
+            "POST",
+            "/api/presets",
+            json!({"model_id": id(good), "name": "DFlash seul"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    let presets = e.get("/api/presets").await.body;
+    let p = presets.as_array().unwrap().iter().find(|p| p["id"] == preset).unwrap();
+    let mut s = p["settings"].clone();
+    s["spec"]["draft"] = json!("model");
+    s["spec"]["draft_model_id"] = id(other);
+    assert_eq!(save(&e, p, s.clone()).await, StatusCode::BAD_REQUEST);
+    s["spec"]["draft_model_id"] = id(good);
+    assert_eq!(save(&e, p, s).await, StatusCode::OK);
+    let r = e
+        .send("POST", &format!("/api/presets/{preset}/activate"), json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let wanted = |l: &str| l.contains("-md ") && l.contains(good) && l.contains("--spec-type draft-dflash");
+    e.until("/api/engine/logs", |v| {
+        v["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(wanted)
+    })
+    .await;
+    let r = e.send("DELETE", &format!("/api/models/{}", id(good)), json!({})).await;
+    assert!(!r.status.is_success());
+    let r = e.send("DELETE", &format!("/api/models/{}", id(other)), json!({})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
 }

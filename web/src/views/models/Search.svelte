@@ -16,8 +16,8 @@
   import type { Tone } from '../../lib/ui/types';
   import Note from '../settings/Note.svelte';
   import {
-    hfLibraries, hfSearch, hfRepo, hfFit, models, startDownload, downloadMtp, stores, message, VERDICT,
-    type LocalModel, type RepoHit, type RepoInfo, type FitResult, type Verdict,
+    hfLibraries, hfSearch, hfRepo, hfFit, models, startDownload, downloadDraft, stores, message, VERDICT,
+    type DraftFile, type FileSpec, type LocalModel, type RepoHit, type RepoInfo, type FitResult, type Verdict,
   } from '../../lib/api';
 
   let text = $state('');
@@ -143,17 +143,22 @@
     })
     .catch(() => {});
 
-  async function download(quant: string, mtp?: string) {
-    if (!info) return;
+  async function queue(label: string, start: () => Promise<unknown>) {
     error = '';
     try {
-      const destination = store || undefined;
-      if (mtp) await downloadMtp(info.repo, mtp, destination);
-      else await startDownload(info.repo, quant, mmproj, destination);
-      toast(`${quant} ajouté aux téléchargements.`, 'ok');
+      await start();
+      toast(`${label} ajouté aux téléchargements.`, 'ok');
     } catch (err) {
       error = message(err);
     }
+  }
+  function download(quant: string) {
+    const repo = info?.repo;
+    if (repo) void queue(quant, () => startDownload(repo, quant, mmproj, store || undefined));
+  }
+  function downloadFile(kind: DraftFile, file: string) {
+    const repo = info?.repo;
+    if (repo) void queue(kind === 'mtp' ? 'Brouillon MTP' : 'Brouillon DFlash', () => downloadDraft(repo, kind, file, store || undefined));
   }
 
   const date = (s: string | null) => (s ? new Date(s).toLocaleDateString('fr-FR') : '');
@@ -269,19 +274,26 @@
           </li>
         {/each}
       </ul>
-      {#if r.mtp.length}
-        <h3>Brouillons MTP</h3>
-        <p class="muted foot">Facultatif. Après le téléchargement, choisissez le fichier dans le réglage « Brouillon » du preset.</p>
-        <ul class="quants" aria-label="Brouillons MTP">
-          {#each r.mtp as file (file.name)}
-            <li>
-              <span class="mono">{octets(file.size)}</span>
-              <span class="mtp-name">{file.name}</span>
-              <Button icon={Download} disabled={r.gated} onclick={() => download('Brouillon MTP', file.name)}>Télécharger</Button>
-            </li>
-          {/each}
-        </ul>
-      {/if}
+      {#snippet draftFiles(kind: DraftFile, label: string, files: FileSpec[], text: string)}
+        {#if files.length}
+          <h3>{label}</h3>
+          <p class="muted foot">{text}</p>
+          <ul class="quants" aria-label={label}>
+            {#each files as file (file.name)}
+              <li>
+                <span class="mono">{octets(file.size)}</span>
+                <span class="draft-name">{file.name}</span>
+                {#if installed(r.repo, file.name)}<Badge tone="ok">Installé</Badge>
+                {:else}<Button icon={Download} disabled={r.gated} onclick={() => downloadFile(kind, file.name)}>Télécharger</Button>{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {/snippet}
+      {@render draftFiles('mtp', 'Brouillons MTP', r.mtp,
+        'Facultatif. Après le téléchargement, choisissez le fichier dans le réglage « Brouillon » du preset.')}
+      {@render draftFiles('dflash', 'Brouillons DFlash', r.dflash,
+        'Facultatif. Accélère seulement le modèle pour lequel il est entraîné. Un seul fichier suffit, le plus petit prend le moins de VRAM. Choisissez-le ensuite dans le réglage « Brouillon » du preset.')}
       <p class="muted foot">
         Estimation prudente ; les modèles à fenêtre glissante (Gemma 3…) sont surestimés.
         Suivre l’avancement dans <a href="#models/downloads">Téléchargements</a>.
@@ -321,7 +333,7 @@
 </div>
 
 <style>
-  .mtp-name { overflow-wrap: anywhere; min-width: 0; font-size: var(--fs-sm); }
+  .draft-name { overflow-wrap: anywhere; min-width: 0; font-size: var(--fs-sm); }
   .hf { display: flex; flex-direction: column; gap: var(--s4); padding: var(--s6); max-width: 1000px; }
   .hf-search { display: grid; grid-template-columns: minmax(150px, 0.6fr) minmax(0, 1.5fr) auto; gap: var(--s2); align-items: flex-end; }
   .hf-search :global(.f) { min-width: 0; }
@@ -389,7 +401,7 @@
     .hf-search :global(.btn) { height: var(--touch); }
     .hit { min-height: 60px; }
     .quants li { grid-template-columns: minmax(0, 1fr) auto; }
-    .mtp-name, .qfit { grid-column: 1 / -1; grid-row: 2; }
+    .draft-name, .qfit { grid-column: 1 / -1; grid-row: 2; }
     .quants :global(.btn) { height: var(--touch); }
     .opts :global(.sel) { height: var(--touch); }
   }

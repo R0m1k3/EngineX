@@ -19,7 +19,7 @@
   import Section from '../settings/Section.svelte';
   import Note from '../settings/Note.svelte';
   import {
-    harnessOptions, savePreset, presetFit, message, engine, hasMtp, ApiError, VERDICT,
+    harnessOptions, savePreset, presetFit, message, engine, hasMtp, isDflash, ApiError, VERDICT,
     type Preset, type PresetDraft, type LocalModel, type PresetSettings, type EngineInfo,
     type FitReport, type Gpu, type Verdict,
   } from '../../lib/api';
@@ -71,6 +71,12 @@
   const drafts = $derived(
     models.filter((m) => !m.mtp_file && m.file.toLowerCase().endsWith('.gguf') && m.id !== model?.id && m.size_bytes < (model?.size_bytes ?? 0) && m.meta.arch === model?.meta.arch),
   );
+  // Brouillon DFlash : entraîné pour un seul modèle, parfois publié dans un autre dépôt.
+  const same = (a: unknown, b: unknown) => a == null || b == null || a === b;
+  const dflash = $derived(isDflash(model?.meta) ? [] : models.filter((m) =>
+    isDflash(m.meta) && same(m.meta.vocab_size, model?.meta.vocab_size) && same(m.meta.embedding_length, model?.meta.embedding_length),
+  ));
+  const dflashPicked = $derived(s.spec.draft === 'model' && dflash.some((m) => m.id === s.spec.draft_model_id));
   const optNum = (v: string) => (v.trim() === '' ? null : Number(v));
 
   function setDraft(v: string) {
@@ -88,6 +94,10 @@
     { value: 'mtp', label: mtpOk ? 'MTP du modèle' : 'MTP du modèle (absent de ce GGUF)', disabled: !mtpOk },
     ...externalMtp.map((m) => ({
       value: String(m.id), label: `MTP externe · ${m.file.split('/').pop()} (${octets(m.size_bytes)})`,
+      disabled: m.moving || !m.available,
+    })),
+    ...dflash.map((m) => ({
+      value: String(m.id), label: `DFlash · ${m.file.split('/').pop()} (${octets(m.size_bytes)})`,
       disabled: m.moving || !m.available,
     })),
     ...drafts.map((d) => ({ value: String(d.id), label: `${d.repo.split('/').pop()} (${d.file.split('/').pop()})` })),
@@ -305,6 +315,7 @@
   {:else if native}
   <Section title="Accélération" text="Décodage spéculatif, experts et taille des lots. Rechargement nécessaire.">
     {#if caps && !caps.spec}<Note tone="warn">Ce llama-server n’a pas le décodage spéculatif (MTP, brouillon) : options ignorées.</Note>{/if}
+    {#if dflashPicked && caps && caps.spec && !caps.dflash}<Note tone="warn">Ce llama-server ne connaît pas encore DFlash : le modèle démarre sans ce brouillon. Mettez le moteur à jour.</Note>{/if}
     <div class="g2">
       <Select label="Brouillon (décodage spéculatif)" value={draftValue} options={draftOptions}
         onchange={(e) => setDraft(e.currentTarget.value)} />
@@ -338,6 +349,9 @@
     </div>
     {#if s.spec.ngram && s.moe.mode !== 'auto'}
       <p class="hint">ngram est retiré au lancement tant que des experts sont en RAM : la vérification passerait par le CPU.</p>
+    {/if}
+    {#if dflashPicked}
+      <p class="hint">Un DFlash ne va qu’avec le modèle pour lequel il est entraîné. Essayez 4 à 7 jetons par étape et comparez la vitesse avec et sans.</p>
     {/if}
     {#if s.spec.draft !== 'none'}
       <p class="hint">Si le brouillon empêche le chargement, le modèle est relancé sans et la barre du moteur le signale.</p>

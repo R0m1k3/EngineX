@@ -33,6 +33,7 @@ pub fn info() -> RepoInfo {
         }],
         mmproj: vec![],
         mtp: vec![],
+        dflash: vec![],
     }
 }
 

@@ -15,7 +15,7 @@
   import { toast } from '../../lib/ui/toast.svelte';
   import Note from '../settings/Note.svelte';
   import {
-    models, newPreset, deleteModel, moveModel, stores, message, type LocalModel, type Stores as StoresInfo,
+    isDflash, models, newPreset, deleteModel, moveModel, stores, message, type LocalModel, type Stores as StoresInfo,
   } from '../../lib/api';
 
   let list = $state<LocalModel[]>([]);
@@ -125,7 +125,7 @@
             <td>
               <div class="name">
                 <strong>{m.repo}</strong>
-                {#if m.mtp_file}<span><Badge>Brouillon MTP</Badge></span>{/if}
+                {#if m.mtp_file}<span><Badge>Brouillon MTP</Badge></span>{:else if isDflash(m.meta)}<span><Badge>Brouillon DFlash</Badge></span>{/if}
                 <span class="file">{m.presets.length} preset{m.presets.length > 1 ? 's' : ''} · {#if m.file === 'base.safetensors'}QEngine KF4 ({m.shards.length} fichiers){:else if native(m)}QEngine, poids d’origine{:else}{m.file}{m.shards.length > 1 ? ` (${m.shards.length} tranches)` : ''}{/if}</span>
               </div>
             </td>
@@ -137,7 +137,7 @@
             <td class="r num" data-l="Contexte max">{m.meta.context_length != null ? int(m.meta.context_length) : '?'}</td>
             <td data-l="Vision">{#if m.mmproj}<Badge tone="ok">oui</Badge>{:else}<span class="faint">non</span>{/if}</td>
             <td class="act">
-              {#if !m.mtp_file}
+              {#if !m.mtp_file && !isDflash(m.meta)}
                 <Button disabled={m.moving || !m.available} onclick={() => create(m)}>Nouveau preset</Button>
               {/if}
               {#if (info?.stores.length ?? 0) > 1}
